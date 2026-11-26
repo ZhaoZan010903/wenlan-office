@@ -1,0 +1,9 @@
+[package]
+name = "wenlan-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Offline document models and binary records for WenLan Office"
+
+[lints]
+workspace = true

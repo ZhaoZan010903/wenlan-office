@@ -1,0 +1,946 @@
+//! Device-independent drawing in typographic points. UI chrome resolves semantic
+//! colors through a theme. An authored paint retains the color stored in a file.
+
+use crate::codec::{Decoder, Wire, invalid};
+use crate::id::{AssetId, BlockId, DocumentId, NodeId, SheetId, SlideId, SlideObjectId};
+use crate::sheet::{ColId, RowId};
+use crate::{ModelError, Validate};
+use std::io::{self, Write};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    const fn from_rgba32(value: u32) -> Self {
+        let [r, g, b, a] = value.to_be_bytes();
+        Self { r, g, b, a }
+    }
+
+    /// WCAG contrast of two opaque sRGB colors. Translucent colors first
+    /// require compositing against the actual background.
+    pub fn contrast_ratio(self, other: Self) -> Option<f64> {
+        fn luminance(color: Rgba) -> f64 {
+            let linear = |channel: u8| {
+                let value = f64::from(channel) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        if self.a != 255 || other.a != 255 {
+            return None;
+        }
+        let a = luminance(self);
+        let b = luminance(other);
+        Some((a.max(b) + 0.05) / (a.min(b) + 0.05))
+    }
+}
+wire_struct!(Rgba { r, g, b, a });
+
+// The low byte is alpha. Persisted token tags are append-only.
+macro_rules! palette {
+    ($($role:ident = $tag:literal => $color:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        #[repr(u8)]
+        pub enum ColorToken { $( $role = $tag, )+ }
+
+        impl ColorToken {
+            pub const ALL: &'static [Self] = &[$(Self::$role,)+];
+            const fn corporate_clean(self) -> Rgba {
+                match self { $( Self::$role => Rgba::from_rgba32($color), )+ }
+            }
+        }
+        wire_enum!(ColorToken { $($role = $tag),+ });
+    };
+}
+
+palette! {
+    AppShell = 0 => 0xf8fafcff, Sidebar = 1 => 0xf8fafcff, Toolbar = 2 => 0xf8fafcff,
+    Paper = 3 => 0xffffffff, Card = 4 => 0xffffffff, Popover = 5 => 0xffffffff,
+    Border = 6 => 0xe5e7ebff, Shadow = 7 => 0x0f172a14, Hover = 8 => 0xf1f5f9ff,
+    Selected = 9 => 0xeff6ffff, StrongBorder = 10 => 0xd1d5dbff, InputBorder = 11 => 0xd1d5dbff,
+    Text = 12 => 0x0f172aff, SecondaryText = 13 => 0x64748bff, ImportantText = 14 => 0x475569ff,
+    Primary = 15 => 0x1e40afff, Action = 16 => 0x1e40afff, Link = 17 => 0x1e40afff,
+    Focus = 18 => 0x1e40afff, Interaction = 19 => 0x3b82f6ff, Success = 20 => 0x10b981ff,
+    Warning = 21 => 0xf59e0bff, Danger = 22 => 0xdc2626ff,
+    FileWord = 23 => 0x185abdff, FileExcel = 24 => 0x107c41ff, FilePpt = 25 => 0xb7472aff,
+    FilePdf = 26 => 0xb42318ff, FileMarkdown = 27 => 0x6941c6ff, FileTxt = 28 => 0x475569ff,
+    WorkspaceDocument = 29 => 0x185abdff, WorkspaceSheet = 30 => 0x107c41ff,
+    WorkspaceDeck = 31 => 0xb7472aff, WorkspaceBase = 32 => 0x7e3aa1ff, Whiteboard = 33 => 0x0f766eff,
+    OnPrimary = 34 => 0xffffffff, OnInteraction = 35 => 0x0f172aff,
+    OnSuccess = 36 => 0x0f172aff, OnWarning = 37 => 0x0f172aff, OnDanger = 38 => 0xffffffff,
+    Active = 39 => 0x1e40afff,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Theme {
+    colors: [Rgba; ColorToken::ALL.len()],
+}
+
+impl Theme {
+    /// The caller supplies every role, including roles sharing a default color.
+    pub fn try_from_fn(mut resolve: impl FnMut(ColorToken) -> Rgba) -> Result<Self, ModelError> {
+        let theme = Self {
+            colors: std::array::from_fn(|index| resolve(ColorToken::ALL[index])),
+        };
+        theme.validate()?;
+        Ok(theme)
+    }
+
+    pub fn corporate_clean_light() -> Self {
+        Self {
+            colors: std::array::from_fn(|index| ColorToken::ALL[index].corporate_clean()),
+        }
+    }
+
+    pub fn color(&self, token: ColorToken) -> Rgba {
+        self.colors[token as usize]
+    }
+}
+
+impl Wire for Theme {
+    fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+        (ColorToken::ALL.len() as u16).write_to(w)?;
+        for &role in ColorToken::ALL {
+            role.write_to(w)?;
+            self.color(role).write_to(w)?;
+        }
+        Ok(())
+    }
+
+    fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
+        if usize::from(u16::read_from(r)?) != ColorToken::ALL.len() {
+            return Err(invalid("incomplete theme role table"));
+        }
+        let mut colors = [Rgba::rgb(0, 0, 0); ColorToken::ALL.len()];
+        let mut seen = [false; ColorToken::ALL.len()];
+        for _ in ColorToken::ALL {
+            let index = ColorToken::read_from(r)? as usize;
+            if std::mem::replace(&mut seen[index], true) {
+                return Err(invalid("duplicate theme role"));
+            }
+            colors[index] = Rgba::read_from(r)?;
+        }
+        Ok(Self { colors })
+    }
+}
+
+impl Validate for Theme {
+    fn validate(&self) -> Result<(), ModelError> {
+        use ColorToken::*;
+        let check = |foreground, background| {
+            if self
+                .color(foreground)
+                .contrast_ratio(self.color(background))
+                .is_some_and(|n| n >= 4.5)
+            {
+                Ok(())
+            } else {
+                Err(ModelError::new(format!(
+                    "insufficient opaque text contrast: {foreground:?} on {background:?}"
+                )))
+            }
+        };
+        for background in [AppShell, Sidebar, Toolbar, Paper, Card, Popover] {
+            check(SecondaryText, background)?;
+        }
+        for background in [
+            AppShell, Sidebar, Toolbar, Paper, Card, Popover, Hover, Selected,
+        ] {
+            for foreground in [Text, ImportantText, Link] {
+                check(foreground, background)?;
+            }
+        }
+        for (foreground, background) in [
+            (OnPrimary, Primary),
+            (OnPrimary, Action),
+            (OnInteraction, Interaction),
+            (OnSuccess, Success),
+            (OnWarning, Warning),
+            (OnDanger, Danger),
+        ] {
+            check(foreground, background)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Paint {
+    Theme(ColorToken),
+    Authored(Rgba),
+}
+wire_variants!(Paint { Theme(ColorToken) = 0, Authored(Rgba) = 1 });
+
+impl Paint {
+    pub fn resolve(self, theme: &Theme) -> Rgba {
+        match self {
+            Self::Theme(token) => theme.color(token),
+            Self::Authored(color) => color,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+wire_struct!(Point { x, y });
+
+impl Validate for Point {
+    fn validate(&self) -> Result<(), ModelError> {
+        finite(&[self.x, self.y])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+wire_struct!(Rect {
+    x,
+    y,
+    width,
+    height
+});
+
+impl Validate for Rect {
+    fn validate(&self) -> Result<(), ModelError> {
+        finite(&[
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.x + self.width,
+            self.y + self.height,
+        ])?;
+        if self.width < 0.0 || self.height < 0.0 {
+            return Err(ModelError::new("negative rectangle extent"));
+        }
+        Ok(())
+    }
+}
+
+fn finite(values: &[f64]) -> Result<(), ModelError> {
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(ModelError::new("non-finite drawing coordinate"))
+    }
+}
+
+/// Maps (x, y) to (a*x + c*y + e, b*x + d*y + f).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+wire_struct!(Transform { a, b, c, d, e, f });
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    /// Apply the local transform in the current coordinate system (self * local).
+    pub fn concat(self, local: Self) -> Result<Self, ModelError> {
+        let next = Self {
+            a: self.a * local.a + self.c * local.b,
+            b: self.b * local.a + self.d * local.b,
+            c: self.a * local.c + self.c * local.d,
+            d: self.b * local.c + self.d * local.d,
+            e: self.a * local.e + self.c * local.f + self.e,
+            f: self.b * local.e + self.d * local.f + self.f,
+        };
+        finite(&[next.a, next.b, next.c, next.d, next.e, next.f])?;
+        Ok(next)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PathElement {
+    Move(Point),
+    Line(Point),
+    Quad {
+        control: Point,
+        to: Point,
+    },
+    Cubic {
+        control1: Point,
+        control2: Point,
+        to: Point,
+    },
+    Close,
+}
+
+impl Wire for PathElement {
+    fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Self::Move(p) => {
+                0u8.write_to(w)?;
+                p.write_to(w)
+            }
+            Self::Line(p) => {
+                1u8.write_to(w)?;
+                p.write_to(w)
+            }
+            Self::Quad { control, to } => {
+                2u8.write_to(w)?;
+                control.write_to(w)?;
+                to.write_to(w)
+            }
+            Self::Cubic {
+                control1,
+                control2,
+                to,
+            } => {
+                3u8.write_to(w)?;
+                control1.write_to(w)?;
+                control2.write_to(w)?;
+                to.write_to(w)
+            }
+            Self::Close => 4u8.write_to(w),
+        }
+    }
+
+    fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
+        match u8::read_from(r)? {
+            0 => Ok(Self::Move(Point::read_from(r)?)),
+            1 => Ok(Self::Line(Point::read_from(r)?)),
+            2 => Ok(Self::Quad {
+                control: Point::read_from(r)?,
+                to: Point::read_from(r)?,
+            }),
+            3 => Ok(Self::Cubic {
+                control1: Point::read_from(r)?,
+                control2: Point::read_from(r)?,
+                to: Point::read_from(r)?,
+            }),
+            4 => Ok(Self::Close),
+            _ => Err(invalid("unknown path element")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+wire_enum!(FillRule { NonZero = 0, EvenOdd = 1 });
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Path {
+    pub elements: Vec<PathElement>,
+    pub rule: FillRule,
+}
+wire_struct!(Path { elements, rule });
+
+impl Validate for Path {
+    fn validate(&self) -> Result<(), ModelError> {
+        let mut has_current = false;
+        let mut has_segment = false;
+        let mut can_close = false;
+        for element in &self.elements {
+            match element {
+                PathElement::Move(point) => {
+                    point.validate()?;
+                    has_current = true;
+                    can_close = false;
+                    continue;
+                }
+                PathElement::Close if can_close => {
+                    can_close = false;
+                    continue;
+                }
+                PathElement::Close => {
+                    return Err(ModelError::new("close without a drawable subpath"));
+                }
+                _ if !has_current => return Err(ModelError::new("path must start with a move")),
+                PathElement::Line(point) => point.validate()?,
+                PathElement::Quad { control, to } => {
+                    control.validate()?;
+                    to.validate()?;
+                }
+                PathElement::Cubic {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    control1.validate()?;
+                    control2.validate()?;
+                    to.validate()?;
+                }
+            }
+            has_segment = true;
+            can_close = true;
+        }
+        if !has_segment {
+            return Err(ModelError::new("empty path geometry"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    pub width: f64,
+    pub paint: Paint,
+}
+wire_struct!(Stroke { width, paint });
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedPath {
+    pub path: Path,
+    pub fill: Option<Paint>,
+    pub stroke: Option<Stroke>,
+}
+wire_struct!(PaintedPath { path, fill, stroke });
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    pub glyph_id: u32,
+    pub position: Point,
+    pub advance: Point,
+    /// UTF-8 byte range in the run's original source, shared by glyphs of a cluster.
+    pub cluster_start: u32,
+    pub cluster_end: u32,
+}
+wire_struct!(PositionedGlyph {
+    glyph_id,
+    position,
+    advance,
+    cluster_start,
+    cluster_end
+});
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    /// An immutable font resource; a collection additionally needs its face index.
+    pub font: AssetId,
+    pub face_index: u32,
+    pub size_pt: f64,
+    pub text: String,
+    pub glyphs: Vec<PositionedGlyph>,
+    pub paint: Paint,
+}
+wire_struct!(GlyphRun {
+    font,
+    face_index,
+    size_pt,
+    text,
+    glyphs,
+    paint
+});
+
+impl Validate for GlyphRun {
+    fn validate(&self) -> Result<(), ModelError> {
+        if !self.size_pt.is_finite() || self.size_pt <= 0.0 || self.glyphs.is_empty() {
+            return Err(ModelError::new(
+                "glyph run needs a positive size and positioned glyphs",
+            ));
+        }
+        for glyph in &self.glyphs {
+            glyph.position.validate()?;
+            glyph.advance.validate()?;
+            let start = glyph.cluster_start as usize;
+            let end = glyph.cluster_end as usize;
+            if start >= end
+                || !self.text.is_char_boundary(start)
+                || !self.text.is_char_boundary(end)
+            {
+                return Err(ModelError::new(
+                    "glyph cluster must span complete UTF-8 characters in the run",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedImage {
+    pub asset: AssetId,
+    pub destination: Rect,
+}
+wire_struct!(PlacedImage { asset, destination });
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextAnchor {
+    pub document: DocumentId,
+    pub block: BlockId,
+    pub start: u64,
+    pub end: u64,
+}
+wire_struct!(TextAnchor {
+    document,
+    block,
+    start,
+    end
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CellAnchor {
+    pub document: DocumentId,
+    pub sheet: SheetId,
+    pub row: RowId,
+    pub col: ColId,
+}
+wire_struct!(CellAnchor {
+    document,
+    sheet,
+    row,
+    col
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlideAnchor {
+    pub document: DocumentId,
+    pub slide: SlideId,
+    pub object: SlideObjectId,
+}
+wire_struct!(SlideAnchor {
+    document,
+    slide,
+    object
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeAnchor {
+    pub document: DocumentId,
+    pub node: NodeId,
+}
+wire_struct!(NodeAnchor { document, node });
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceAnchor {
+    Text(TextAnchor),
+    Cell(CellAnchor),
+    Slide(SlideAnchor),
+    Node(NodeAnchor),
+}
+wire_variants!(SourceAnchor { Text(TextAnchor) = 0, Cell(CellAnchor) = 1, Slide(SlideAnchor) = 2, Node(NodeAnchor) = 3 });
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawCommand {
+    Save,
+    Restore,
+    Transform(Transform),
+    Clip(Path),
+    Path(PaintedPath),
+    Glyphs(GlyphRun),
+    Image(PlacedImage),
+}
+
+impl Wire for DrawCommand {
+    fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Self::Save => 0u8.write_to(w),
+            Self::Restore => 1u8.write_to(w),
+            Self::Transform(value) => {
+                2u8.write_to(w)?;
+                value.write_to(w)
+            }
+            Self::Clip(value) => {
+                3u8.write_to(w)?;
+                value.write_to(w)
+            }
+            Self::Path(value) => {
+                4u8.write_to(w)?;
+                value.write_to(w)
+            }
+            Self::Glyphs(value) => {
+                5u8.write_to(w)?;
+                value.write_to(w)
+            }
+            Self::Image(value) => {
+                6u8.write_to(w)?;
+                value.write_to(w)
+            }
+        }
+    }
+
+    fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
+        match u8::read_from(r)? {
+            0 => Ok(Self::Save),
+            1 => Ok(Self::Restore),
+            2 => Ok(Self::Transform(Transform::read_from(r)?)),
+            3 => Ok(Self::Clip(Path::read_from(r)?)),
+            4 => Ok(Self::Path(PaintedPath::read_from(r)?)),
+            5 => Ok(Self::Glyphs(GlyphRun::read_from(r)?)),
+            6 => Ok(Self::Image(PlacedImage::read_from(r)?)),
+            _ => Err(invalid("unknown drawing command")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawItem {
+    pub command: DrawCommand,
+    pub anchor: Option<SourceAnchor>,
+}
+wire_struct!(DrawItem { command, anchor });
+
+/// The same ordered operations and glyph geometry are consumed by screen and print.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayList {
+    pub page: Rect,
+    pub items: Vec<DrawItem>,
+}
+wire_struct!(DisplayList { page, items });
+
+impl Validate for DisplayList {
+    fn validate(&self) -> Result<(), ModelError> {
+        self.page.validate()?;
+        if self.page.width == 0.0 || self.page.height == 0.0 {
+            return Err(ModelError::new("page needs nonempty bounds"));
+        }
+        let mut transforms = Vec::new();
+        let mut current = Transform::IDENTITY;
+        for item in &self.items {
+            if let Some(SourceAnchor::Text(anchor)) = &item.anchor
+                && anchor.start > anchor.end
+            {
+                return Err(ModelError::new("reversed source anchor"));
+            }
+            match &item.command {
+                DrawCommand::Save => transforms.push(current),
+                DrawCommand::Restore => {
+                    current = transforms
+                        .pop()
+                        .ok_or_else(|| ModelError::new("graphics stack underflow"))?;
+                }
+                DrawCommand::Transform(t) => current = current.concat(*t)?,
+                DrawCommand::Clip(path) => path.validate()?,
+                DrawCommand::Path(painted) => {
+                    painted.path.validate()?;
+                    if painted.fill.is_none() && painted.stroke.is_none() {
+                        return Err(ModelError::new("drawn path needs fill or stroke"));
+                    }
+                    if let Some(stroke) = &painted.stroke
+                        && (!stroke.width.is_finite() || stroke.width <= 0.0)
+                    {
+                        return Err(ModelError::new("invalid stroke width"));
+                    }
+                }
+                DrawCommand::Glyphs(run) => run.validate()?,
+                DrawCommand::Image(image) => {
+                    image.destination.validate()?;
+                    if image.destination.width == 0.0 || image.destination.height == 0.0 {
+                        return Err(ModelError::new("image destination needs nonempty bounds"));
+                    }
+                }
+            }
+        }
+        if !transforms.is_empty() {
+            return Err(ModelError::new("unclosed graphics state"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{decode, encode};
+
+    fn rect() -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+        }
+    }
+
+    fn point(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    fn path() -> Path {
+        Path {
+            elements: vec![
+                PathElement::Move(point(8.0, 12.0)),
+                PathElement::Line(point(10.0, 12.0)),
+                PathElement::Quad {
+                    control: point(18.0, 8.0),
+                    to: point(20.0, 0.0),
+                },
+                PathElement::Cubic {
+                    control1: point(12.0, -1.0),
+                    control2: point(9.0, 2.0),
+                    to: point(8.0, 12.0),
+                },
+                PathElement::Close,
+            ],
+            rule: FillRule::EvenOdd,
+        }
+    }
+
+    fn run() -> GlyphRun {
+        let glyph = |id, x, cluster_start, cluster_end| PositionedGlyph {
+            glyph_id: id,
+            position: point(x, 74.5),
+            advance: point(11.2, 0.0),
+            cluster_start,
+            cluster_end,
+        };
+        GlyphRun {
+            font: AssetId::from_u128(42).unwrap(),
+            face_index: 1,
+            size_pt: 11.0,
+            text: "汉𠀀fi".to_owned(),
+            glyphs: vec![
+                glyph(20, 0.0, 0, 3),
+                glyph(90, 11.2, 3, 7),
+                glyph(2, 22.4, 7, 9),
+            ],
+            paint: Paint::Theme(ColorToken::Text),
+        }
+    }
+
+    fn list(commands: impl IntoIterator<Item = DrawCommand>) -> DisplayList {
+        DisplayList {
+            page: rect(),
+            items: commands
+                .into_iter()
+                .map(|command| DrawItem {
+                    command,
+                    anchor: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn corporate_clean_roles_match_the_approved_palette_and_normal_text_contrast() {
+        use ColorToken::*;
+        let theme = Theme::corporate_clean_light();
+        let groups: &[(u32, &[ColorToken])] = &[
+            (0xf8fafcff, &[AppShell, Sidebar, Toolbar]),
+            (0xffffffff, &[Paper, Card, Popover, OnPrimary, OnDanger]),
+            (0x0f172a14, &[Shadow]),
+            (0xe5e7ebff, &[Border]),
+            (0xf1f5f9ff, &[Hover]),
+            (0xeff6ffff, &[Selected]),
+            (0xd1d5dbff, &[StrongBorder, InputBorder]),
+            (0x0f172aff, &[Text, OnInteraction, OnSuccess, OnWarning]),
+            (0x64748bff, &[SecondaryText]),
+            (0x475569ff, &[ImportantText, FileTxt]),
+            (0x1e40afff, &[Primary, Action, Link, Focus, Active]),
+            (0x3b82f6ff, &[Interaction]),
+            (0x10b981ff, &[Success]),
+            (0xf59e0bff, &[Warning]),
+            (0xdc2626ff, &[Danger]),
+            (0x185abdff, &[FileWord, WorkspaceDocument]),
+            (0x107c41ff, &[FileExcel, WorkspaceSheet]),
+            (0xb7472aff, &[FilePpt, WorkspaceDeck]),
+            (0xb42318ff, &[FilePdf]),
+            (0x6941c6ff, &[FileMarkdown]),
+            (0x0f766eff, &[Whiteboard]),
+            (0x7e3aa1ff, &[WorkspaceBase]),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for &(rgba, tokens) in groups {
+            for &token in tokens {
+                assert!(seen.insert(token));
+                assert_eq!(theme.color(token), Rgba::from_rgba32(rgba), "{token:?}");
+            }
+        }
+        assert_eq!(seen.len(), ColorToken::ALL.len());
+        theme.validate().unwrap();
+        let ratio = |fg, bg| theme.color(fg).contrast_ratio(theme.color(bg)).unwrap();
+        for background in [Hover, Selected] {
+            assert!(ratio(SecondaryText, background) < 4.5);
+            assert!(ratio(ImportantText, background) >= 4.5);
+        }
+        assert!(
+            theme
+                .color(Shadow)
+                .contrast_ratio(theme.color(Paper))
+                .is_none()
+        );
+        let inaccessible = Theme::try_from_fn(|role| {
+            if role == Link {
+                theme.color(Paper)
+            } else {
+                theme.color(role)
+            }
+        });
+        assert!(inaccessible.is_err());
+    }
+
+    #[test]
+    fn theme_injection_changes_only_semantic_paints_and_roundtrips() {
+        let theme = Theme::corporate_clean_light();
+        let alternate = Theme::try_from_fn(|role| {
+            if role == ColorToken::Focus {
+                theme.color(ColorToken::Whiteboard)
+            } else {
+                theme.color(role)
+            }
+        })
+        .unwrap();
+        let authored = Paint::Authored(theme.color(ColorToken::Focus));
+        let themed = Paint::Theme(ColorToken::Focus);
+        assert_eq!(themed.resolve(&theme), authored.resolve(&theme));
+        assert_ne!(themed.resolve(&alternate), authored.resolve(&alternate));
+        assert_eq!(
+            Paint::Theme(ColorToken::Action).resolve(&alternate),
+            authored.resolve(&alternate)
+        );
+        let mut bytes = Vec::new();
+        encode(&alternate, &mut bytes).unwrap();
+        assert_eq!(decode::<Theme>(bytes.as_slice()).unwrap(), alternate);
+    }
+
+    #[test]
+    fn mixed_page_keeps_geometry_fonts_cluster_ranges_and_anchors_over_serialization() {
+        let mut page = list([
+            DrawCommand::Save,
+            DrawCommand::Transform(Transform {
+                a: 2.0,
+                b: 0.0,
+                c: 0.0,
+                d: 2.0,
+                e: -32.0,
+                f: 16.0,
+            }),
+            DrawCommand::Clip(path()),
+            DrawCommand::Path(PaintedPath {
+                path: path(),
+                fill: Some(Paint::Theme(ColorToken::Selected)),
+                stroke: Some(Stroke {
+                    width: 0.5,
+                    paint: Paint::Authored(Rgba::rgb(123, 45, 67)),
+                }),
+            }),
+            DrawCommand::Glyphs(run()),
+            DrawCommand::Image(PlacedImage {
+                asset: AssetId::from_u128(43).unwrap(),
+                destination: rect(),
+            }),
+            DrawCommand::Restore,
+        ]);
+        page.items[4].anchor = Some(SourceAnchor::Text(TextAnchor {
+            document: DocumentId::from_u128(90).unwrap(),
+            block: BlockId::from_u128(91).unwrap(),
+            start: 12,
+            end: 21,
+        }));
+        let mut bytes = Vec::new();
+        encode(&page, &mut bytes).unwrap();
+        assert_eq!(decode::<DisplayList>(bytes.as_slice()).unwrap(), page);
+        assert!(decode::<DisplayList>(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_state_bad_geometry_and_invalid_unicode_clusters() {
+        let scale = Transform {
+            a: f64::MAX,
+            ..Transform::IDENTITY
+        };
+        assert!(
+            list([DrawCommand::Transform(scale), DrawCommand::Transform(scale)])
+                .validate()
+                .is_err()
+        );
+        list([
+            DrawCommand::Save,
+            DrawCommand::Transform(scale),
+            DrawCommand::Restore,
+            DrawCommand::Transform(scale),
+        ])
+        .validate()
+        .unwrap();
+        for commands in [
+            vec![DrawCommand::Restore],
+            vec![DrawCommand::Save],
+            vec![
+                DrawCommand::Save,
+                DrawCommand::Restore,
+                DrawCommand::Restore,
+            ],
+        ] {
+            assert!(list(commands).validate().is_err());
+        }
+        let mut p = path();
+        p.elements.remove(0);
+        assert!(list([DrawCommand::Clip(p)]).validate().is_err());
+        assert!(
+            list([DrawCommand::Path(PaintedPath {
+                path: path(),
+                fill: None,
+                stroke: None
+            })])
+            .validate()
+            .is_err()
+        );
+        assert!(
+            list([DrawCommand::Path(PaintedPath {
+                path: path(),
+                fill: None,
+                stroke: Some(Stroke {
+                    width: f64::NAN,
+                    paint: Paint::Theme(ColorToken::Border)
+                })
+            })])
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Rect {
+                x: f64::MAX,
+                width: f64::MAX,
+                ..rect()
+            }
+            .validate()
+            .is_err()
+        );
+        let mut right_to_left = run();
+        right_to_left.glyphs.reverse();
+        right_to_left.validate().unwrap();
+        for (start, end) in [(1, 3), (3, 5), (7, 10), (7, 3), (7, 7)] {
+            let mut invalid = run();
+            invalid.glyphs[0].cluster_start = start;
+            invalid.glyphs[0].cluster_end = end;
+            assert!(list([DrawCommand::Glyphs(invalid)]).validate().is_err());
+        }
+        let mut bad = run();
+        bad.glyphs[0].position.x = f64::INFINITY;
+        assert!(bad.validate().is_err());
+        let mut page = list([DrawCommand::Glyphs(run())]);
+        page.items[0].anchor = Some(SourceAnchor::Text(TextAnchor {
+            document: DocumentId::from_u128(1).unwrap(),
+            block: BlockId::from_u128(2).unwrap(),
+            start: 8,
+            end: 3,
+        }));
+        assert!(page.validate().is_err());
+    }
+}
