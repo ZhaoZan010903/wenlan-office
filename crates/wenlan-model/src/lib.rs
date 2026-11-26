@@ -12,6 +12,7 @@ pub mod drawing;
 pub mod files;
 pub mod id;
 pub mod links;
+pub mod parts;
 pub mod sheet;
 pub mod workspace;
 

@@ -301,6 +301,25 @@ wire_struct!(Sheet {
 });
 
 impl Sheet {
+    /// Reconstruct a sparse sheet from a consistent database revision.
+    pub fn from_cells(
+        id: SheetId,
+        name: String,
+        rows: Axis,
+        columns: Axis,
+        cells: BTreeMap<(RowId, ColId), CellInput>,
+    ) -> Result<Self, ModelError> {
+        let sheet = Self {
+            id,
+            name,
+            rows,
+            columns,
+            cells,
+        };
+        sheet.validate()?;
+        Ok(sheet)
+    }
+
     pub fn new(
         id: SheetId,
         name: impl Into<String>,

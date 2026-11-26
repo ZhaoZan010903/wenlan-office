@@ -240,8 +240,12 @@ impl Write for CheckedWriter<'_> {
 }
 
 /// Writes one validated, typed record. A measuring pass avoids buffering or seeking.
-pub fn encode<T: ModelValue>(value: &T, mut writer: impl Write) -> io::Result<()> {
+pub fn encode<T: ModelValue>(value: &T, writer: impl Write) -> io::Result<()> {
     value.validate().map_err(invalid)?;
+    encode_wire(value, T::KIND, writer)
+}
+
+pub(crate) fn encode_wire<T: Wire>(value: &T, kind: u16, mut writer: impl Write) -> io::Result<()> {
     let mut length = Measure(0);
     value.write_to(&mut length)?;
     let mut output = CheckedWriter {
@@ -250,7 +254,7 @@ pub fn encode<T: ModelValue>(value: &T, mut writer: impl Write) -> io::Result<()
     };
     output.write_all(&MAGIC)?;
     FORMAT_VERSION.write_to(&mut output)?;
-    T::KIND.write_to(&mut output)?;
+    kind.write_to(&mut output)?;
     length.0.write_to(&mut output)?;
     value.write_to(&mut output)?;
     let checksum = !output.crc;
@@ -259,7 +263,17 @@ pub fn encode<T: ModelValue>(value: &T, mut writer: impl Write) -> io::Result<()
 
 /// Reads one record and leaves the reader at the next header. The caller may set
 /// a per-record byte budget based on the input source and available resources.
-pub fn read_record<T: ModelValue>(mut reader: impl Read, max_payload: u64) -> io::Result<T> {
+pub fn read_record<T: ModelValue>(reader: impl Read, max_payload: u64) -> io::Result<T> {
+    let value: T = read_wire(reader, max_payload, T::KIND)?;
+    value.validate().map_err(invalid)?;
+    Ok(value)
+}
+
+pub(crate) fn read_wire<T: Wire>(
+    mut reader: impl Read,
+    max_payload: u64,
+    expected_kind: u16,
+) -> io::Result<T> {
     let mut header = [0u8; 16];
     reader.read_exact(&mut header)?;
     if header[..4] != MAGIC {
@@ -270,10 +284,10 @@ pub fn read_record<T: ModelValue>(mut reader: impl Read, max_payload: u64) -> io
         return Err(invalid(format!("unsupported record version {version}")));
     }
     let kind = u16::from_le_bytes([header[6], header[7]]);
-    if kind != T::KIND {
+    if kind != expected_kind {
         return Err(invalid(format!(
             "expected record kind {}, found {kind}",
-            T::KIND
+            expected_kind
         )));
     }
     let len = u64::from_le_bytes(header[8..16].try_into().expect("fixed header width"));
@@ -295,7 +309,6 @@ pub fn read_record<T: ModelValue>(mut reader: impl Read, max_payload: u64) -> io
     if u32::from_le_bytes(trailer) != checksum {
         return Err(invalid("record checksum mismatch"));
     }
-    value.validate().map_err(invalid)?;
     Ok(value)
 }
 

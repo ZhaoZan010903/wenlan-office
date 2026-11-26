@@ -1,0 +1,36 @@
+[package]
+name = "wenlan-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Transactional local storage and file services for WenLan Office"
+
+[dependencies]
+wenlan-model = { path = "../wenlan-model" }
+anyhow = "1"
+base64 = "0.22"
+cfb = "0.14"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+dunce = "1"
+hex = "0.4"
+percent-encoding = "2"
+quick-xml = "0.42"
+# SQLite's bundled build enables SQLITE_ENABLE_FTS5, including the trigram tokenizer.
+rusqlite = { version = "0.43", features = ["bundled", "backup", "blob", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+trash = "5"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"
