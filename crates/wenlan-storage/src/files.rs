@@ -1,6 +1,5 @@
 //! Local file bindings and the boundary between database revisions and disk bytes.
 mod packages;
-#[allow(unsafe_code)]
 mod paths;
 mod publish;
 mod snapshots;

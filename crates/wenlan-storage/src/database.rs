@@ -31,7 +31,8 @@ use wenlan_model::{
 
 pub type Id = [u8; 16];
 const APP_ID: i64 = 0x574c4e31;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const JOURNAL_VERSION: i64 = 2;
 
 pub struct Database {
     conn: Connection,
@@ -57,7 +58,7 @@ impl Database {
                 );
             } else {
                 ensure!(
-                    v == SCHEMA_VERSION && app == APP_ID,
+                    (1..=SCHEMA_VERSION).contains(&v) && app == APP_ID,
                     "unsupported WenLan database version or application ID"
                 );
             }
@@ -93,7 +94,8 @@ impl Database {
         );
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if identify(&tx)? == 0 {
+        let version = identify(&tx)?;
+        if version == 0 {
             for sql in [
                 include_str!("schema.sql"),
                 include_str!("file_schema.sql"),
@@ -104,6 +106,10 @@ impl Database {
             }
             crate::search::install_triggers(&tx)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
+        } else if version == 1 {
+            crate::search::upgrade_v1(&tx)?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -151,28 +157,37 @@ impl Database {
         let mut digest = Sha256::new();
         digest.update(ws);
         digest.update(base_rev.to_be_bytes());
-        serde_json::to_writer(&mut DigestSink(&mut digest), changes)?;
-        let digest: [u8; 32] = digest.finalize().into();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior = tx
             .query_row(
-                "SELECT ws_id,base_rev,commit_rev,payload_sha256 FROM operations WHERE op_id=?",
+                "SELECT ws_id,base_rev,commit_rev,payload_version,payload_sha256 FROM operations WHERE op_id=?",
                 [op],
                 |r| {
                     Ok((
                         r.get::<_, Id>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
-                        r.get::<_, [u8; 32]>(3)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, [u8; 32]>(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((owner, base, revision, hash)) = prior {
+        if let Some((owner, base, revision, version, hash)) = prior {
             ensure!(
-                owner == ws && base == base_rev && hash == digest,
+                owner == ws && base == base_rev,
+                "operation ID reused with different content"
+            );
+            let sink = DigestSink(&mut digest);
+            match version {
+                1 => serde_json::to_writer(sink, changes)?,
+                JOURNAL_VERSION => frames::write_journal(sink, changes)?,
+                _ => bail!("unknown operation payload version {version}"),
+            }
+            ensure!(
+                hash == <[u8; 32]>::from(digest.finalize()),
                 "operation ID reused with different content"
             );
             return Ok(revision);
@@ -200,15 +215,23 @@ impl Database {
         }) {
             validate_tree(&tx, ws)?;
         }
-        tx.execute("INSERT INTO operations(op_id,ws_id,base_rev,commit_rev,payload_sha256) VALUES(?,?,?,?,?)",params![op,ws,current,revision,digest])?;
+        // The receipt and its parts share this transaction. Fill the digest after the
+        // streaming write, before committing, so even a large frame is encoded only once.
+        tx.execute("INSERT INTO operations(op_id,ws_id,base_rev,commit_rev,payload_version,payload_sha256) VALUES(?,?,?,?,?,zeroblob(32))",params![op,ws,current,revision,JOURNAL_VERSION])?;
         let mut sink = OperationWriter {
             tx: &tx,
             id: op,
             ordinal: 0,
             buffer: Vec::with_capacity(65536),
+            digest,
         };
-        serde_json::to_writer(&mut sink, changes)?;
+        frames::write_journal(&mut sink, changes)?;
         sink.flush()?;
+        let hash: [u8; 32] = sink.digest.finalize().into();
+        tx.execute(
+            "UPDATE operations SET payload_sha256=? WHERE op_id=?",
+            params![hash, op],
+        )?;
         tx.execute(
             "UPDATE workspaces SET head_rev=? WHERE ws_id=?",
             params![revision, ws],
@@ -233,11 +256,13 @@ struct OperationWriter<'a, 'b> {
     id: Id,
     ordinal: i64,
     buffer: Vec<u8>,
+    digest: Sha256,
 }
 impl Write for OperationWriter<'_, '_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = (65536 - self.buffer.len()).min(b.len());
         self.buffer.extend_from_slice(&b[..n]);
+        self.digest.update(&b[..n]);
         if self.buffer.len() == 65536 {
             self.flush()?;
         }
@@ -255,6 +280,86 @@ impl Write for OperationWriter<'_, '_> {
             self.buffer.clear();
         }
         Ok(())
+    }
+}
+
+/// The journal changes only binary frame fields. IDs and all other values keep their
+/// existing JSON representation. Serde's ordinary JSON formatter emits the v1 decimal
+/// arrays; the v2 formatter writes padded Base64 directly into the chunked writer.
+mod frames {
+    use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use std::{
+        fmt,
+        io::{self, Write},
+    };
+
+    struct CompactFrames;
+    impl serde_json::ser::Formatter for CompactFrames {
+        fn write_byte_array<W: ?Sized + Write>(
+            &mut self,
+            writer: &mut W,
+            bytes: &[u8],
+        ) -> io::Result<()> {
+            write!(writer, "\"{}\"", Base64Display::new(bytes, &STANDARD))
+        }
+    }
+
+    pub(super) fn write_journal(
+        writer: impl Write,
+        changes: &[super::Change],
+    ) -> serde_json::Result<()> {
+        changes.serialize(&mut serde_json::Serializer::with_formatter(
+            writer,
+            CompactFrames,
+        ))
+    }
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Base64 frame or a legacy byte array")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<u8>, E> {
+                STANDARD.decode(value).map_err(E::custom)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+
+    pub(super) mod optional {
+        use super::*;
+        pub(crate) fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(bytes) => serializer.serialize_bytes(bytes),
+                None => serializer.serialize_none(),
+            }
+        }
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            #[derive(Deserialize)]
+            struct Frame(#[serde(deserialize_with = "super::deserialize")] Vec<u8>);
+            Option::<Frame>::deserialize(deserializer).map(|frame| frame.map(|f| f.0))
+        }
     }
 }
 
@@ -294,6 +399,7 @@ pub enum Change {
     PutContent {
         document: Id,
         kind: String,
+        #[serde(with = "frames")]
         frame: Vec<u8>,
     },
     PutBlock {
@@ -301,6 +407,7 @@ pub enum Change {
         block: Id,
         parent: Option<Id>,
         order: i64,
+        #[serde(with = "frames")]
         frame: Vec<u8>,
     },
     Splice {
@@ -317,6 +424,7 @@ pub enum Change {
         row_off: u32,
         col_run: Id,
         col_off: u32,
+        #[serde(with = "frames::optional")]
         frame: Option<Vec<u8>>,
     },
     /// Replace a contiguous axis segment, archiving detached identity ranges for undo.
@@ -339,10 +447,12 @@ pub enum Change {
         document: Id,
         record: Id,
         field: Id,
+        #[serde(with = "frames::optional")]
         frame: Option<Vec<u8>>,
     },
     SetSlideObject {
         document: Id,
+        #[serde(with = "frames")]
         frame: Vec<u8>,
     },
     PositionNode {
@@ -353,6 +463,7 @@ pub enum Change {
         label: String,
     },
     PutLink {
+        #[serde(with = "frames")]
         frame: Vec<u8>,
     },
     RemoveLink {
@@ -690,3 +801,6 @@ fn validate_tree(conn: &Connection, ws: Id) -> Result<()> {
     ensure!(!hidden, "active document is in the recycle bin");
     Ok(())
 }
+
+#[cfg(test)]
+mod journal_tests;

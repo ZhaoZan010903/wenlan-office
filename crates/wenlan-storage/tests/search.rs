@@ -246,3 +246,183 @@ fn pending_edits_recycling_ancestors_revision_and_background_worker() -> Result<
     assert!(search::search(db.connection_mut(), Uuid::new_v4(), "新文稿", 5)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn oversized_blocks_stream_short_terms_across_pieces_and_return_to_postings_after_shrinking()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::open(tmp.path().join("large.sqlite"))?;
+    let ws = Uuid::new_v4();
+    let document = [1; 16];
+    let block = [2; 16];
+    db.create_workspace(*ws.as_bytes())?;
+    // Assemble separate physical pieces with full-width case folding and a multi-byte cross-piece pair.
+    let prefix = "材料".repeat(12_000);
+    let first = format!("{prefix}Ｆ");
+    let second = "文İ末";
+    let text = format!("{first}{second}");
+    db.commit(
+        *ws.as_bytes(),
+        [5; 16],
+        0,
+        &[Change::CreateDocument {
+            id: document,
+            parent: None,
+            title: "记录".into(),
+            order: 0,
+            now: 1,
+        }],
+    )?;
+    let tx = db.connection_mut().transaction()?;
+    tx.execute(
+        "INSERT INTO entities VALUES(?,?,'block')",
+        params![block, document],
+    )?;
+    tx.execute(
+        "INSERT INTO blocks(block_id,doc_id,kind) VALUES(?,?,'source')",
+        params![block, document],
+    )?;
+    for (i, s) in [first.as_str(), second].into_iter().enumerate() {
+        let hash: [u8; 32] = Sha256::digest(s).into();
+        tx.execute(
+            "INSERT INTO text_chunks VALUES(?,?,?,?,0)",
+            params![hash, s.as_bytes(), s.len(), s.chars().count()],
+        )?;
+        tx.execute(
+            "INSERT INTO text_pieces VALUES(?,?,?,0,?)",
+            params![block, i as i64, hash, s.len()],
+        )?;
+    }
+    tx.commit()?;
+    for indexed in [false, true] {
+        if indexed {
+            search::index_pending(db.connection_mut(), 32)?;
+        }
+        for (q, original) in [("f文", "Ｆ文"), ("末", "末"), ("i\u{307}", "İ")] {
+            let hits = search::search(db.connection_mut(), ws, q, 4)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].entity, block);
+            assert_eq!(
+                &text[hits[0].start_byte as usize..hits[0].end_byte as usize],
+                original
+            );
+        }
+    }
+    let counts = |db: &Database| -> rusqlite::Result<(u32, u32)> {
+        db.connection().query_row(
+            "SELECT (SELECT count(*) FROM search_short_scan WHERE block_id=?1),
+           (SELECT count(*) FROM search_short WHERE kind='blocks' AND entity_id=?1)",
+            [block],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    };
+    assert_eq!(counts(&db)?, (1, 0));
+    db.commit(
+        *ws.as_bytes(),
+        [6; 16],
+        1,
+        &[Change::Splice {
+            document,
+            block,
+            start: 0,
+            removed: first.len() as u64,
+            inserted: String::new(),
+        }],
+    )?;
+    search::index_pending(db.connection_mut(), 32)?;
+    let (marked, postings) = counts(&db)?;
+    assert_eq!(marked, 0);
+    assert!(postings > 0);
+    assert!(search::search(db.connection_mut(), ws, "f文", 3)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn opening_a_v1_database_replaces_only_oversized_short_postings_and_keeps_pending_searchable()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("prior.sqlite");
+    let mut db = Database::open(&path)?;
+    let ws = Uuid::new_v4();
+    db.create_workspace(*ws.as_bytes())?;
+    let doc = [10; 16];
+    let long = [11; 16];
+    let short = [12; 16];
+    let mut ops = vec![Change::CreateDocument {
+        id: doc,
+        parent: None,
+        title: "索引".into(),
+        order: 0,
+        now: 0,
+    }];
+    for (id, s) in [
+        (long, format!("{}锚点", "a".repeat(65536))),
+        (short, "小段".into()),
+    ] {
+        ops.push(Change::block(
+            doc,
+            &Block {
+                id: BlockId::from_bytes(id)?,
+                parent: None,
+                content: BlockContent::Source(s),
+            },
+            0,
+        )?);
+    }
+    db.commit(*ws.as_bytes(), [1; 16], 0, &ops)?;
+    search::index_pending(db.connection_mut(), 32)?;
+    db.commit(
+        *ws.as_bytes(),
+        [2; 16],
+        1,
+        &[Change::Splice {
+            document: doc,
+            block: short,
+            start: 0,
+            removed: 0,
+            inserted: "新".into(),
+        }],
+    )?;
+    // Reproduce the complete v1 index state for this alphabet, including its queue and FTS fragments.
+    let tx = db.connection_mut().transaction()?;
+    tx.execute_batch("DROP TABLE search_short_scan; PRAGMA user_version=1")?;
+    for term in ["a", "aa", "a锚", "锚", "锚点", "点"] {
+        tx.execute(
+            "INSERT INTO search_short VALUES(?,'blocks',?,?)",
+            params![term, long, doc],
+        )?;
+    }
+    tx.commit()?;
+    drop(db);
+    let mut db = Database::open(&path)?;
+    assert_eq!(
+        db.connection()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+        2
+    );
+    let counts: (u32, u32, u32) = db.connection().query_row(
+        "SELECT
+      (SELECT count(*) FROM search_short_scan WHERE block_id=?1),
+      (SELECT count(*) FROM search_short WHERE kind='blocks' AND entity_id=?1),
+      (SELECT count(*) FROM search_short WHERE kind='blocks' AND entity_id=?2)",
+        params![long, short],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!((counts.0, counts.1), (1, 0));
+    assert!(counts.2 > 0);
+    for indexed in [false, true] {
+        if indexed {
+            search::index_pending(db.connection_mut(), 32)?;
+        }
+        for (q, id, offset) in [
+            ("锚点", long, 65536),
+            ("aa锚点", long, 65534),
+            ("新小", short, 0),
+        ] {
+            let hits = search::search(db.connection_mut(), ws, q, 2)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!((&hits[0].entity[..], hits[0].start_byte), (&id[..], offset));
+        }
+    }
+    Ok(())
+}

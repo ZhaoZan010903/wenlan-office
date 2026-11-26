@@ -1,7 +1,9 @@
 //! Incremental literal search. SQLite supplies candidates, original text supplies
 //! the UTF-8 byte offsets. Both are read under the same WAL snapshot.
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
+};
 use std::{
     collections::{HashSet, VecDeque},
     path::Path,
@@ -190,6 +192,23 @@ fn visit(
 }
 
 const FRAGMENT: usize = 2048;
+/// Short terms can produce one SQLite row per distinct character and bigram.
+/// Blocks above this byte size keep a single marker and are verified piece by piece.
+const SHORT_INDEX_BYTES: i64 = 64 * 1024;
+
+/// Runs inside the schema writer's transaction. V1 FTS fragments and pending edits stay valid.
+pub(crate) fn upgrade_v1(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("search_schema.sql"))?;
+    db.execute(
+        "INSERT INTO search_short_scan(block_id,doc_id)
+        SELECT b.block_id,b.doc_id FROM text_pieces p JOIN blocks b USING(block_id)
+        GROUP BY p.block_id HAVING SUM(p.byte_len)>?",
+        [SHORT_INDEX_BYTES],
+    )?;
+    db.execute("DELETE FROM search_short WHERE kind='blocks' AND entity_id IN (SELECT block_id FROM search_short_scan)",[])?;
+    Ok(())
+}
+
 fn reindex(db: &Connection, kind: &str, key: &[u8], doc: &[u8], rev: i64) -> Result<()> {
     db.execute(
         "DELETE FROM search_units WHERE kind=? AND entity_id=?",
@@ -199,6 +218,14 @@ fn reindex(db: &Connection, kind: &str, key: &[u8], doc: &[u8], rev: i64) -> Res
         "DELETE FROM search_short WHERE kind=? AND entity_id=?",
         params![kind, key],
     )?;
+    let scan_short = if kind == "blocks" {
+        db.execute("DELETE FROM search_short_scan WHERE block_id=?", [key])?;
+        db.execute("INSERT INTO search_short_scan(block_id,doc_id)
+           SELECT block_id,? FROM text_pieces WHERE block_id=? GROUP BY block_id HAVING SUM(byte_len)>?",
+           params![doc,key,SHORT_INDEX_BYTES])? != 0
+    } else {
+        false
+    };
     let mut fragment = String::new();
     let mut tail = VecDeque::with_capacity(2);
     let mut terms = HashSet::new();
@@ -221,9 +248,11 @@ fn reindex(db: &Connection, kind: &str, key: &[u8], doc: &[u8], rev: i64) -> Res
     visit(db, kind, key, |text| {
         for c in text.chars().flat_map(fold).map(index_char) {
             fragment.push(c);
-            terms.insert(c.to_string());
-            if let Some(&prev) = tail.back() {
-                terms.insert([prev, c].iter().collect());
+            if !scan_short {
+                terms.insert(c.to_string());
+                if let Some(&prev) = tail.back() {
+                    terms.insert([prev, c].iter().collect());
+                }
             }
             if tail.len() == 2 {
                 tail.pop_front();
@@ -286,6 +315,64 @@ const VISIBLE: &str = "WITH RECURSIVE visible(doc_id,doc_rev) AS (
  SELECT doc_id,doc_rev FROM documents WHERE ws_id=?1 AND parent_id IS NULL AND deleted_at IS NULL
  UNION ALL SELECT d.doc_id,d.doc_rev FROM documents d JOIN visible v ON v.doc_id=d.parent_id
  WHERE d.ws_id=?1 AND d.deleted_at IS NULL)";
+
+// Intersect by entity, not fragment rowid: a literal may span arbitrarily many fragments.
+// Bound the number of FTS cursors independently of user-supplied query length.
+fn trigram_probes(needle: &[char]) -> Vec<[char; 3]> {
+    const MAX_PROBES: usize = 8;
+    let last = needle.len() - 3;
+    let mut chosen = Vec::with_capacity(MAX_PROBES);
+    let steps = last.min(MAX_PROBES - 1);
+    let sample = (0..=steps).map(|i| {
+        if steps == 0 {
+            0
+        } else {
+            (last / steps) * i + ((last % steps) * i) / steps
+        }
+    });
+    for start in sample.chain(0..=last) {
+        let tri = [
+            index_char(needle[start]),
+            index_char(needle[start + 1]),
+            index_char(needle[start + 2]),
+        ];
+        if !chosen.contains(&tri) {
+            chosen.push(tri);
+            if chosen.len() == MAX_PROBES {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+fn candidate_query(workspace: Uuid, needle: &[char]) -> (String, Vec<Value>) {
+    let mut arguments = vec![Value::Blob(workspace.as_bytes().to_vec())];
+    let indexed = if needle.len() < 3 {
+        arguments.push(Value::Text(
+            needle.iter().copied().map(index_char).collect(),
+        ));
+        "SELECT kind,entity_id,doc_id FROM search_short WHERE term=?2
+         UNION ALL SELECT 'blocks',block_id,doc_id FROM search_short_scan"
+            .to_owned()
+    } else {
+        let mut selects = Vec::new();
+        for probe in trigram_probes(needle) {
+            let term: String = probe.into_iter().collect();
+            arguments.push(Value::Text(format!("\"{}\"", term.replace('"', "\"\""))));
+            selects.push(format!(
+                "SELECT u.kind,u.entity_id,u.doc_id FROM search_fts f
+                JOIN search_units u ON u.rowid=f.rowid WHERE search_fts MATCH ?{}",
+                arguments.len()
+            ));
+        }
+        selects.join(" INTERSECT ")
+    };
+    (format!("{VISIBLE}, indexed AS ({indexed}),
+        candidates AS (SELECT kind,entity_id,doc_id FROM indexed UNION SELECT kind,entity_id,doc_id FROM index_queue)
+        SELECT kind,entity_id,c.doc_id,v.doc_rev FROM candidates c JOIN visible v USING(doc_id)
+        ORDER BY c.doc_id,kind,entity_id"),arguments)
+}
 /// Literal matching with full-width ASCII and Unicode lowercase folding.
 pub fn search(db: &mut Connection, workspace: Uuid, query: &str, limit: usize) -> Result<Vec<Hit>> {
     ensure!(!query.is_empty(), "empty search query");
@@ -304,26 +391,10 @@ pub fn search(db: &mut Connection, workspace: Uuid, query: &str, limit: usize) -
         }
         prefix[i] = j;
     }
-    let term: String = needle.iter().take(3).copied().map(index_char).collect();
-    let (indexed, param) = if needle.len() >= 3 {
-        (
-            "SELECT u.kind,u.entity_id,u.doc_id FROM search_fts f JOIN search_units u ON u.rowid=f.rowid WHERE search_fts MATCH ?2",
-            format!("\"{}\"", term.replace('"', "\"\"")),
-        )
-    } else {
-        (
-            "SELECT kind,entity_id,doc_id FROM search_short WHERE term=?2",
-            term,
-        )
-    };
-    let sql = format!(
-        "{VISIBLE}, candidates AS ({indexed} UNION SELECT kind,entity_id,doc_id FROM index_queue)
-        SELECT kind,entity_id,c.doc_id,v.doc_rev FROM candidates c JOIN visible v USING(doc_id)
-        ORDER BY c.doc_id,kind,entity_id"
-    );
+    let (sql, arguments) = candidate_query(workspace, &needle);
     let tx = db.transaction()?;
     let mut stmt = tx.prepare(&sql)?;
-    let mut rows = stmt.query(params![workspace.as_bytes(), param])?;
+    let mut rows = stmt.query(params_from_iter(&arguments))?;
     let mut hits = Vec::new();
     while let Some(r) = rows.next()? {
         let kind = r.get_ref(0)?.as_str()?;
@@ -447,5 +518,61 @@ impl Drop for IndexWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{Change, Database};
+
+    #[test]
+    fn common_prefix_candidates_are_intersected_across_fragments_before_text_verification()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Database::open(tmp.path().join("candidates.sqlite"))?;
+        let ws = Uuid::new_v4();
+        let entity = [17u8; 16];
+        db.create_workspace(*ws.as_bytes())?;
+        let prefix = "合同修订".repeat(900);
+        let needle = format!("{prefix}独有末尾");
+        let mut changes = Vec::new();
+        for i in 1u8..=17 {
+            let id = [i; 16];
+            changes.push(Change::CreateDocument {
+                id,
+                parent: None,
+                title: format!("文稿{i}"),
+                order: i.into(),
+                now: 0,
+            });
+            let text = if id == entity {
+                needle.clone()
+            } else {
+                format!("{prefix}其他附件{i}")
+            };
+            let block = wenlan_model::document::Block {
+                id: wenlan_model::id::BlockId::from_bytes([i + 20; 16])?,
+                parent: None,
+                content: wenlan_model::document::BlockContent::Source(text),
+            };
+            changes.push(Change::block(id, &block, 0)?);
+        }
+        db.commit(*ws.as_bytes(), [99; 16], 0, &changes)?;
+        index_pending(db.connection_mut(), changes.len())?;
+        let folded = needle.chars().flat_map(fold).collect::<Vec<_>>();
+        let (sql, args) = candidate_query(ws, &folded);
+        let docs = db
+            .connection()
+            .prepare(&sql)?
+            .query_map(params_from_iter(&args), |r| r.get::<_, [u8; 16]>(2))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(docs, vec![entity]);
+        let hits = search(db.connection_mut(), ws, &needle, 3)?;
+        assert_eq!(
+            (hits.len(), hits[0].start_byte, hits[0].end_byte),
+            (1, 0, needle.len() as u64)
+        );
+        Ok(())
     }
 }

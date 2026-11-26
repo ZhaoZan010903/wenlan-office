@@ -121,16 +121,18 @@ pub(super) fn remove_artifact(
             FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
         };
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // Delete the verified open object even if its pathname is subsequently reused.
-        if unsafe {
+        // SAFETY: file owns the live handle with DELETE access. info is an initialized
+        // FILE_DISPOSITION_INFO with the size required for FileDispositionInfo.
+        #[allow(unsafe_code, reason = "Win32 handle-based file disposition")]
+        let changed = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle().cast(),
                 FileDispositionInfo,
                 (&info as *const FILE_DISPOSITION_INFO).cast(),
                 std::mem::size_of_val(&info) as u32,
             )
-        } == 0
-        {
+        };
+        if changed == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }
@@ -203,8 +205,12 @@ impl DirectoryGuard {
             use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
             let root = components.first().context("missing drive root")?;
             // A DOS drive letter can refer to a network share despite local-looking syntax.
+            let root_wide = wide(root);
+            // SAFETY: root_wide holds the NUL-terminated drive root for the full call.
+            #[allow(unsafe_code, reason = "Win32 drive type query")]
+            let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
             ensure!(
-                unsafe { GetDriveTypeW(wide(root).as_ptr()) } != DRIVE_REMOTE,
+                drive_type != DRIVE_REMOTE,
                 "network drives are outside the local file center"
             );
         }
@@ -227,9 +233,12 @@ pub(super) fn identity(file: &File) -> Result<Vec<u8>> {
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // The open File owns this valid handle. The function writes only to info.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the borrowed File keeps the handle open and info is a writable
+        // instance of the exact output structure required by the Win32 function.
+        #[allow(unsafe_code, reason = "Win32 volume and file identity query")]
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) };
+        if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         ensure!(
@@ -340,14 +349,17 @@ pub(crate) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        if unsafe {
+        // SAFETY: both NUL-terminated UTF-16 buffers live through the call.
+        // The move operates on names and does not take ownership of either buffer.
+        #[allow(unsafe_code, reason = "Win32 exclusive atomic move")]
+        let moved = unsafe {
             MoveFileExW(
                 wide(source).as_ptr(),
                 wide(target).as_ptr(),
                 MOVEFILE_WRITE_THROUGH,
             )
-        } == 0
-        {
+        };
+        if moved == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }
@@ -358,6 +370,9 @@ pub(crate) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
         let source = CString::new(source.as_os_str().as_bytes())?;
         let target = CString::new(target.as_os_str().as_bytes())?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: the CStrings own both NUL-terminated paths until renameat2
+        // returns. AT_FDCWD is the OS-defined base descriptor.
+        #[allow(unsafe_code, reason = "POSIX no-replace filesystem primitive")]
         let rc = unsafe {
             libc::renameat2(
                 libc::AT_FDCWD,
@@ -368,6 +383,8 @@ pub(crate) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
             )
         };
         #[cfg(target_os = "macos")]
+        // SAFETY: both pointers borrow live, NUL-terminated CStrings.
+        #[allow(unsafe_code, reason = "Darwin exclusive rename")]
         let rc = unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -393,7 +410,13 @@ pub(super) fn replace_existing(source: &Path, target: &Path, displaced: &Path) -
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-        if unsafe {
+        // SAFETY: the three NUL-terminated UTF-16 filenames stay live through
+        // ReplaceFileW. Its two reserved pointer parameters must be null.
+        #[allow(
+            unsafe_code,
+            reason = "Win32 atomic replacement with a displaced-file copy"
+        )]
+        let replaced = unsafe {
             ReplaceFileW(
                 wide(target).as_ptr(),
                 wide(source).as_ptr(),
@@ -402,8 +425,8 @@ pub(super) fn replace_existing(source: &Path, target: &Path, displaced: &Path) -
                 std::ptr::null(),
                 std::ptr::null(),
             )
-        } == 0
-        {
+        };
+        if replaced == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }

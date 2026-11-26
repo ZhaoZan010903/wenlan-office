@@ -13,7 +13,7 @@ fn check_deadline(start: Instant, timeout: Duration, cancel: &AtomicBool) -> Res
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "Win32 job, process and thread handle FFI")]
 pub(super) fn run(
     exe: &Path,
     args: &[OsString],
@@ -76,33 +76,37 @@ pub(super) fn run(
         quoted(arg, &mut command)?;
     }
     command.push(0);
-    // All UTF-16 buffers and initialized structures outlive the calls. OwnedHandle
-    // takes each successful Win32 handle exactly once. The child cannot run until
-    // it belongs to the kill-on-close job, including when assignment fails.
-    unsafe {
-        let raw = CreateJobObjectW(null(), null());
-        if raw.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
-        let job = OwnedHandle::from_raw_handle(raw);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        if SetInformationJobObject(
+    // SAFETY: both optional arguments may be null for a private unnamed job.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: a successful creation transferred one owned, non-null handle.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    // SAFETY: job remains open. The information class, structure, and size match.
+    if unsafe {
+        SetInformationJobObject(
             job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
             (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
             size_of_val(&limits) as u32,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
-        let mut info = PROCESS_INFORMATION::default();
-        if CreateProcessW(
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: the UTF-16 buffers are NUL-terminated and remain live. command is
+    // mutable, startup.cb matches its structure, and info is a valid output.
+    if unsafe {
+        CreateProcessW(
             executable.as_ptr(),
             command.as_mut_ptr(),
             null(),
@@ -113,45 +117,59 @@ pub(super) fn run(
             directory.as_ptr(),
             &startup,
             &mut info,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        let process = OwnedHandle::from_raw_handle(info.hProcess);
-        let main_thread = OwnedHandle::from_raw_handle(info.hThread);
-        if AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) == 0 {
-            let err = io::Error::last_os_error();
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: CreateProcessW succeeded and transferred these two distinct handles.
+    let (process, main_thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        )
+    };
+    // SAFETY: the job and the still-suspended child are both owned here.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: this is our suspended process, before it could spawn children.
+        unsafe {
             TerminateProcess(process.as_raw_handle(), 1);
-            return Err(err.into());
         }
-        if ResumeThread(main_thread.as_raw_handle()) == u32::MAX {
-            return Err(io::Error::last_os_error().into());
-        }
-        let start = Instant::now();
-        loop {
-            match WaitForSingleObject(process.as_raw_handle(), 25) {
-                WAIT_OBJECT_0 => break,
-                WAIT_TIMEOUT => {
-                    if let Err(e) = check_deadline(start, timeout, cancel) {
+        return Err(err.into());
+    }
+    // SAFETY: main_thread owns the primary thread returned for this suspended child.
+    if unsafe { ResumeThread(main_thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error().into());
+    }
+    let start = Instant::now();
+    loop {
+        // SAFETY: process stays open for the full wait, including cancellation.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), 25) } {
+            WAIT_OBJECT_0 => break,
+            WAIT_TIMEOUT => {
+                if let Err(e) = check_deadline(start, timeout, cancel) {
+                    // SAFETY: both handles still refer to the same owned job and child.
+                    unsafe {
                         TerminateJobObject(job.as_raw_handle(), 1);
                         WaitForSingleObject(process.as_raw_handle(), 5000);
-                        return Err(e);
                     }
+                    return Err(e);
                 }
-                _ => return Err(io::Error::last_os_error().into()),
             }
+            _ => return Err(io::Error::last_os_error().into()),
         }
-        let mut code = 0;
-        if GetExitCodeProcess(process.as_raw_handle(), &mut code) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        ensure!(code == 0, "conversion process exited with {code}");
     }
+    let mut code = 0;
+    // SAFETY: the signaled process is still owned and code is a writable DWORD.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(code == 0, "conversion process exited with {code}");
     Ok(())
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code)]
 pub(super) fn run(
     exe: &Path,
     args: &[OsString],
@@ -163,15 +181,62 @@ pub(super) fn run(
         os::unix::process::CommandExt,
         process::{Child, Command, Stdio},
     };
-    struct Group(Child);
+    struct Group {
+        child: Child,
+        armed: bool,
+    }
+    impl Group {
+        fn stop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.armed = false;
+            // SAFETY: process_group(0) made this child the group leader. No wait
+            // has reaped it, so the kernel cannot reuse its PID as another PGID.
+            #[allow(unsafe_code, reason = "POSIX process-group termination")]
+            unsafe {
+                libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        fn exited(&mut self) -> std::io::Result<bool> {
+            // WNOWAIT keeps the PID reserved so stop() can signal remaining
+            // descendants even if the converter's main process already exited.
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let pid = self.child.id();
+            // SAFETY: info is correctly sized and aligned; waitid writes SIGCHLD
+            // information for this child, leaving the exit status available.
+            #[allow(unsafe_code, reason = "POSIX non-reaping child status observation")]
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    self.armed = false;
+                }
+                return Err(err);
+            }
+            // SAFETY: waitid succeeded with WEXITED and an initially zeroed buffer;
+            // si_pid identifies the child or is zero when no event was available.
+            #[allow(unsafe_code, reason = "read the SIGCHLD member populated by waitid")]
+            let reported = unsafe { info.assume_init_ref().si_pid() };
+            Ok(reported == pid as libc::pid_t)
+        }
+    }
     impl Drop for Group {
         fn drop(&mut self) {
-            // The child is its own process-group leader. Kill the entire group
-            // before reaping the leader on error, cancellation or timeout.
-            unsafe {
-                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+            if self.armed {
+                self.stop();
+                let _ = self.child.wait();
             }
-            let _ = self.0.wait();
         }
     }
     check_deadline(Instant::now(), timeout, cancel)?;
@@ -184,9 +249,11 @@ pub(super) fn run(
         .process_group(0)
         .spawn()?;
     let start = Instant::now();
-    let mut group = Group(child);
+    let mut group = Group { child, armed: true };
     loop {
-        if let Some(status) = group.0.try_wait()? {
+        if group.exited()? {
+            group.stop();
+            let status = group.child.wait()?;
             ensure!(status.success(), "conversion process exited {status}");
             return Ok(());
         }
