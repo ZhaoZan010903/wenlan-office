@@ -304,6 +304,29 @@ impl TextDocument {
     pub fn line_count(&self) -> usize {
         stats(&self.state.root).breaks() + 1
     }
+
+    /// Background readers share persistent leaves and their immutable file snapshot.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    /// Publish a completed transformation as one undo step after the caller's revision check.
+    pub fn adopt_snapshot(&mut self, next: Self) {
+        self.undo
+            .push(std::mem::replace(&mut self.state, next.state));
+        self.redo.clear();
+    }
+
+    pub fn line_at_utf16(&self, at: usize) -> Result<usize> {
+        if at > self.len_utf16() {
+            return Err(Error::Offset);
+        }
+        tree::line_at(&self.state.root, at)
+    }
     pub fn utf8_offset(&self, utf16: usize) -> Result<usize> {
         Ok(stats(&tree::split(&self.state.root, utf16)?.0).utf8)
     }

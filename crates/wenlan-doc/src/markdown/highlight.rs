@@ -276,4 +276,17 @@ impl Cache {
         }
         out
     }
+
+    pub fn line_spans(
+        &self,
+        line: usize,
+        start: usize,
+    ) -> impl Iterator<Item = HighlightSpan> + '_ {
+        self.lines.get(line).into_iter().flat_map(move |cached| {
+            cached.spans.iter().map(move |span| HighlightSpan {
+                range: start + span.range.start..start + span.range.end,
+                color: span.color,
+            })
+        })
+    }
 }

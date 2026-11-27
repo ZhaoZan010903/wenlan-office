@@ -1,0 +1,685 @@
+//! Offline PDF desk. Every overlay and annotation stays in original PDF coordinates.
+mod controls;
+mod document;
+mod jobs;
+mod layout;
+mod sample;
+#[cfg(test)]
+mod tests;
+mod viewport;
+use crate::ui::UiTheme;
+pub use document::PdfSnapshot;
+use document::{Change, History, Mark, Original, invalid};
+use iced::{Element, Task, widget::text_input};
+use jobs::{RenderJob, Scene, SearchResult};
+use layout::Layout;
+pub use layout::Zoom;
+pub use sample::demo_pdf;
+use std::{
+    io::{self, Read, Seek},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use wenlan_model::drawing::Rgba;
+use wenlan_pdf::{
+    Point,
+    navigation::{Destination, DestinationView},
+    text_layer::{PageTextKind, TextHit},
+    tiles::TileRenderer,
+};
+#[derive(Clone, Debug)]
+pub enum PdfEffect {
+    SaveCopy,
+    WriteOriginal,
+    PickMerge,
+    Extract(Vec<usize>),
+    CopyText(String),
+}
+#[derive(Clone, Debug)]
+pub enum PdfMessage {
+    Rendered(u64, Result<Arc<Scene>, String>),
+    Found(u64, Result<Arc<SearchResult>, String>),
+    Size(f64, f64),
+    ScaleFactor(f64),
+    Scroll(f64, f64),
+    Goto(usize),
+    GoDestination(Destination),
+    Zoom(Zoom),
+    Down(f64, f64),
+    Drag(f64, f64),
+    Up(f64, f64),
+    Find,
+    SearchText(String),
+    Search,
+    AllPages(bool),
+    NextHit(bool),
+    CopySelection,
+    ToggleOrganizer,
+    ToggleSidebar,
+    ShowOutlines(bool),
+    OutlineOffset(usize),
+    Rotate(i32),
+    Move(i32),
+    Delete,
+    ConfirmDelete(bool),
+    Range(String),
+    Extract,
+    Merge,
+    AddHighlight(Rgba),
+    NoteMode,
+    NoteText(String),
+    ApplyNote,
+    CancelNote,
+    Undo,
+    Redo,
+    WriteOriginal,
+    SaveCopy,
+    RequestOriginal,
+    CancelCopy,
+    ConfirmCopy,
+    PageNumber(String),
+    JumpPage,
+}
+pub struct PdfView {
+    history: History,
+    layout: Layout,
+    zoom: Zoom,
+    page: usize,
+    dpi: f64,
+    active: bool,
+    cache: Arc<Mutex<TileRenderer>>,
+    scene: Arc<Scene>,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+    search_epoch: u64,
+    search_cancel: Arc<AtomicBool>,
+    hits: Arc<SearchResult>,
+    hit: usize,
+    query: String,
+    all_pages: bool,
+    searching: bool,
+    reveal_first_hit: bool,
+    selection: Option<(usize, TextHit)>,
+    drag: Option<(usize, Point)>,
+    pub status: String,
+    show_find: bool,
+    organize: bool,
+    sidebar: bool,
+    outlines: bool,
+    outline_offset: usize,
+    note_mode: bool,
+    note_position: Option<(usize, Point)>,
+    note: String,
+    opened_note: Option<String>,
+    range: String,
+    jump: String,
+    delete_confirm: bool,
+    original_confirm: bool,
+    copy_confirm: Option<PdfEffect>,
+    rendering: bool,
+}
+impl PdfView {
+    pub fn open(source: impl Read + Seek) -> io::Result<Self> {
+        let history = History::new(Original::open(source)?);
+        let mut layout = Layout::default();
+        layout.arrange(&history.sheets, [800., 600.], Zoom::FitPage)?;
+        Ok(Self {
+            history,
+            layout,
+            zoom: Zoom::FitPage,
+            page: 0,
+            dpi: 1.,
+            active: false,
+            cache: Default::default(),
+            scene: Default::default(),
+            epoch: 0,
+            cancel: Default::default(),
+            search_epoch: 0,
+            search_cancel: Default::default(),
+            hits: Arc::new(SearchResult {
+                hits: vec![],
+                more: false,
+            }),
+            hit: 0,
+            query: String::new(),
+            all_pages: true,
+            searching: false,
+            reveal_first_hit: false,
+            selection: None,
+            drag: None,
+            status: "本地 PDF".into(),
+            show_find: false,
+            organize: false,
+            sidebar: true,
+            outlines: false,
+            outline_offset: 0,
+            note_mode: false,
+            note_position: None,
+            note: String::new(),
+            opened_note: None,
+            range: "1".into(),
+            jump: "1".into(),
+            delete_confirm: false,
+            original_confirm: false,
+            copy_confirm: None,
+            rendering: false,
+        })
+    }
+    pub fn dirty(&self) -> bool {
+        self.history.dirty()
+    }
+    pub fn revision(&self) -> u64 {
+        self.history.revision()
+    }
+    pub fn signed(&self) -> bool {
+        self.history.signed()
+    }
+    pub fn copy_only(&self) -> bool {
+        self.history.copy_only()
+    }
+    pub fn snapshot(&self) -> PdfSnapshot {
+        self.history.snapshot()
+    }
+    pub fn mark_saved(&mut self, rev: u64, digest: [u8; 32]) {
+        self.history.saved(rev, digest)
+    }
+    pub fn page_count(&self) -> usize {
+        self.history.sheets.len()
+    }
+    pub fn visible_page(&self) -> usize {
+        self.page + 1
+    }
+    pub fn loaded(&self) -> bool {
+        !self.scene.tiles.is_empty() && !self.rendering
+    }
+    /// Native inputs own clipboard and editing shortcuts whenever they have keyboard focus.
+    pub fn keyboard_command(&self, message: PdfMessage) -> Task<PdfMessage> {
+        let mut task = Task::done(message);
+        for (visible, id) in [
+            (true, "wenlan-pdf-page"),
+            (self.organize, "wenlan-pdf-range"),
+            (self.show_find, "wenlan-pdf-find"),
+            (self.note_position.is_some(), "wenlan-pdf-note"),
+        ] {
+            if visible {
+                task = task.then(move |message| {
+                    iced::widget::operation::is_focused(id).then(move |focused| {
+                        if focused {
+                            Task::none()
+                        } else {
+                            Task::done(message.clone())
+                        }
+                    })
+                });
+            }
+        }
+        task
+    }
+    pub fn view<'a>(&'a self, theme: &'a UiTheme) -> Element<'a, PdfMessage> {
+        self.controls(theme)
+    }
+    pub fn activate(&mut self) -> Task<PdfMessage> {
+        self.active = true;
+        self.refresh()
+    }
+    pub fn suspend(&mut self) {
+        self.active = false;
+        self.epoch += 1;
+        self.cancel.store(true, Ordering::Release);
+        self.search_epoch += 1;
+        self.search_cancel.store(true, Ordering::Release);
+        self.cache = Default::default();
+        self.scene = Default::default();
+        self.selection = None;
+        self.drag = None;
+        self.searching = false;
+        self.clear_hits();
+    }
+    pub fn append(&mut self, source: impl Read + Seek) -> io::Result<Task<PdfMessage>> {
+        let old = self.page_count();
+        self.history
+            .change(Change::Append(Original::open(source)?))?;
+        self.page = old;
+        self.changed("已合并，另存为独立 PDF 副本")
+    }
+    fn clear_hits(&mut self) {
+        self.hits = Arc::new(SearchResult {
+            hits: vec![],
+            more: false,
+        });
+        self.hit = 0;
+    }
+    fn changed(&mut self, s: &str) -> io::Result<Task<PdfMessage>> {
+        self.selection = None;
+        self.drag = None;
+        self.note_position = None;
+        self.opened_note = None;
+        self.clear_hits();
+        self.search_epoch += 1;
+        self.search_cancel.store(true, Ordering::Release);
+        self.searching = false;
+        self.status = s.into();
+        self.page = self.page.min(self.page_count() - 1);
+        self.jump = (self.page + 1).to_string();
+        self.layout
+            .arrange(&self.history.sheets, self.layout.viewport, self.zoom)?;
+        self.layout.goto(self.page);
+        self.scene = Default::default();
+        Ok(self.refresh())
+    }
+    fn refresh(&mut self) -> Task<PdfMessage> {
+        if !self.active {
+            return Task::none();
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.epoch += 1;
+        let epoch = self.epoch;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let token = self.cancel.clone();
+        self.rendering = true;
+        let job = RenderJob::new(
+            &self.history.sheets,
+            &self.layout,
+            self.page,
+            self.dpi,
+            &self.scene,
+            self.cache.clone(),
+        );
+        Task::perform(
+            async move { job.run(&token).map(Arc::new).map_err(|e| e.to_string()) },
+            move |result| PdfMessage::Rendered(epoch, result),
+        )
+    }
+    fn find(&mut self, reveal: bool) -> Task<PdfMessage> {
+        self.reveal_first_hit = reveal;
+        self.search_epoch += 1;
+        self.search_cancel.store(true, Ordering::Release);
+        self.search_cancel = Default::default();
+        self.clear_hits();
+        self.searching = !self.query.is_empty();
+        if !self.searching {
+            return Task::none();
+        }
+        let epoch = self.search_epoch;
+        let sheets = self.history.sheets.clone();
+        let token = self.search_cancel.clone();
+        let needle = self.query.clone();
+        let only = (!self.all_pages).then_some(self.page);
+        Task::perform(
+            async move {
+                jobs::search(sheets, needle, only, &token)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            },
+            move |r| PdfMessage::Found(epoch, r),
+        )
+    }
+    fn jump_to(&mut self, page: usize, pt: Option<Point>) -> Task<PdfMessage> {
+        let previous = self.page;
+        self.page = page.min(self.page_count() - 1);
+        self.jump = (self.page + 1).to_string();
+        self.layout.goto(self.page);
+        if let Some(pt) = pt
+            && let Ok(v) = self.layout.transform(&self.history.sheets, self.page)
+        {
+            let v = v.to_view(pt);
+            self.layout.scroll(
+                v.x - self.layout.viewport[0] * 0.4,
+                v.y - self.layout.viewport[1] * 0.2,
+            );
+        }
+        self.refresh_after_navigation(previous)
+    }
+    fn refresh_after_navigation(&mut self, previous: usize) -> Task<PdfMessage> {
+        let tiles = self.refresh();
+        if self.page != previous && self.show_find && !self.all_pages && !self.query.is_empty() {
+            Task::batch([tiles, self.find(false)])
+        } else {
+            tiles
+        }
+    }
+    fn show_hit(&mut self) -> Task<PdfMessage> {
+        if let Some((i, h)) = self.hits.hits.get(self.hit) {
+            let point = h.quads.first().map(|q| q.points[0]);
+            self.jump_to(*i, point)
+        } else {
+            Task::none()
+        }
+    }
+    fn destination(&mut self, d: Destination) -> io::Result<Task<PdfMessage>> {
+        let index = self
+            .history
+            .sheets
+            .iter()
+            .position(|s| s.id() == d.page)
+            .ok_or_else(|| invalid("目录目标页面已删除"))?;
+        let crop = self.history.sheets[index].source.pdf.pages()[self.history.sheets[index].index]
+            .geometry
+            .effective_crop()?;
+        let default = Point {
+            x: crop.x,
+            y: crop.y + crop.height,
+        };
+        let (point, zoom) = match d.view {
+            DestinationView::Xyz { left, top, zoom } => (
+                Some(Point {
+                    x: left.unwrap_or(default.x),
+                    y: top.unwrap_or(default.y),
+                }),
+                zoom.filter(|z| *z > 0.)
+                    .map(|z| Zoom::Percent((z * 100.).round().clamp(50., 400.) as u16)),
+            ),
+            DestinationView::FitH(y) | DestinationView::FitBH(y) => {
+                (y.map(|y| Point { x: default.x, y }), Some(Zoom::FitWidth))
+            }
+            DestinationView::FitV(x) | DestinationView::FitBV(x) => {
+                (x.map(|x| Point { x, y: default.y }), Some(Zoom::FitPage))
+            }
+            DestinationView::FitR([x, _, _, y]) => (Some(Point { x, y }), None),
+            _ => (None, Some(Zoom::FitPage)),
+        };
+        if let Some(zoom) = zoom {
+            self.zoom = zoom;
+            self.layout
+                .arrange(&self.history.sheets, self.layout.viewport, self.zoom)?;
+        }
+        Ok(self.jump_to(index, point))
+    }
+    fn point(&self, x: f64, y: f64) -> Option<(usize, Point)> {
+        let i = self.layout.at(x, y)?;
+        Some((
+            i,
+            self.layout
+                .transform(&self.history.sheets, i)
+                .ok()?
+                .to_pdf(Point { x, y }),
+        ))
+    }
+    fn select(&mut self, x: f64, y: f64) -> io::Result<()> {
+        if let Some((i, a)) = self.drag
+            && let Some(l) = self.scene.layers.get(&i)
+        {
+            let p = self
+                .layout
+                .transform(&self.history.sheets, i)?
+                .to_pdf(Point { x, y });
+            if let Some(hit) = l.select_between(a, p)? {
+                self.selection = Some((i, hit))
+            }
+        }
+        Ok(())
+    }
+    fn request_copy(&mut self, e: PdfEffect) -> Option<PdfEffect> {
+        if self.signed() && (self.dirty() || matches!(e, PdfEffect::Extract(_))) {
+            self.copy_confirm = Some(e);
+            None
+        } else {
+            Some(e)
+        }
+    }
+    pub fn update(&mut self, m: PdfMessage) -> (Task<PdfMessage>, Option<PdfEffect>) {
+        match self.handle(m) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = e.to_string();
+                (Task::none(), None)
+            }
+        }
+    }
+    fn handle(&mut self, m: PdfMessage) -> io::Result<(Task<PdfMessage>, Option<PdfEffect>)> {
+        let mut fx = None;
+        let mut task = Task::none();
+        use PdfMessage::*;
+        match m {
+            Rendered(epoch, r) => {
+                if epoch == self.epoch && self.active {
+                    self.rendering = false;
+                    match r {
+                        Ok(scene) => self.scene = scene,
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            Found(epoch, r) => {
+                if epoch == self.search_epoch && self.active {
+                    self.searching = false;
+                    match r {
+                        Ok(result) => {
+                            self.hits = result;
+                            self.hit = 0;
+                            if self.reveal_first_hit {
+                                task = self.show_hit();
+                            }
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            Size(w, h) => {
+                if [w, h] != self.layout.viewport && w >= 32. && h >= 32. {
+                    let page = self.page;
+                    self.layout
+                        .arrange(&self.history.sheets, [w, h], self.zoom)?;
+                    task = self.jump_to(page, None)
+                }
+            }
+            ScaleFactor(n) => {
+                if n.is_finite() && (n.clamp(0.5, 4.) - self.dpi).abs() > 1e-6 {
+                    self.dpi = n.clamp(0.5, 4.);
+                    task = self.refresh();
+                }
+            }
+            Scroll(x, y) => {
+                let old = self.layout.offset;
+                self.layout.scroll(x, y);
+                if old != self.layout.offset {
+                    let previous = self.page;
+                    self.page = self.layout.center_page();
+                    self.jump = (self.page + 1).to_string();
+                    task = self.refresh_after_navigation(previous)
+                }
+            }
+            Goto(p) => task = self.jump_to(p, None),
+            GoDestination(d) => task = self.destination(d)?,
+            Zoom(z) => {
+                self.zoom = z;
+                self.layout
+                    .arrange(&self.history.sheets, self.layout.viewport, z)?;
+                task = self.jump_to(self.page, None);
+            }
+            Down(x, y) => {
+                if let Some((i, p)) = self.point(x, y) {
+                    self.page = i;
+                    self.jump = (i + 1).to_string();
+                    if self.note_mode {
+                        self.note_position = Some((i, p));
+                        self.note_mode = false;
+                        self.note.clear();
+                        task = iced::widget::operation::focus("wenlan-pdf-note");
+                    } else {
+                        self.drag = None;
+                        self.selection = None;
+                        if let Some(layer) = self.scene.layers.get(&i)
+                            && layer.kind == PageTextKind::Text
+                            && layer.hit_test(p).is_some()
+                        {
+                            self.drag = Some((i, p));
+                            self.select(x, y)?
+                        }
+                        if let Some(notes) = self.scene.notes.get(&i) {
+                            for a in notes.iter() {
+                                if let wenlan_pdf::annotations::Annotation::Note { rect, contents } =
+                                    a
+                                    && p.x >= rect.x
+                                    && p.x <= rect.x + rect.width
+                                    && p.y >= rect.y
+                                    && p.y <= rect.y + rect.height
+                                {
+                                    self.opened_note = Some(contents.clone());
+                                }
+                            }
+                        }
+                        for a in &self.history.sheets[i].marks {
+                            if let Mark::Note(at, s) = a
+                                && p.x >= at.x
+                                && p.x <= at.x + 18.
+                                && p.y >= at.y
+                                && p.y <= at.y + 18.
+                            {
+                                self.opened_note = Some(s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Drag(x, y) => self.select(x, y)?,
+            Up(x, y) => {
+                self.select(x, y)?;
+                self.drag = None;
+            }
+            Find => {
+                self.show_find = !self.show_find;
+                if self.show_find {
+                    task = iced::widget::operation::focus("wenlan-pdf-find");
+                }
+            }
+            SearchText(s) => {
+                self.query = s;
+                task = self.find(true);
+            }
+            Search => task = self.find(true),
+            AllPages(enabled) => {
+                self.all_pages = enabled;
+                task = self.find(true);
+            }
+            NextHit(next) => {
+                if !self.hits.hits.is_empty() {
+                    let n = self.hits.hits.len();
+                    self.hit = (self.hit + if next { 1 } else { n - 1 }) % n;
+                    task = self.show_hit();
+                }
+            }
+            CopySelection => {
+                if let Some((i, h)) = &self.selection
+                    && let Some(l) = self.scene.layers.get(i)
+                    && let Some(text) = l.text.get(h.bytes.clone())
+                {
+                    fx = Some(PdfEffect::CopyText(text.into()))
+                }
+            }
+            ToggleOrganizer => self.organize = !self.organize,
+            ToggleSidebar => self.sidebar = !self.sidebar,
+            ShowOutlines(b) => {
+                self.outlines = b;
+                self.outline_offset = 0;
+            }
+            OutlineOffset(start) => self.outline_offset = start,
+            Rotate(d) => {
+                self.history.change(Change::Rotate(self.page, d))?;
+                task = self.changed("页面旋转已加入本地草稿")?
+            }
+            Move(d) => {
+                let to = self
+                    .page
+                    .saturating_add_signed(d as isize)
+                    .min(self.page_count() - 1);
+                if self.page != to {
+                    self.history.change(Change::Move(self.page, to))?;
+                    self.page = to;
+                    task = self.changed("页序已更新")?
+                }
+            }
+            Delete => {
+                self.delete_confirm = true;
+            }
+            ConfirmDelete(yes) => {
+                self.delete_confirm = false;
+                if yes {
+                    self.history.change(Change::Delete(self.page))?;
+                    task = self.changed("页面已移出草稿，可撤销")?;
+                }
+            }
+            Range(s) => self.range = s,
+            Extract => {
+                let pages = wenlan_pdf::pages::parse_page_range(&self.range, self.page_count())?;
+                fx = self.request_copy(PdfEffect::Extract(pages))
+            }
+            Merge => fx = Some(PdfEffect::PickMerge),
+            AddHighlight(color) => {
+                let (i, hit) = self
+                    .selection
+                    .as_ref()
+                    .ok_or_else(|| invalid("先在文字层拖选文字"))?;
+                self.history
+                    .change(Change::Highlight(*i, hit.quads.clone().into(), color))?;
+                task = self.changed("高亮批注已加入本地草稿")?;
+            }
+            NoteMode => {
+                self.note_position = None;
+                self.note_mode = !self.note_mode;
+                if self.note_mode {
+                    self.status = "单击页面放置便签".into();
+                }
+            }
+            NoteText(s) => self.note = s,
+            ApplyNote => {
+                if let Some((i, p)) = self.note_position
+                    && !self.note.trim().is_empty()
+                {
+                    self.history.change(Change::Note(i, p, self.note.clone()))?;
+                    task = self.changed("文字便签已加入本地草稿")?
+                }
+            }
+            CancelNote => {
+                self.opened_note = None;
+                self.note_mode = false;
+                self.note_position = None;
+            }
+            Undo | Redo => {
+                if self.history.undo(matches!(m, Redo)) {
+                    task = self.changed("草稿历史已更新")?
+                }
+            }
+            RequestOriginal => {
+                if self.copy_only() {
+                    return Err(invalid("此文件仅支持另存独立副本"));
+                }
+                self.original_confirm = true
+            }
+            WriteOriginal => {
+                self.original_confirm = false;
+                if self.copy_only() {
+                    return Err(invalid("此文件仅支持另存独立副本"));
+                }
+                fx = Some(PdfEffect::WriteOriginal)
+            }
+            SaveCopy => fx = self.request_copy(PdfEffect::SaveCopy),
+            ConfirmCopy => fx = self.copy_confirm.take(),
+            CancelCopy => {
+                self.original_confirm = false;
+                self.copy_confirm = None;
+            }
+            PageNumber(s) => self.jump = s,
+            JumpPage => {
+                let p = self
+                    .jump
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| invalid("请输入有效页码"))?;
+                if p == 0 || p > self.page_count() {
+                    return Err(invalid("页码超出范围"));
+                }
+                task = self.jump_to(p - 1, None);
+            }
+        }
+        Ok((task, fx))
+    }
+}
+impl Drop for PdfView {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.search_cancel.store(true, Ordering::Release);
+    }
+}

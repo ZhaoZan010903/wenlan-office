@@ -60,6 +60,8 @@ struct Undo {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
+    /// Structural edits may affect headings, references or statistics outside the edited block.
+    pub reindexed: bool,
     pub highlighted_lines: usize,
     pub blocks: Vec<usize>,
 }
@@ -128,8 +130,28 @@ impl Document {
     pub fn source(&self) -> &str {
         &self.source
     }
+
+    /// Enumerate resource destinations without shaping or rasterizing hidden blocks.
+    pub fn image_references(&self) -> Vec<String> {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let mut seen = std::collections::BTreeSet::new();
+        for event in Parser::new(&self.source) {
+            if let Event::Start(Tag::Image { dest_url, .. }) = event {
+                seen.insert(dest_url.into_string());
+            }
+        }
+        seen.into_iter().collect()
+    }
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+    /// Release only derived, tab-local data when a host hides this editor.
+    pub fn release_projection_cache(&mut self) {
+        self.caches.clear();
+        self.images.clear();
+    }
+    pub fn clear_image_bindings(&mut self) {
+        self.images.clear();
     }
     pub fn line_count(&self) -> usize {
         self.lines.len()
@@ -166,6 +188,9 @@ impl Document {
             self.folded.insert(block);
         }
         Ok(())
+    }
+    pub fn is_folded(&self, block: usize) -> bool {
+        self.folded.contains(&block)
     }
     pub fn focus_mask(&self, index: usize) -> bool {
         !self.view.focus || index == self.block_at(self.view.head)
@@ -314,6 +339,7 @@ impl Document {
                     }
                 }
             } else {
+                self.last_work.reindexed = true;
                 let old = std::mem::take(&mut self.blocks);
                 self.lines = lines(&self.source);
                 self.blocks = index(&self.source, &self.lines);
@@ -399,6 +425,26 @@ impl Document {
     }
     pub fn line_range(&self, i: usize) -> Option<Range<usize>> {
         self.lines.get(i).map(|l| l.start..l.end)
+    }
+    /// Only allocate decorations for the requested viewport. The edit transaction
+    /// already updates any initialized cache for the changed fence.
+    pub fn highlight_lines(
+        &mut self,
+        i: usize,
+        visible: Range<usize>,
+    ) -> io::Result<Vec<HighlightSpan>> {
+        self.extract_code(i)?;
+        if !self.caches.contains_key(&i) {
+            self.ensure_highlight(i)?;
+        }
+        let block = &self.blocks[i];
+        let first = self.line_at(block.body.start);
+        let cache = &self.caches[&i];
+        let mut spans = Vec::new();
+        for line in first.max(visible.start)..visible.end.min(block.lines.end) {
+            spans.extend(cache.line_spans(line - first, self.lines[line].start));
+        }
+        Ok(spans)
     }
     pub fn raw_mark(&self, r: Range<usize>) -> Option<&str> {
         self.source.get(r)

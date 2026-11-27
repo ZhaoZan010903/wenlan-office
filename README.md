@@ -101,7 +101,7 @@ wenlan-office/
 | **Step 5A** | `wenlan-pdf`（Hayro 有界渲染、旋转/CropBox/UserUnit 精确坐标、高亮/中文便签、页面重组、Poppler + pypdf 独立回读） | 已完成并推送 | [STEP-5A-ACCEPTANCE.md](docs/architecture/STEP-5A-ACCEPTANCE.md) |
 | **Step 5B** | `wenlan-canvas`（R 树检索、正交避障路由、BPMN/泳道事务、Mermaid 围栏、SVG/PNG/JSON 导出；1,000 节点 / 1,500 边拖动 P95 ≈ 1.05–1.55 ms） | 已完成并推送 | [STEP-5B-ACCEPTANCE.md](docs/architecture/STEP-5B-ACCEPTANCE.md) |
 | **Step 5C** | `wenlan-doc`（100 MiB TXT Piece Table、Typora 级 Markdown/代码块、共享数学盒、Word 分页器与双路可搜索 PDF） | 已完成并推送 | [STEP-5C-ACCEPTANCE.md](docs/architecture/STEP-5C-ACCEPTANCE.md) |
-| **Step 6** | `wenlan-app` 桌面首发（主壳、文件中心、工作区树、多标签与 PDF / Markdown / TXT 完整交互编辑器） | 进行中 | — |
+| **Step 6** | `wenlan-app` 桌面首发（主壳、文件中心、工作区树、多标签与 PDF / Markdown / TXT 完整交互编辑器） | 已推送阶段快照，待完成验收 | [交接记录](docs/architecture/STEP-6-ACCEPTANCE.md) |
 | **Step 7** | `wenlan-app` 数据工作台（百万行电子表格、多维表格三视图与块式电子文档 UI） | 待开始 | — |
 | **Step 8A** | `wenlan-app` 专业版面与打印（Word 分页 UI、PPT 动画放映、流程图白板 UI 与 Windows XPS 物理打印） | 待开始 | — |
 | **Step 8B** | 全套 6 软件互操作总验（Word / WPS / Excel / PPT / Typora / Poppler）、基础机性能基准与 Windows 安装包 / 便携离线 ZIP | 待开始 | — |

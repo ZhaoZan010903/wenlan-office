@@ -2,6 +2,7 @@
 mod packages;
 mod paths;
 mod publish;
+mod recycle;
 mod snapshots;
 #[cfg(test)]
 mod tests;
@@ -52,8 +53,18 @@ pub struct DirectoryEntry {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSaveState {
+    Bound,
+    Draft,
+    Written,
+}
+
 pub struct FileCenter<'a> {
+    // Keep artifacts in the active generation; deny external access to every
+    // generation, journal and backup under the owning profile.
     profile: PathBuf,
+    protected_home: PathBuf,
     conn: &'a Connection,
 }
 fn format(path: &Path) -> Result<FileFormat> {
@@ -102,12 +113,31 @@ fn revision(reader: &mut File) -> Result<(Sha256Digest, u64)> {
 
 impl<'a> FileCenter<'a> {
     pub(crate) fn check_external(&self, path: &Path) -> Result<()> {
-        protect(&self.profile, path)
+        protect(&self.protected_home, path)
+    }
+    fn write_transaction(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        // Reserve the WAL writer before reading a revision. A deferred read
+        // snapshot cannot upgrade after an indexer or another editor commits.
+        rusqlite::Transaction::new_unchecked(self.conn, rusqlite::TransactionBehavior::Immediate)
     }
     pub fn open(profile: &Path, conn: &'a Connection) -> Result<Self> {
+        Self::open_generation(profile, profile, conn)
+    }
+    pub(crate) fn open_generation(
+        profile: &Path,
+        home: &Path,
+        conn: &'a Connection,
+    ) -> Result<Self> {
         let _pin = DirectoryGuard::acquire(profile)?;
+        let profile = dunce::canonicalize(profile)?;
+        let protected_home = dunce::canonicalize(home)?;
+        ensure!(
+            within(&protected_home, &profile)?,
+            "generation outside profile"
+        );
         Ok(Self {
-            profile: dunce::canonicalize(profile)?,
+            profile,
+            protected_home,
             conn,
         })
     }
@@ -126,7 +156,11 @@ impl<'a> FileCenter<'a> {
         let _pin = DirectoryGuard::acquire(path)?;
         let root = dunce::canonicalize(path)?;
         ensure!(
-            !within(&self.profile, &root)?,
+            !self.parked(&root)?,
+            "restore recycled directory before authorizing it"
+        );
+        ensure!(
+            !within(&self.protected_home, &root)?,
             "profile cannot be the file center root"
         );
         self.import_root(&root)
@@ -134,7 +168,7 @@ impl<'a> FileCenter<'a> {
     pub fn import_root(&self, path: &Path) -> Result<()> {
         paths::lexical(path)?;
         ensure!(
-            !within(&self.profile, path)?,
+            !within(&self.protected_home, path)?,
             "profile cannot be the file center root"
         );
         self.conn.execute("INSERT INTO file_settings VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[text(path)?])?;
@@ -152,7 +186,7 @@ impl<'a> FileCenter<'a> {
             .map(Into::into))
     }
     pub(crate) fn bound_path(&self, id: FileId) -> Result<PathBuf> {
-        Ok(PathBuf::from(
+        let path = PathBuf::from(
             self.conn
                 .query_row(
                     "SELECT path FROM files WHERE file_id=?1 AND trashed=0",
@@ -160,13 +194,16 @@ impl<'a> FileCenter<'a> {
                     |r| r.get::<_, String>(0),
                 )
                 .context("unknown or removed local file")?,
-        ))
+        );
+        ensure!(!self.parked(&path)?, "restore recycled item before editing");
+        Ok(path)
     }
     fn relative(&self, s: &str) -> Result<PathBuf> {
         let root = self.root()?.context("choose a local directory first")?;
         let _pin = DirectoryGuard::acquire(&root)?;
         let p = child(&root, s)?;
-        ensure!(!within(&self.profile, &p)?, "profile is protected");
+        ensure!(!within(&self.protected_home, &p)?, "profile is protected");
+        ensure!(!self.parked(&p)?, "restore recycled item before editing");
         Ok(p)
     }
     pub fn list(&self, relative: &str) -> Result<Vec<DirectoryEntry>> {
@@ -177,7 +214,7 @@ impl<'a> FileCenter<'a> {
             let item = entry?;
             let p = item.path();
             let ft = item.file_type()?;
-            if !ft.is_file() && !ft.is_dir() || within(&self.profile, &p)? {
+            if !ft.is_file() && !ft.is_dir() || within(&self.protected_home, &p)? {
                 continue;
             }
             if ft.is_dir() {
@@ -204,7 +241,7 @@ impl<'a> FileCenter<'a> {
         let parent = self.relative(relative)?;
         let _pin = DirectoryGuard::acquire(&parent)?;
         let target = parent.join(valid_name(name)?);
-        protect(&self.profile, &target)?;
+        protect(&self.protected_home, &target)?;
         fs::create_dir(&target)?;
         Ok(target)
     }
@@ -216,7 +253,8 @@ impl<'a> FileCenter<'a> {
     }
     pub fn open_path(&self, path: &Path) -> Result<OpenFile> {
         let path = normalized(path)?;
-        protect(&self.profile, &path)?;
+        ensure!(!self.parked(&path)?, "restore recycled item before opening");
+        protect(&self.protected_home, &path)?;
         let format = format(&path)?;
         let mut reader = read_file(&path, true)?;
         let (sha256, bytes) = revision(&mut reader)?;
@@ -245,7 +283,7 @@ impl<'a> FileCenter<'a> {
     }
     pub fn checked_original(&self, id: FileId, expected: Sha256Digest) -> Result<File> {
         let path = self.bound_path(id)?;
-        protect(&self.profile, &path)?;
+        protect(&self.protected_home, &path)?;
         let mut file = read_file(&path, false)?;
         ensure!(revision(&mut file)?.0 == expected, "disk original changed");
         Ok(file)
@@ -264,6 +302,30 @@ impl<'a> FileCenter<'a> {
         }
         Ok(result)
     }
+
+    /// Last known state of a registered disk file. The file center can display
+    /// the last checked digest without opening or hashing large disk sources.
+    pub fn recorded_save_state(&self, path: &Path) -> Result<Option<FileSaveState>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT max(b.dirty), max(b.base_sha256 IS NOT NULL AND b.base_sha256=f.observed_sha
+                AND EXISTS(SELECT 1 FROM write_receipts w WHERE w.file_id=b.file_id
+                    AND w.sha256=b.base_sha256 AND w.output_rev=b.saved_doc_rev))
+             FROM files f JOIN bindings b ON b.file_id=f.file_id
+             WHERE f.path_key=? AND f.trashed=0 GROUP BY f.file_id",
+        )?;
+        Ok(q.query_row([key(path)?], |r| {
+            let dirty: bool = r.get(0)?;
+            let written: bool = r.get::<_, Option<bool>>(1)?.unwrap_or(false);
+            Ok(if dirty {
+                FileSaveState::Draft
+            } else if written {
+                FileSaveState::Written
+            } else {
+                FileSaveState::Bound
+            })
+        })
+        .optional()?)
+    }
     pub fn import_file(
         &self,
         id: FileId,
@@ -273,7 +335,7 @@ impl<'a> FileCenter<'a> {
     ) -> Result<()> {
         paths::lexical(path)?;
         format(path)?;
-        ensure!(!within(&self.profile, path)?, "profile is protected");
+        ensure!(!within(&self.protected_home, path)?, "profile is protected");
         self.conn.execute("INSERT INTO files(file_id,path,path_key,observed_sha,recent) VALUES(?1,?2,?3,?4,?5)
         ON CONFLICT(file_id) DO UPDATE SET observed_sha=COALESCE(excluded.observed_sha,observed_sha) WHERE path_key=excluded.path_key",
         params![id.to_bytes(),text(path)?,key(path)?,expected,order])?;
@@ -313,7 +375,7 @@ impl<'a> FileCenter<'a> {
     /// Bind the exact revision opened by the editor. An existing dirty binding
     /// is returned as-is so reopening a tab cannot discard its draft.
     pub fn bind_document(&self, file: &DiskFile, doc: DocumentId) -> Result<Binding> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let current: u64 = tx.query_row(
             "SELECT doc_rev FROM documents WHERE doc_id=?",
             [doc.to_bytes()],
@@ -443,7 +505,7 @@ impl<'a> FileCenter<'a> {
     }
     fn record_location(&self, src: &Path, target: Option<&Path>) -> Result<()> {
         let identity = paths::object_identity(src)?.context("relocation source is missing")?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         self.guard_mutation(src)?;
         if let Some(dst) = target {
             self.guard_mutation(dst)?;
@@ -456,7 +518,7 @@ impl<'a> FileCenter<'a> {
         Ok(())
     }
     fn apply_location(&self, src: &Path, target: Option<&Path>) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         for (id, p) in self.affected(src)? {
             if let Some(dst) = target {
                 let suffix: PathBuf = p.components().skip(src.components().count()).collect();
@@ -533,8 +595,8 @@ impl<'a> FileCenter<'a> {
         Ok(())
     }
     fn relocate(&self, src: &Path, target: &Path) -> Result<()> {
-        protect(&self.profile, src)?;
-        protect(&self.profile, target)?;
+        protect(&self.protected_home, src)?;
+        protect(&self.protected_home, target)?;
         let _src_parent = DirectoryGuard::acquire(src.parent().context("no source parent")?)?;
         let _dst_parent = DirectoryGuard::acquire(target.parent().context("no target parent")?)?;
         if src.is_dir() {
@@ -594,7 +656,7 @@ impl<'a> FileCenter<'a> {
     pub fn trash(&self, relative: &str) -> Result<()> {
         ensure!(!relative.is_empty(), "cannot trash library root");
         let p = self.relative(relative)?;
-        protect(&self.profile, &p)?;
+        protect(&self.protected_home, &p)?;
         let _pin = DirectoryGuard::acquire(p.parent().context("missing parent")?)?;
         if p.is_dir() {
             DirectoryGuard::acquire(&p)?;

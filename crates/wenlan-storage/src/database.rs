@@ -39,6 +39,7 @@ const JOURNAL_VERSION: i64 = 2;
 pub struct Database {
     conn: Connection,
     path: PathBuf,
+    pub(crate) profile_home: PathBuf,
 }
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -118,17 +119,24 @@ impl Database {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
+        let path = dunce::canonicalize(path)?;
+        let profile_home = path
+            .parent()
+            .context("missing profile directory")?
+            .to_owned();
         Ok(Self {
             conn,
-            path: dunce::canonicalize(path)?,
+            path,
+            profile_home,
         })
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn file_center(&self) -> Result<crate::files::FileCenter<'_>> {
-        crate::files::FileCenter::open(
+        crate::files::FileCenter::open_generation(
             self.path.parent().context("missing profile directory")?,
+            &self.profile_home,
             &self.conn,
         )
     }

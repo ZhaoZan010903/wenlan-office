@@ -109,6 +109,8 @@ pub enum ImeEvent {
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::choose_path;
 #[cfg(target_os = "windows")]
 pub use windows::{
     attach, cancel, detach, drain, focus, layout_changed, profile_description, sync,

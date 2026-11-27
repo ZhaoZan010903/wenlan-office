@@ -207,6 +207,10 @@ impl Document {
         let mut diagnostics: Vec<_> = p.diagnostic.clone().into_iter().collect();
         let b = &self.blocks[p.block];
         let mut style = TextStyle::default();
+        if let BlockKind::Heading(level) = b.kind {
+            // Keep the hierarchy identical in the editable preview and exported PDF.
+            style.size_pt = [22., 17., 14., 12.5, 12., 11.][usize::from(level.clamp(1, 6) - 1)];
+        }
         let only_figure = (p.diagram.is_some() || p.math.is_some()) && !p.show_source;
         if !only_figure {
             if matches!(b.kind, BlockKind::Fence { .. }) && !p.folded {

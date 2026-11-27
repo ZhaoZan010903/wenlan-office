@@ -1,5 +1,7 @@
 use super::{ImeEvent, PixelRect, Snapshot, replacement};
+mod dialogs;
 mod host;
+pub(crate) use dialogs::choose_path;
 mod profile;
 pub use profile::use_test_pinyin;
 mod store;

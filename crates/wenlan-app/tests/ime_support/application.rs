@@ -259,7 +259,8 @@ unsafe extern "system" fn find(hwnd: HWND, token: LPARAM) -> windows::core::BOOL
         if pid == item.0 && IsWindowVisible(hwnd).as_bool() {
             let mut title = [0u16; 128];
             let n = GetWindowTextW(hwnd, &mut title);
-            if String::from_utf16_lossy(&title[..n.max(0) as usize]).contains("原生渲染与输入探针")
+            let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
+            if title.contains("原生渲染与输入探针") || title == "文澜 WenLan · 本地办公"
             {
                 item.1 = hwnd;
                 return windows::core::BOOL(0);
@@ -457,5 +458,155 @@ fn desktop_probe_replaces_selection_and_undoes_exactly_once()
     }
     frame::Frame::capture(hwnd)?.save(&format!("{prefix}-undo"))?;
     println!("selection restored; evidence {}", dir.display());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and the installed Microsoft Pinyin profile"]
+#[allow(
+    unsafe_code,
+    reason = "Identify and foreground only the newly launched private desktop worker; reuse foreground-guarded SendInput for every key"
+)]
+fn desktop_writing_pinyin_replaces_and_undoes_in_real_markdown_and_txt() -> anyhow::Result<()> {
+    use wenlan_app::local::Local;
+    let exe = std::env::var_os("WENLAN_IME_APP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_wenlan-app")));
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    let disk = temp.path().join("disk");
+    std::fs::create_dir(&disk)?;
+    Local::open(&profile)?.select_root(&disk)?;
+    // SAFETY: GetForegroundWindow does not dereference a caller-owned pointer.
+    let old = unsafe { GetForegroundWindow() };
+    for ext in ["md", "txt"] {
+        let path = disk.join(format!("微软拼音.{ext}"));
+        let original = "甲旧字乙";
+        std::fs::write(&path, original)?;
+        let trace = temp.path().join(format!("{ext}.txt"));
+        let mut command = Command::new(&exe);
+        if std::env::var_os("WENLAN_IME_SOFTWARE").is_some() {
+            command.arg("--software").env("ICED_BACKEND", "tiny-skia");
+        }
+        let child = command
+            .arg("--desktop-worker")
+            .arg("--profile")
+            .arg(&profile)
+            .arg(&path)
+            .env("WENLAN_PROBE_MICROSOFT_PINYIN", "1")
+            .env("WENLAN_STEP6_IME_TRACE", &trace)
+            .spawn()?;
+        let mut worker = Worker(child, HWND::default(), old);
+        for _ in 0..350 {
+            let mut found = (worker.0.id(), HWND::default());
+            // SAFETY: EnumWindows borrows this live (spawned PID, HWND) pair synchronously.
+            let _ = unsafe {
+                EnumWindows(
+                    Some(find),
+                    LPARAM((&mut found as *mut (u32, HWND)) as isize),
+                )
+            };
+            if !found.1.is_invalid() {
+                worker.1 = found.1;
+                break;
+            }
+            anyhow::ensure!(
+                worker.0.try_wait()?.is_none(),
+                "desktop worker exited before its window was created"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let hwnd = worker.1;
+        anyhow::ensure!(!hwnd.is_invalid(), "owned desktop window did not appear");
+        println!("{ext}: found owned desktop HWND for PID {}", worker.0.id());
+        let db = Local::worker(&profile)?;
+        let mut bound = false;
+        for _ in 0..180 {
+            let metadata = db.inspect(&path)?.metadata;
+            if db.existing_binding(&metadata)?.is_some() {
+                bound = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::ensure!(bound, "{ext} did not open as a bound writable tab");
+        println!("{ext}: document bound to {}", profile.display());
+        // Let the previous private window's destruction and TSF profile change
+        // finish before foregrounding this document.
+        thread::sleep(Duration::from_millis(900));
+        activate_hit_checked(hwnd, true)?;
+        println!("{ext}: verified foreground and focused HWND");
+        let select_original = || -> WResult<()> {
+            for (vk, shift) in [
+                (VK_HOME, false),
+                (VK_RIGHT, false),
+                (VK_RIGHT, true),
+                (VK_RIGHT, true),
+            ] {
+                if shift {
+                    chord(hwnd, &[VK_SHIFT.0, vk.0])?;
+                } else {
+                    key(hwnd, vk.0)?;
+                }
+                thread::sleep(Duration::from_millis(110));
+            }
+            Ok(())
+        };
+        use anyhow::Context;
+        select_original().context("select original two characters in the owned document")?;
+        println!("{ext}: sent Home, Right, Shift+Right twice");
+        key(hwnd, b'N'.into())?;
+        if !wait_log(&trace, Duration::from_secs(4), |s| {
+            s.lines().any(|l| l.ends_with(" Start"))
+        }) {
+            chord(hwnd, &[VK_CONTROL.0, b'Z'.into()])?;
+            key(hwnd, VK_SHIFT.0)?;
+            thread::sleep(Duration::from_millis(300));
+            select_original()?;
+            key(hwnd, b'N'.into())?;
+        }
+        anyhow::ensure!(
+            wait_log(&trace, Duration::from_secs(8), |s| s
+                .lines()
+                .any(|l| l.ends_with(" Start"))),
+            "{ext}: Microsoft Pinyin did not open composition ({:?})",
+            std::fs::read_to_string(&trace)
+        );
+        println!("{ext}: TSF Start recorded");
+        for c in b"IHAO" {
+            key(hwnd, (*c).into())?;
+            thread::sleep(Duration::from_millis(220));
+        }
+        key(hwnd, VK_SPACE.0)?;
+        anyhow::ensure!(
+            wait_log(&trace, Duration::from_secs(8), |s| s
+                .lines()
+                .any(|l| l.ends_with(" Commit"))),
+            "no TSF commit for {ext}"
+        );
+        chord(hwnd, &[VK_CONTROL.0, b'S'.into()])?;
+        anyhow::ensure!(
+            wait_log(&path, Duration::from_secs(12), |s| s == "甲你好乙"),
+            "selected replacement read back from {ext}: {:?}",
+            std::fs::read_to_string(&path)?
+        );
+        chord(hwnd, &[VK_CONTROL.0, b'Z'.into()])?;
+        thread::sleep(Duration::from_millis(180));
+        chord(hwnd, &[VK_CONTROL.0, b'S'.into()])?;
+        anyhow::ensure!(
+            wait_log(&path, Duration::from_secs(12), |s| s == original),
+            "single undo did not restore {ext} bytes ({:?})",
+            std::fs::read_to_string(&path)?
+        );
+        let log = std::fs::read_to_string(&trace)?;
+        let commits = log.lines().filter(|l| l.ends_with(" Commit")).count();
+        assert_eq!(commits, 1, "{log}");
+        anyhow::ensure!(!db.backups()?.is_empty(), "save omitted file backup");
+        println!(
+            "{ext}: physical Microsoft Pinyin Start/Preedit/Commit, {commits} commit; Ctrl+S read 甲你好乙; one Ctrl+Z and Ctrl+S read 甲旧字乙; backup retained"
+        );
+        drop(worker);
+        thread::sleep(Duration::from_millis(600));
+    }
     Ok(())
 }

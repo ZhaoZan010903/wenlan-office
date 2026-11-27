@@ -129,7 +129,7 @@ impl FileCenter<'_> {
         &self,
         keep: &std::collections::HashSet<(FileId, Sha256Digest)>,
     ) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let rows = {
             let mut q = tx.prepare("SELECT b.file_id,b.base_sha256 FROM package_bases b WHERE NOT EXISTS
                 (SELECT 1 FROM binding_bases v WHERE v.file_id=b.file_id AND v.base_sha256=b.base_sha256)")?;
@@ -292,8 +292,37 @@ impl FileCenter<'_> {
             read_file(&path, true)?;
         }
         temp.persist(&path)?;
+        self.conn.execute_batch(include_str!("history.sql"))?;
         self.conn.execute("INSERT INTO file_backups VALUES(?,?) ON CONFLICT(file_id) DO UPDATE SET sha256=excluded.sha256",params![id.to_bytes(),sha])?;
         Ok(())
+    }
+    pub fn enable_backup_history(&self) -> Result<()> {
+        self.conn.execute_batch(include_str!("history.sql"))?;
+        self.conn.execute("INSERT OR IGNORE INTO file_backup_versions(file_id,sha256) SELECT file_id,sha256 FROM file_backups",[])?;
+        Ok(())
+    }
+    pub fn backup_version(&self, id: FileId, sha: Sha256Digest) -> Result<File> {
+        let current: Option<Sha256Digest> = self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM file_backups WHERE file_id=?",
+                [id.to_bytes()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current != Some(sha) {
+            ensure!(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM file_backup_versions WHERE file_id=? AND sha256=?)",params![id.to_bytes(),sha],|r|r.get::<_,bool>(0))?,"unknown backup version");
+        }
+        self.verified_blob(sha)
+    }
+    pub fn export_backup_version(
+        &self,
+        id: FileId,
+        sha: Sha256Digest,
+        target: &Path,
+    ) -> Result<()> {
+        self.check_backup_extension(id, target)?;
+        self.export_exclusive(target, self.backup_version(id, sha)?)
     }
     pub fn backup_reader(&self, id: FileId) -> Result<File> {
         let sha: Sha256Digest = self.conn.query_row(
@@ -304,15 +333,30 @@ impl FileCenter<'_> {
         self.verified_blob(sha)
     }
     pub fn export_backup(&self, id: FileId, target: &Path) -> Result<()> {
+        self.check_backup_extension(id, target)?;
+        self.export_exclusive(target, self.backup_reader(id)?)
+    }
+    fn check_backup_extension(&self, id: FileId, target: &Path) -> Result<()> {
+        // Export reads the archived blob. The original may be in the recycle
+        // bin or off-line; extension validation requires only its registered name.
+        let name: String = self.conn.query_row(
+            "SELECT path FROM files WHERE file_id=?",
+            [id.to_bytes()],
+            |row| row.get(0),
+        )?;
         ensure!(
-            format(&self.bound_path(id)?)? == format(target)?,
+            format(Path::new(&name))? == format(target)?,
             "backup extension differs"
         );
-        self.export_exclusive(target, self.backup_reader(id)?)
+        Ok(())
     }
     fn export_exclusive(&self, target: &Path, src: impl Read) -> Result<()> {
         let target = normalized(target)?;
-        protect(&self.profile, &target)?;
+        protect(&self.protected_home, &target)?;
+        ensure!(
+            !self.parked(&target)?,
+            "restore recycled item before exporting into it"
+        );
         let parent = target.parent().context("no target parent")?;
         let _pin = DirectoryGuard::acquire(parent)?;
         let mut output = NamedTempFile::new_in(parent)?;

@@ -44,7 +44,7 @@ impl FileCenter<'_> {
         data: impl Read,
     ) -> Result<Intent> {
         let path = self.bound_path(id)?;
-        protect(&self.profile, &path)?;
+        protect(&self.protected_home, &path)?;
         let observed: Option<Vec<u8>> = self.conn.query_row(
             "SELECT observed_identity FROM files WHERE file_id=?",
             [id.to_bytes()],
@@ -75,7 +75,11 @@ impl FileCenter<'_> {
         data: impl Read,
     ) -> Result<Intent> {
         let path = normalized(path)?;
-        protect(&self.profile, &path)?;
+        ensure!(
+            !self.parked(&path)?,
+            "restore recycled item before creating files in it"
+        );
+        protect(&self.protected_home, &path)?;
         format(&path)?;
         ensure!(!path.try_exists()?, "target already exists");
         let registered = self
@@ -253,7 +257,7 @@ impl FileCenter<'_> {
         for key in q.query_map([], |r| r.get::<_, String>(0))? {
             let handle = Intent(Uuid::parse_str(&key?)?);
             let w = self.load_intent(handle)?;
-            let state = protect(&self.profile, &w.path)
+            let state = protect(&self.protected_home, &w.path)
                 .and_then(|_| Self::observed(&w.path))
                 .and_then(|o| self.status(&w, &o))
                 .unwrap_or(IntentState::Conflict);
@@ -284,7 +288,7 @@ impl FileCenter<'_> {
         self.publish_locked(&self.load_intent(handle)?)
     }
     fn publish_locked(&self, w: &Work) -> Result<FileId> {
-        protect(&self.profile, &w.path)?;
+        protect(&self.protected_home, &w.path)?;
         let _guard = DirectoryGuard::acquire(w.path.parent().context("no destination parent")?)?;
         let mut observed = Self::observed(&w.path)?;
         match self.status(w, &observed)? {
@@ -354,7 +358,7 @@ impl FileCenter<'_> {
         )
     }
     fn finish(&self, w: &Work, identity: Vec<u8>) -> Result<FileId> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         tx.execute("INSERT INTO files(file_id,path,path_key,observed_sha,observed_identity,recent) VALUES(?1,?2,?3,?4,?5,(SELECT COALESCE(MAX(recent),0)+1 FROM files))
             ON CONFLICT(file_id) DO UPDATE SET observed_sha=excluded.observed_sha,observed_identity=excluded.observed_identity,recent=excluded.recent",
             params![w.file.to_bytes(),text(&w.path)?,key(&w.path)?,w.new,identity])?;
@@ -420,7 +424,7 @@ impl FileCenter<'_> {
             else {
                 continue;
             };
-            if protect(&self.profile, &p).is_err() {
+            if protect(&self.protected_home, &p).is_err() {
                 continue;
             }
             if p.try_exists()? && paths::remove_artifact(&p, sha, &id).is_err() {
@@ -442,7 +446,7 @@ impl FileCenter<'_> {
                 self.publish(*handle)?;
             } else if *state == IntentState::Conflict {
                 let w = self.load_intent(*handle)?;
-                if protect(&self.profile, &w.path).is_ok()
+                if protect(&self.protected_home, &w.path).is_ok()
                     && w.artifact("displaced").try_exists()?
                 {
                     let _lock = self.lock_file(w.file)?;

@@ -19,5 +19,7 @@ pub fn open_profile(profile: &std::path::Path) -> anyhow::Result<database::Datab
     lock.lock_shared()?;
     let path =
         migration::active_workspace(profile)?.unwrap_or_else(|| profile.join("workspace.sqlite"));
-    database::Database::open(path)
+    let mut db = database::Database::open(path)?;
+    db.profile_home = dunce::canonicalize(profile)?;
+    Ok(db)
 }

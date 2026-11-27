@@ -1,7 +1,11 @@
 //! Native graphics and input probe. Model colors are resolved only at the window boundary.
 pub mod editor;
+pub mod local;
+pub mod pdf_view;
 pub mod platform;
 pub mod render;
+pub mod ui;
+pub mod writing;
 
 use iced::futures::channel::mpsc;
 use std::sync::Mutex;

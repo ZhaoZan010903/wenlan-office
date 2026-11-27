@@ -159,24 +159,34 @@ fn combined_acp_uses_shaped_caret_and_wrapped_selection_is_clipped_to_view() {
     );
     assert!(snap.text_rect(2..4).is_none());
 }
+fn activate_owned(hwnd: HWND) -> WResult<()> {
+    activate_hit_checked(hwnd, false)
+}
 #[allow(
     unsafe_code,
-    reason = "One physical click activates only the verified topmost probe on its caption; cursor and topmost state are restored"
+    reason = "One hardware click activates only the verified owned window at its caption or its private document viewport; cursor and topmost state are restored"
 )]
-fn activate_owned(hwnd: HWND) -> WResult<()> {
+fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
     // SAFETY: Position queries write to live stack values. Each INPUT selects
     // its matching mouse union arm, and its slice lives through SendInput.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
-        if GetForegroundWindow() != hwnd {
+        if document || GetForegroundWindow() != hwnd {
             let mut old = POINT::default();
             GetCursorPos(&mut old)?;
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
-            let target = POINT {
-                x: rect.left + 60,
-                y: rect.top + 16,
+            let target = if document {
+                POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                }
+            } else {
+                POINT {
+                    x: rect.left + 60,
+                    y: rect.top + 16,
+                }
             };
             SetWindowPos(
                 hwnd,
@@ -195,9 +205,15 @@ fn activate_owned(hwnd: HWND) -> WResult<()> {
                     (((target.y as u32 & 0xffff) << 16) | (target.x as u32 & 0xffff)) as isize,
                 );
                 let hit = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(xy));
-                if hit.0 == HTCAPTION as isize {
+                if hit.0
+                    == if document {
+                        HTCLIENT as isize
+                    } else {
+                        HTCAPTION as isize
+                    }
+                {
                     println!(
-                        "activate probe by verified non-client caption hit at screen {}, {}",
+                        "activate spawned window by verified hit-test at screen {}, {}",
                         target.x, target.y
                     );
                 } else {

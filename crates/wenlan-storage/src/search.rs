@@ -444,6 +444,39 @@ pub fn search(db: &mut Connection, workspace: Uuid, query: &str, limit: usize) -
 }
 
 impl Hit {
+    /// UTF-8 excerpt around this result from the same revision; keep only a
+    /// bounded window even when a match spans two stored text pieces.
+    pub fn snippet(&self, db: &Connection, workspace: Uuid) -> Result<Option<String>> {
+        let tx = db.unchecked_transaction()?;
+        if !self.is_current(&tx, workspace)? {
+            return Ok(None);
+        }
+        let begin = self.start_byte.saturating_sub(96);
+        let stop = self
+            .end_byte
+            .saturating_add(96)
+            .min(self.start_byte.saturating_add(384));
+        let mut excerpt = String::new();
+        let mut pos = 0_u64;
+        visit(&tx, &self.kind, &self.entity, |piece| {
+            let end = pos + piece.len() as u64;
+            if end > begin && pos < stop {
+                let mut a = begin.saturating_sub(pos) as usize;
+                let mut z = (stop - pos).min(piece.len() as u64) as usize;
+                while a < z && !piece.is_char_boundary(a) {
+                    a += 1
+                }
+                while z > a && !piece.is_char_boundary(z) {
+                    z -= 1
+                }
+                excerpt.push_str(&piece[a..z]);
+            }
+            pos = end;
+            Ok(pos < stop)
+        })?;
+        tx.commit()?;
+        Ok(Some(excerpt))
+    }
     pub fn is_current(&self, db: &Connection, workspace: Uuid) -> Result<bool> {
         Ok(db.query_row(
             &format!(
