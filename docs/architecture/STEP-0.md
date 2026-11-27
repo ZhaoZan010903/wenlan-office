@@ -171,8 +171,10 @@ Step 3.5 架构验收通过，Windows 使用单一 TSF 宿主。在本机 Window
 | 3.5 | 极简原生窗口先验证 iced_wgpu 0.14、vello_hybrid、vello_cpu 与 Parley 的依赖对齐、同帧合成、Corporate Clean 底色和微软拼音候选窗跟随；IME 探针失败即切换 Windows TSF。 |
 | 4A / 4B | 先完成 OPC、XLSX/XLSM/CSV、只读 VBA 和原包补丁，再完成 DOCX/PPTX、批注修订、OMath、母版动画与保留版式替换。 |
 | 5A / 5B / 5C | 依次完成 Hayro/lopdf 阅读批注与页面重组；流程图/BPMN、端口、正交绕障、泳道及 SVG/PNG/JSON/Mermaid；100 MiB TXT、Markdown/Mermaid、Word 分页、OMath 和 Krilla 流式 PDF 输出。 |
-| 6 / 7 | 先做主壳、文件中心、工作区树及 PDF/Markdown/TXT 界面，再做电子表格、多维表、块式电子文档界面。 |
-| 8A / 8B | 先做 Word、含动画放映的 PPT、流程图白板界面及 Windows XPS 物理打印，再独立验收 Word/WPS/Excel/PPT/Typora/Poppler 互操作、性能、Windows 安装包与便携离线 ZIP。 |
+| 6 | 主壳（首页 / 文件 / 备份 / 设置 + 宣纸墨韵 Logo + 全家族 SVG 图标）及 Markdown（Typora 对齐）/ TXT / PDF（WPS PDF）完整界面。 |
+| 7 | 整体动效系统（侧栏/功能区/抽屉/切换缓动与无障碍降级）、全场景鼠标右键菜单、全套对齐快捷键调度与速查面板，以及 Step 1–6 全链路功能深度体检与缺陷清零。 |
+| 8A / 8B | 先做电子表格、Word 分页、含动画放映的 PPT 居中完整 Ribbon 界面及 Windows XPS 物理打印，再独立验收 Word/WPS/Excel/PPT/Typora/Poppler 互操作、性能基准、Windows 安装包与便携离线 ZIP。 |
+| 9（延后） | 上线独立频道「澜阁」（块式电子文档、多维表格三视图、文澜画板 ProcessOn 级矢量白板 UI，复用已封口的本地引擎）。 |
 
 每个子步骤独立验收；原章节中的整步编号指其下全部子步骤。已冻结的技术栈、单机范围、视觉令牌和性能门槛继续适用。
 
