@@ -3,7 +3,7 @@ name = "wenlan-ooxml"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Offline Open Packaging Conventions and spreadsheet file exchange for WenLan"
+description = "Offline Word, spreadsheet and presentation exchange for WenLan"
 
 [dependencies]
 wenlan-model = { path = "../wenlan-model" }

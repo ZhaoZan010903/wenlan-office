@@ -8,8 +8,8 @@ use std::{
     io::{self, Read, Seek, Write},
 };
 pub(crate) mod wire;
-mod worksheet;
-mod xml;
+pub(crate) mod worksheet;
+pub(crate) mod xml;
 use worksheet::{Point, Region};
 use xml::{Edit, insert, relation_kind, tag_edit, visit};
 
@@ -154,7 +154,10 @@ fn workbook_parts(
     }
     Ok((sheets, edits))
 }
-fn reserved<R: Read + Seek>(pkg: &mut Package<R>, part: &str) -> io::Result<Vec<Region>> {
+pub(crate) fn reserved<R: Read + Seek>(
+    pkg: &mut Package<R>,
+    part: &str,
+) -> io::Result<Vec<Region>> {
     let parts = pkg
         .relationships(part)
         .iter()

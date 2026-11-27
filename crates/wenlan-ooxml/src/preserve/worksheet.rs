@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, io};
 use wenlan_model::sheet::{MAX_COLUMNS, MAX_ROWS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) struct Point(pub u32, pub u32);
+pub(crate) struct Point(pub u32, pub u32);
 impl Point {
     pub fn parse(s: &str) -> io::Result<Self> {
         let s = s.strip_prefix('$').unwrap_or(s);
@@ -29,7 +29,7 @@ impl Point {
         }
         Ok(Self(row, col))
     }
-    fn address(self) -> String {
+    pub(crate) fn address(self) -> String {
         let mut buf = Vec::new();
         let mut col = self.1;
         while col > 0 {
@@ -43,7 +43,7 @@ impl Point {
     }
 }
 #[derive(Clone, Copy)]
-pub(super) struct Region {
+pub(crate) struct Region {
     pub first: Point,
     pub last: Point,
 }

@@ -9,7 +9,7 @@ use std::{
 
 pub(super) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
-pub(super) fn relation_kind(s: &str, local: &str) -> bool {
+pub(crate) fn relation_kind(s: &str, local: &str) -> bool {
     s.strip_prefix("http://schemas.openxmlformats.org/officeDocument/2006/relationships/")
         .or_else(|| s.strip_prefix("http://purl.oclc.org/ooxml/officeDocument/relationships/"))
         == Some(local)
@@ -119,11 +119,12 @@ pub(super) fn visit(
     }
     Ok(())
 }
-pub(super) struct Edit {
+#[derive(Clone)]
+pub(crate) struct Edit {
     pub range: Range<usize>,
     pub data: String,
 }
-pub(super) fn emit(
+pub(crate) fn emit(
     changes: Vec<Edit>,
     source: impl Read,
     writer: &mut dyn io::Write,
@@ -161,7 +162,7 @@ pub(super) fn insert(edits: &mut Vec<Edit>, at: usize, s: String) {
         data: s,
     })
 }
-pub(super) fn tag_edit(raw: &[u8], changes: &[(&str, Option<&str>)]) -> io::Result<String> {
+pub(crate) fn tag_edit(raw: &[u8], changes: &[(&str, Option<&str>)]) -> io::Result<String> {
     let src = std::str::from_utf8(raw)
         .map_err(|_| invalid("UTF-8 element required for preservation edit"))?;
     let mut out = String::new();
