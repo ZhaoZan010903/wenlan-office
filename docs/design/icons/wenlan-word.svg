@@ -1,0 +1,13 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="fi_word" x1="5" y1="3" x2="31" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#234B7A"/>
+      <stop offset="100%" stop-color="#1A385C"/>
+    </linearGradient>
+  </defs>
+  <path d="M8.5 3.5H22.2L29.5 10.8V28.5C29.5 30.7 27.7 32.5 25.5 32.5H10.5C8.3 32.5 6.5 30.7 6.5 28.5V5.5C6.5 4.4 7.4 3.5 8.5 3.5Z" fill="url(#fi_word)"/>
+  <path d="M22.2 3.5V9.2C22.2 10.1 22.9 10.8 23.8 10.8H29.5L22.2 3.5Z" fill="#FAF7F0" fill-opacity="0.34"/>
+  <path d="M10.5 28.4C13 27.1 15.5 29.7 18 28.4C20.5 27.1 23 29.7 25.5 28.4" stroke="#93C5FD" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.88"/>
+  <path d="M11.2 14.2L13.6 22.8L16.3 16.3L19 22.8L21.4 14.2" stroke="#FAF7F0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 15.5H26M24 19H26" stroke="#FAF7F0" stroke-opacity="0.7" stroke-width="1.6" stroke-linecap="round"/>
+</svg>
