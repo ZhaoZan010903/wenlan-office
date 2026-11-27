@@ -161,17 +161,18 @@ impl Frame {
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir)?;
-        let mut bmp = b"BM".to_vec();
-        bmp.extend((54 + self.bgra.len() as u32).to_le_bytes());
-        bmp.extend([0; 4]);
-        bmp.extend(54u32.to_le_bytes());
-        bmp.extend(40u32.to_le_bytes());
-        bmp.extend(self.w.to_le_bytes());
-        bmp.extend((-self.h).to_le_bytes());
-        bmp.extend(1u16.to_le_bytes());
-        bmp.extend(32u16.to_le_bytes());
-        bmp.extend([0; 24]);
-        bmp.extend(&self.bgra);
-        std::fs::write(dir.join(format!("{tag}.bmp")), bmp)
+        let mut bytes = Vec::with_capacity(self.bgra.len() / 4 * 3);
+        for pixel in self.bgra.chunks_exact(4) {
+            bytes.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        image::save_buffer_with_format(
+            dir.join(format!("{tag}.png")),
+            &bytes,
+            self.w as u32,
+            self.h as u32,
+            image::ColorType::Rgb8,
+            image::ImageFormat::Png,
+        )
+        .map_err(std::io::Error::other)
     }
 }

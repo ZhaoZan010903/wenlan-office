@@ -32,9 +32,36 @@ use wenlan_model::{
 };
 
 pub type Id = [u8; 16];
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_ID: i64 = 0x574c4e31;
 const SCHEMA_VERSION: i64 = 3;
 const JOURNAL_VERSION: i64 = 2;
+
+/// Reserve the main database writer before reading or changing its state.
+/// File services also run inside migration and desktop transactions on this connection.
+pub trait ImmediateWrite {
+    fn write_immediate<T>(&self, write: impl FnOnce(&Connection) -> Result<T>) -> Result<T>;
+
+    fn execute_immediate(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        self.write_immediate(|db| Ok(db.execute(sql, params)?))
+    }
+}
+impl ImmediateWrite for Connection {
+    fn write_immediate<T>(&self, write: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !self.is_autocommit() {
+            ensure!(
+                self.transaction_state(Some(rusqlite::MAIN_DB))?
+                    == rusqlite::TransactionState::Write,
+                "write requires an existing writer transaction"
+            );
+            return write(self);
+        }
+        let tx = Transaction::new_unchecked(self, TransactionBehavior::Immediate)?;
+        let result = write(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
 
 pub struct Database {
     conn: Connection,
@@ -45,7 +72,7 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::path::absolute(path.as_ref())?;
         let mut conn = Connection::open(&path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         fn identify(conn: &Connection) -> Result<i64> {
             let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
@@ -74,7 +101,7 @@ impl Database {
         // Two new connections may both hold read locks while asking to upgrade the
         // journal. SQLite can return BUSY immediately to avoid a lock-upgrade deadlock
         // even when busy_timeout is set. Finish the statement, then request WAL again.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
         let mode: String = loop {
             match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)) {
                 Ok(mode) => break mode,
@@ -148,7 +175,7 @@ impl Database {
     }
     pub fn create_workspace(&mut self, id: Id) -> Result<()> {
         ensure!(id != [0; 16], "zero workspace ID");
-        self.conn.execute(
+        self.conn.execute_immediate(
             "INSERT INTO workspaces(ws_id) VALUES(?) ON CONFLICT(ws_id) DO NOTHING",
             [id],
         )?;
@@ -163,6 +190,23 @@ impl Database {
     }
 
     pub fn commit(&mut self, ws: Id, op: Id, base_rev: i64, changes: &[Change]) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = Self::commit_in(&tx, ws, op, base_rev, changes)?;
+        tx.commit()?;
+        Ok(revision)
+    }
+
+    /// Append the same revision-checked journal operation within an existing
+    /// writer transaction, alongside its caller's associated database records.
+    pub fn commit_in(
+        tx: &Transaction<'_>,
+        ws: Id,
+        op: Id,
+        base_rev: i64,
+        changes: &[Change],
+    ) -> Result<i64> {
         ensure!(
             op != [0; 16] && base_rev >= 0 && !changes.is_empty(),
             "invalid operation envelope"
@@ -170,9 +214,6 @@ impl Database {
         let mut digest = Sha256::new();
         digest.update(ws);
         digest.update(base_rev.to_be_bytes());
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior = tx
             .query_row(
                 "SELECT ws_id,base_rev,commit_rev,payload_version,payload_sha256 FROM operations WHERE op_id=?",
@@ -215,7 +256,7 @@ impl Database {
         );
         let revision = current.checked_add(1).context("revision overflow")?;
         for change in changes {
-            change.apply(&tx, ws, revision)?;
+            change.apply(tx, ws, revision)?;
         }
         if changes.iter().any(|c| {
             matches!(
@@ -226,13 +267,13 @@ impl Database {
                     | Change::Active { .. }
             )
         }) {
-            validate_tree(&tx, ws)?;
+            validate_tree(tx, ws)?;
         }
         // The receipt and its parts share this transaction. Fill the digest after the
         // streaming write, before committing, so even a large frame is encoded only once.
         tx.execute("INSERT INTO operations(op_id,ws_id,base_rev,commit_rev,payload_version,payload_sha256) VALUES(?,?,?,?,?,zeroblob(32))",params![op,ws,current,revision,JOURNAL_VERSION])?;
         let mut sink = OperationWriter {
-            tx: &tx,
+            tx,
             id: op,
             ordinal: 0,
             buffer: Vec::with_capacity(65536),
@@ -249,7 +290,6 @@ impl Database {
             "UPDATE workspaces SET head_rev=? WHERE ws_id=?",
             params![revision, ws],
         )?;
-        tx.commit()?;
         Ok(revision)
     }
 }

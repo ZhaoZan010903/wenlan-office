@@ -104,7 +104,9 @@ fn original_v1_frame_and_receipt_retry_even_after_compaction() -> Result<()> {
     let from_history: Vec<Change> = serde_json::from_slice(LOG)?;
     db.commit(id(1), id(11), 1, &from_history)?;
     assert_eq!(read_block_text(&db.conn, &id(3))?, "old");
-    let tx = db.conn.transaction()?;
+    let tx = db
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE operations SET payload_version=1,payload_sha256=? WHERE op_id=?",
         params![hash, id(11)],

@@ -3,6 +3,227 @@ use std::{fs, io::Read};
 use tempfile::tempdir;
 
 #[test]
+fn rejected_first_binding_leaves_no_hidden_page_or_journal_revision() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("稿.md");
+    let mut local = Local::open(&tmp.path().join("profile"))?;
+    fs::write(&path, "初稿")?;
+    let stale = local.inspect(&path)?.metadata;
+    fs::write(&path, "更新")?;
+    let latest = local.inspect(&path)?.metadata;
+    let head = local.db.revision(DISK_WS)?;
+    assert!(local.bind(&stale).is_err());
+    assert_eq!(local.db.revision(DISK_WS)?, head);
+    let hidden: (i64, i64) = local.db.connection().query_row(
+        "SELECT (SELECT COUNT(*) FROM documents WHERE ws_id=?),
+                (SELECT COUNT(*) FROM desktop_disk_drafts)",
+        [DISK_WS],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(hidden, (0, 0));
+    assert_eq!(local.bind(&latest)?.file.sha256, latest.sha256);
+    Ok(())
+}
+
+#[test]
+fn publication_acknowledges_only_its_own_revision_and_preserves_newer_draft() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("稿.md");
+    let profile = tmp.path().join("profile");
+    let mut publisher = Local::open(&profile)?;
+    fs::write(&path, "磁盘原件")?;
+    let mut first = publisher.bind(&publisher.inspect(&path)?.metadata)?;
+    publisher.store_draft(&mut first, "已写回".as_bytes())?;
+    let published_revision = first.revision;
+    let file = publisher.load_draft(&first)?.unwrap();
+    let center = publisher.db.file_center()?;
+    let intent = center.prepare_save(
+        first.file.id,
+        first.file.sha256,
+        Some((first.doc, first.revision)),
+        file,
+    )?;
+    center.publish(intent)?;
+    let mut editor = Local::worker(&profile)?;
+    let mut second = editor.bind(&editor.inspect(&path)?.metadata)?;
+    editor.store_draft(&mut second, "另一窗的修改".as_bytes())?;
+    assert!(second.revision > published_revision);
+
+    publisher.acknowledge_publication(&mut first)?;
+    assert_eq!(first.revision, published_revision);
+    assert!(first.written && !first.dirty);
+    assert!(
+        publisher
+            .store_draft(&mut first, "过期写入".as_bytes())
+            .is_err()
+    );
+    let mut current = String::new();
+    editor
+        .load_draft(&second)?
+        .unwrap()
+        .read_to_string(&mut current)?;
+    assert_eq!(current, "另一窗的修改");
+    assert_eq!(fs::read_to_string(path)?, "已写回");
+    Ok(())
+}
+
+#[test]
+fn spaces_keep_original_pages_recent_order_and_search_scope_after_restart() -> Result<()> {
+    let tmp = tempdir()?;
+    let profile = tmp.path();
+    let mut first = Local::open(profile)?;
+    let old = first.workspace_id();
+    let parent = first.create_note("资料", None, "跨窗检索内容")?;
+    let child = first.create_note("子页", Some(parent), "")?;
+    // A previous desktop database already contains pages but has no local
+    // space names, last-opened space or page visit history.
+    first.db.connection().execute_batch("DROP TABLE desktop_recent_pages; DROP TABLE desktop_active_space; DROP TABLE desktop_spaces")?;
+    drop(first);
+    let mut local = Local::open(profile)?;
+    assert_eq!(local.workspace_id(), old);
+    assert_eq!(local.spaces()?[0].title, "我的空间");
+    assert!(local.recent_pages()?.is_empty());
+    for doc in [child, parent, child] {
+        local.record_page_open(doc)?;
+    }
+    let ids = |pages: Vec<PageRow>| pages.into_iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(ids(local.recent_pages()?), [child, parent]);
+    local.recycle_note(parent, true)?;
+    assert!(local.recent_pages()?.is_empty());
+    local.recycle_note(parent, false)?;
+    let new = local.create_space("规划")?;
+    assert_ne!(old, new);
+    assert!(local.tree()?.is_empty());
+    assert!(local.recent_pages()?.is_empty());
+    assert!(local.record_page_open(child).is_err());
+    let mut old_window = Local::worker_in(profile, old)?;
+    assert!(
+        old_window
+            .search("跨窗检索")?
+            .iter()
+            .any(|hit| hit.doc == parent)
+    );
+    assert!(local.search("跨窗检索")?.is_empty());
+    for kind in [
+        "document",
+        "spreadsheet",
+        "database",
+        "presentation",
+        "board",
+    ] {
+        let id = local.create_page(kind, kind, None)?;
+        let persisted =
+            wenlan_storage::database::read_page_content(local.db.connection(), &id.to_bytes())?;
+        assert_eq!(wenlan_storage::database::content_kind(&persisted), kind);
+    }
+    assert_eq!(local.tree()?.len(), 5);
+    assert!(local.recent_pages()?.is_empty());
+    assert!(
+        local
+            .commit_note_at(parent, old_window.page_rev(parent)?, "串写")
+            .is_err()
+    );
+    old_window.commit_note(parent, "原空间修改")?;
+    drop(local);
+    let mut reopened = Local::open(profile)?;
+    assert_eq!(reopened.workspace_id(), new);
+    assert_eq!(reopened.spaces()?.len(), 2);
+    assert!(reopened.switch_space(DISK_WS).is_err());
+    reopened.switch_space(old)?;
+    assert_eq!(reopened.note(parent)?, "原空间修改");
+    assert_eq!(ids(reopened.recent_pages()?), [child, parent]);
+    Ok(())
+}
+
+#[test]
+fn concurrent_binding_draft_and_fts_commits_survive_reopen() -> Result<()> {
+    const ROUNDS: usize = 8;
+    const EDITORS: usize = 3;
+    const REVISIONS: usize = 4;
+    let temp = tempdir()?;
+    let profile = temp.path().join("profile");
+    let mut session = Local::open(&profile)?;
+    // Use the production FTS writer directly so that each round observes its
+    // result, including any lock error, and has a nonempty queue at the start.
+    session._index.take().unwrap().shutdown()?;
+    for round in 0..ROUNDS {
+        let shared = temp.path().join(format!("shared-{round}.md"));
+        fs::write(&shared, "共用原件")?;
+        let phrase = format!("本轮索引校对{round}");
+        let note = session.create_note("索引探针", None, &phrase)?;
+        let start = std::sync::Barrier::new(EDITORS + 1);
+        let mut indexer = Local::worker(&profile)?;
+        let mut editors = Vec::new();
+        for number in 0..EDITORS {
+            let path = temp.path().join(format!("draft-{round}-{number}.txt"));
+            fs::write(&path, "磁盘原件")?;
+            editors.push((Local::worker(&profile)?, path, number));
+        }
+        let results = std::thread::scope(|scope| -> Result<Vec<_>> {
+            let mut jobs = Vec::new();
+            for (mut editor, path, number) in editors {
+                let (start, shared) = (&start, &shared);
+                jobs.push(scope.spawn(move || -> Result<_> {
+                    start.wait();
+                    let shared_doc = editor.bind(&editor.inspect(shared)?.metadata)?.doc;
+                    let mut binding = editor.bind(&editor.inspect(&path)?.metadata)?;
+                    let mut draft = String::new();
+                    for rev in 0..REVISIONS {
+                        draft = format!("草稿 {round}/{number}/{rev}");
+                        editor.store_draft(&mut binding, draft.as_bytes())?;
+                    }
+                    Ok((shared_doc, path, binding, draft))
+                }));
+            }
+            start.wait();
+            let count = wenlan_storage::search::index_pending(indexer.db.connection_mut(), 64)?;
+            assert!(count >= 2, "round {round}: title and body must be indexed");
+            assert!(
+                indexer
+                    .search(&phrase)?
+                    .iter()
+                    .any(|hit| hit.doc == note && hit.snippet == phrase)
+            );
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        })?;
+        let verifier = Local::worker(&profile)?;
+        let shared_doc = results[0].0;
+        for (same_file, path, binding, expected) in results {
+            assert_eq!(same_file, shared_doc);
+            let persisted = verifier
+                .existing_binding(&verifier.inspect(&path)?.metadata)?
+                .unwrap();
+            assert_eq!(
+                (persisted.doc, persisted.revision),
+                (binding.doc, binding.revision)
+            );
+            let mut content = String::new();
+            verifier
+                .load_draft(&persisted)?
+                .unwrap()
+                .read_to_string(&mut content)?;
+            assert_eq!(content, expected);
+            assert_eq!(fs::read_to_string(path)?, "磁盘原件");
+        }
+        let owners: usize = verifier.db.connection().query_row(
+            "SELECT count(*) FROM documents WHERE ws_id=?",
+            [DISK_WS],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            owners,
+            (round + 1) * (EDITORS + 1),
+            "orphan or missing disk page"
+        );
+    }
+    println!(
+        "{ROUNDS} rounds, {EDITORS} concurrent binders + FTS writer, {} verified draft commits",
+        ROUNDS * EDITORS * REVISIONS
+    );
+    Ok(())
+}
+
+#[test]
 fn closed_files_retain_distinct_directory_and_recent_save_labels_after_restart() -> Result<()> {
     let temp = tempdir()?;
     let profile = temp.path().join("profile");

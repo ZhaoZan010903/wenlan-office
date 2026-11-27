@@ -390,15 +390,21 @@ impl Writing {
                     self.changed()
                 }
             }
-            WritingMsg::Encoding(_) | WritingMsg::Ending(_) | WritingMsg::Bom => {
+            WritingMsg::Encoding(_)
+            | WritingMsg::FormatEncoding(..)
+            | WritingMsg::Ending(_)
+            | WritingMsg::Bom => {
                 if let Body::Text { doc, .. } = &mut self.body {
                     let f = doc.format();
-                    let enc = if let WritingMsg::Encoding(e) = msg {
-                        e
-                    } else {
-                        f.encoding
-                    };
-                    let bom = if matches!(msg, WritingMsg::Bom) {
+                    let enc =
+                        if let WritingMsg::Encoding(e) | WritingMsg::FormatEncoding(e, _) = msg {
+                            e
+                        } else {
+                            f.encoding
+                        };
+                    let bom = if let WritingMsg::FormatEncoding(_, bom) = msg {
+                        bom
+                    } else if matches!(msg, WritingMsg::Bom) {
                         !f.bom
                     } else {
                         f.bom && !matches!(enc, TextEncoding::Gbk | TextEncoding::Gb18030)
@@ -520,6 +526,7 @@ impl Writing {
                             }
                             self.message = format!("已替换 {n} 处");
                         }
+                        Some(Outcome::Printed) => self.message = "已交给系统打印程序".into(),
                         Some(Outcome::Exported(path)) => {
                             self.message = format!("PDF 已导出 · {}", path.display())
                         }
@@ -532,6 +539,17 @@ impl Writing {
         Ok(Effect::None)
     }
     pub fn start_export(&mut self, destination: PathBuf, theme: Theme) -> io::Result<Effect> {
+        self.output_pdf(destination, theme, false)
+    }
+    pub fn start_print(&mut self, destination: PathBuf, theme: Theme) -> io::Result<Effect> {
+        self.output_pdf(destination, theme, true)
+    }
+    fn output_pdf(
+        &mut self,
+        destination: PathBuf,
+        theme: Theme,
+        print: bool,
+    ) -> io::Result<Effect> {
         self.sync_images()?;
         let Body::Markdown { doc, .. } = &self.body else {
             return Err(invalid("此处导出 Markdown 文稿"));
@@ -711,7 +729,13 @@ impl Writing {
                 cancel,
                 &destination,
             )?;
-            Ok(Outcome::Exported(destination))
+            if print {
+                alive()?;
+                crate::platform::print_file(&destination)?;
+                Ok(Outcome::Printed)
+            } else {
+                Ok(Outcome::Exported(destination))
+            }
         }))
     }
 }

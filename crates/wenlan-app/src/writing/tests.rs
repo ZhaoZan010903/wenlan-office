@@ -38,6 +38,14 @@ fn markdown_preview_source_and_inline_fence_controls_preserve_the_original() -> 
     bound.extend_from_slice(raw.as_bytes());
     let mut w = Writing::markdown_bytes(bound.clone())?;
     w.frame(720., 540., &theme())?;
+    assert!(
+        !w.tools
+            .iter()
+            .any(|(_, _, m)| matches!(m, WritingMsg::CopyCode))
+    );
+    let (fence, _) = w.fence_regions[0];
+    assert!(w.hover_fence(fence.x as f32 + 2., fence.y as f32 + 2.));
+    w.frame(720., 540., &theme())?;
     let (copy, ..) = w
         .tools
         .iter()
@@ -363,6 +371,22 @@ fn export_writes_a_pdf_with_searchable_chinese_and_a_real_outline() -> Test {
 }
 
 #[test]
+fn both_task_states_indent_body_text_equally() -> Test {
+    let source = "标题\n\n- [x] 已完成\n- [ ] 待处理\n";
+    let mut w = Writing::markdown(source.into())?;
+    w.frame(740., 360., &theme())?;
+    let start = |label: &str| -> Option<f64> {
+        let offset = source.find(label)?;
+        w.boxes.iter().find(|b| b.lo == offset).map(|b| b.rect.x)
+    };
+    let checked = start("已完成").expect("checked label");
+    let empty = start("待处理").expect("unchecked label");
+    assert!((checked - empty).abs() < 1.);
+    assert!(empty - markdown_inset(740.) >= 20.);
+    Ok(())
+}
+
+#[test]
 fn table_task_and_reference_tools_resolve_against_live_source() -> Test {
     let original = "# 项目\n\n- [ ] 完成审阅\n\n| 名称 | A |\r\n| --- | --- |\n| B | 英文 |\n\n注释[^one]。\n\n[^one]: 原始说明";
     let mut w = Writing::markdown(original.into())?;
@@ -375,7 +399,7 @@ fn table_task_and_reference_tools_resolve_against_live_source() -> Test {
         .0
         .start as f32
         + 1.;
-    w.hit(15., box_y, false)?;
+    w.hit(markdown_inset(740.) as f32 + 6., box_y, false)?;
     assert!(w.source().unwrap().contains("- [x] 完成审阅"));
     assert_eq!(w.stats.done, 1);
     w.jump_source_byte(w.source().unwrap().find("名称").unwrap())?;

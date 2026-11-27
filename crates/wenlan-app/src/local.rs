@@ -3,11 +3,17 @@
 mod dialog;
 mod disk;
 mod pages;
+mod spaces;
+#[cfg(windows)]
+pub use crate::platform::known_folder;
 use anyhow::{Context, Result, ensure};
+#[cfg(not(windows))]
+pub use dialog::known_folder;
 pub use dialog::{Dialogs, NativeDialogs};
 pub use disk::{BackupRow, DirectoryRow, DiskBinding, TrashRow};
 pub use pages::{NoteMeta, PageRow, SearchRow};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+pub use spaces::SpaceRow;
 use std::{
     fs::File,
     io::Read,
@@ -17,7 +23,7 @@ use std::{
 use uuid::Uuid;
 use wenlan_model::id::{BlockId, DocumentId, FileId};
 use wenlan_storage::{
-    database::{Change, Database, Id},
+    database::{Change, Database, Id, ImmediateWrite},
     files::{DiskFile, OpenFile},
     search::IndexWorker,
 };
@@ -55,7 +61,10 @@ impl Local {
     }
     pub fn open(profile: &Path) -> Result<Self> {
         let mut db = wenlan_storage::open_profile(profile)?;
-        db.connection().execute_batch("CREATE TABLE IF NOT EXISTS desktop_roots(
+        let tx = db
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS desktop_roots(
             path TEXT PRIMARY KEY COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS desktop_disk_drafts(
             file_id BLOB PRIMARY KEY REFERENCES files(file_id), doc_id BLOB NOT NULL UNIQUE REFERENCES documents(doc_id));
@@ -64,19 +73,12 @@ impl Local {
             INSERT OR IGNORE INTO desktop_roots SELECT value FROM file_settings WHERE key='root';")?;
         // Two launches against a fresh profile must choose the same visible
         // workspace before either window creates its first page.
-        let tx = db
-            .connection_mut()
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO workspaces(ws_id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE ws_id<>?2)",params![new_id(),DISK_WS])?;
         tx.execute(
             "INSERT OR IGNORE INTO workspaces(ws_id) VALUES(?)",
             [DISK_WS],
         )?;
-        let workspace = tx.query_row(
-            "SELECT ws_id FROM workspaces WHERE ws_id<>? ORDER BY rowid LIMIT 1",
-            [DISK_WS],
-            |r| r.get(0),
-        )?;
+        let workspace = spaces::initialize(&tx)?;
         tx.commit()?;
         let center = db.file_center()?;
         center.enable_backup_history()?;
@@ -97,8 +99,8 @@ impl Local {
         let workspace = db
             .connection()
             .query_row(
-                "SELECT ws_id FROM workspaces WHERE ws_id<>? ORDER BY rowid LIMIT 1",
-                [DISK_WS],
+                "SELECT ws_id FROM desktop_active_space WHERE slot=1",
+                [],
                 |r| r.get(0),
             )
             .context("initialize the local desktop profile before starting a worker")?;
@@ -131,17 +133,25 @@ impl Local {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn select_root(&self, path: &Path) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.connection(),
+            TransactionBehavior::Immediate,
+        )?;
         self.db.file_center()?.select_root(path)?;
         let path = self.root()?.context("missing selected directory")?;
-        self.db.connection().execute(
+        tx.execute(
             "INSERT OR IGNORE INTO desktop_roots VALUES(?)",
             [path.to_str().context("invalid directory path")?],
         )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn remove_root(&self, path: &Path) -> Result<()> {
         let name = path.to_str().context("invalid directory path")?;
-        let tx = self.db.connection().unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.connection(),
+            TransactionBehavior::Immediate,
+        )?;
         tx.execute("DELETE FROM desktop_roots WHERE path=?", [name])?;
         tx.execute(
             "DELETE FROM file_settings WHERE key='root' AND value=? COLLATE NOCASE",

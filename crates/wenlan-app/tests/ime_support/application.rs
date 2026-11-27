@@ -469,8 +469,20 @@ fn desktop_probe_replaces_selection_and_undoes_exactly_once()
 )]
 fn desktop_writing_pinyin_replaces_and_undoes_in_real_markdown_and_txt() -> anyhow::Result<()> {
     use wenlan_app::local::Local;
+    // Cargo launches integration tests in the member crate. Resolve the
+    // documented target/... paths relative to the workspace product directory.
+    let artifact_path = |p: std::ffi::OsString| {
+        let path = PathBuf::from(p);
+        if path.starts_with("target") {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path)
+        } else {
+            path
+        }
+    };
     let exe = std::env::var_os("WENLAN_IME_APP")
-        .map(PathBuf::from)
+        .map(artifact_path)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_wenlan-app")));
     let temp = tempfile::tempdir()?;
     let profile = temp.path().join("profile");
@@ -479,17 +491,27 @@ fn desktop_writing_pinyin_replaces_and_undoes_in_real_markdown_and_txt() -> anyh
     Local::open(&profile)?.select_root(&disk)?;
     // SAFETY: GetForegroundWindow does not dereference a caller-owned pointer.
     let old = unsafe { GetForegroundWindow() };
+    let mut previous_window: Option<Worker> = None;
+    let evidence = std::env::var_os("WENLAN_IME_EVIDENCE")
+        .map(artifact_path)
+        .unwrap_or_else(|| temp.path().to_owned());
+    std::fs::create_dir_all(&evidence)?;
     for ext in ["md", "txt"] {
         let path = disk.join(format!("微软拼音.{ext}"));
         let original = "甲旧字乙";
         std::fs::write(&path, original)?;
-        let trace = temp.path().join(format!("{ext}.txt"));
+        let trace = evidence.join(format!("writing-{ext}-tsf.log"));
+        std::fs::write(&trace, [])?;
+        let frames = temp.path().join(format!("frames-{ext}"));
         let mut command = Command::new(&exe);
         if std::env::var_os("WENLAN_IME_SOFTWARE").is_some() {
             command.arg("--software").env("ICED_BACKEND", "tiny-skia");
         }
         let child = command
             .arg("--desktop-worker")
+            .arg("--measure-step6")
+            .arg(&frames)
+            .args(["--capture-hold-ms", "120000"])
             .arg("--profile")
             .arg(&profile)
             .arg(&path)
@@ -520,36 +542,70 @@ fn desktop_writing_pinyin_replaces_and_undoes_in_real_markdown_and_txt() -> anyh
         anyhow::ensure!(!hwnd.is_invalid(), "owned desktop window did not appear");
         println!("{ext}: found owned desktop HWND for PID {}", worker.0.id());
         let db = Local::worker(&profile)?;
-        let mut bound = false;
-        for _ in 0..180 {
-            let metadata = db.inspect(&path)?.metadata;
-            if db.existing_binding(&metadata)?.is_some() {
-                bound = true;
-                break;
-            }
+        let metadata = db.inspect(&path)?.metadata;
+        let deadline = Instant::now() + Duration::from_secs(18);
+        while db.existing_binding(&metadata)?.is_none() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{ext} did not open as a bound writable tab"
+            );
             thread::sleep(Duration::from_millis(100));
         }
-        anyhow::ensure!(bound, "{ext} did not open as a bound writable tab");
         println!("{ext}: document bound to {}", profile.display());
-        // Let the previous private window's destruction and TSF profile change
-        // finish before foregrounding this document.
-        thread::sleep(Duration::from_millis(900));
+        // The SQLite worker binds the file before the UI selects its tab or
+        // lays out its writing surface. Wait for an actual rendered frame
+        // of that editor in this process before clicking through to TSF.
+        let screen = if ext == "md" {
+            "02-markdown"
+        } else {
+            "03-text"
+        };
+        let marker = frames.join(format!("{screen}.json"));
+        anyhow::ensure!(
+            wait_log(&marker, Duration::from_secs(30), |s| {
+                serde_json::from_str::<serde_json::Value>(s).is_ok_and(|m| {
+                    m["pid"] == worker.0.id()
+                        && m["screen"] == screen
+                        && m["width"].as_u64().is_some_and(|v| v > 0)
+                        && m["height"].as_u64().is_some_and(|v| v > 0)
+                })
+            }),
+            "{ext}: owned editor did not report its rendered frame"
+        );
+        println!(
+            "{ext}: verified rendered {screen} frame for PID {}",
+            worker.0.id()
+        );
+        // Keep the first worker alive until Windows reports that the second
+        // owns focus, so closing the first cannot foreground an unrelated app.
         activate_hit_checked(hwnd, true)?;
+        drop(previous_window.take());
         println!("{ext}: verified foreground and focused HWND");
-        let select_original = || -> WResult<()> {
-            for (vk, shift) in [
-                (VK_HOME, false),
-                (VK_RIGHT, false),
-                (VK_RIGHT, true),
-                (VK_RIGHT, true),
-            ] {
-                if shift {
-                    chord(hwnd, &[VK_SHIFT.0, vk.0])?;
-                } else {
-                    key(hwnd, vk.0)?;
-                }
-                thread::sleep(Duration::from_millis(110));
-            }
+        let select_original = || -> anyhow::Result<()> {
+            let step = |vk: VIRTUAL_KEY, expected: &str| -> anyhow::Result<()> {
+                key(hwnd, vk.0)?;
+                anyhow::ensure!(
+                    wait_log(&trace, Duration::from_secs(3), |s| s
+                        .lines()
+                        .rev()
+                        .find(|line| line.starts_with("key="))
+                        .is_some_and(|l| l.ends_with(expected))),
+                    "expected {ext} keyboard selection {expected}; trace {}",
+                    trace.display()
+                );
+                Ok(())
+            };
+            step(VK_HOME, "anchor=0 head=0")?;
+            step(VK_RIGHT, "anchor=1 head=1")?;
+            // Keep the physical modifier down until the application has
+            // actually processed both arrows, as when selecting by hand.
+            send_strokes(hwnd, [(VK_LSHIFT.0, KEYBD_EVENT_FLAGS(0))])?;
+            let selection = (|| -> anyhow::Result<()> {
+                step(VK_RIGHT, "shift=true anchor=1 head=2")?;
+                step(VK_RIGHT, "shift=true anchor=1 head=3")
+            })();
+            send_strokes(hwnd, [(VK_LSHIFT.0, KEYEVENTF_KEYUP)])?;
+            selection?;
             Ok(())
         };
         use anyhow::Context;
@@ -601,12 +657,20 @@ fn desktop_writing_pinyin_replaces_and_undoes_in_real_markdown_and_txt() -> anyh
         let log = std::fs::read_to_string(&trace)?;
         let commits = log.lines().filter(|l| l.ends_with(" Commit")).count();
         assert_eq!(commits, 1, "{log}");
-        anyhow::ensure!(!db.backups()?.is_empty(), "save omitted file backup");
+        anyhow::ensure!(
+            log.lines().any(|l| l.ends_with(" Preedit")),
+            "{ext}: missing TSF preedit"
+        );
+        let backup = temp.path().join(format!("original.{ext}"));
+        db.export_backup_version(metadata.id, metadata.sha256, &backup)?;
+        anyhow::ensure!(
+            std::fs::read(&backup)? == original.as_bytes(),
+            "{ext}: original backup bytes differ"
+        );
         println!(
             "{ext}: physical Microsoft Pinyin Start/Preedit/Commit, {commits} commit; Ctrl+S read 甲你好乙; one Ctrl+Z and Ctrl+S read 甲旧字乙; backup retained"
         );
-        drop(worker);
-        thread::sleep(Duration::from_millis(600));
+        previous_window = Some(worker);
     }
     Ok(())
 }

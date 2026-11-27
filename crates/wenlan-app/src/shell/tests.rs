@@ -107,6 +107,7 @@ fn picked_multitabs_confirm_conflict_save_as_and_restore_after_restart() -> Resu
     edit(&mut shell, "一")?;
     send(&mut shell, Msg::Command(Command::Open))?;
     assert_eq!(shell.tab().token(), T::FileTxt);
+    let other_tab = shell.active;
     assert_eq!(shell.tabs.len(), 3);
     assert!(shell.tabs[shell.index(first).unwrap()].disk_dirty());
     assert_eq!(fs::read_to_string(&original)?, "原件");
@@ -118,11 +119,20 @@ fn picked_multitabs_confirm_conflict_save_as_and_restore_after_restart() -> Resu
     assert_eq!(before, "一原件");
     fs::write(&original, "外部新内容")?;
     let task = shell.dispatch(Msg::Command(Command::Save))?;
-    let failure = settle(&mut shell, task).expect_err("external changes must reject write-back");
-    assert!(!failure.to_string().is_empty());
-    assert!(!disk(&shell).written && shell.tab().disk_dirty());
+    send(&mut shell, Msg::Select(other_tab))?;
+    send(&mut shell, Msg::Command(Command::Search))?;
+    settle(&mut shell, task)?;
+    assert!(matches!(shell.modal, Some(Modal::Search { .. })));
+    send(&mut shell, Msg::Cancel)?;
+    assert!(
+        matches!(&shell.modal, Some(Modal::Confirm { title, detail, action: Confirm::SaveCopy(id) })
+        if *id == first && title.contains("会议.md") && detail.contains("磁盘原件已更改"))
+    );
+    let tab = &shell.tabs[shell.index(first).unwrap()];
+    assert!(matches!(&tab.origin, Origin::Disk(b) if !b.written) && tab.disk_dirty());
     assert_eq!(fs::read_to_string(&original)?, "外部新内容");
-    send(&mut shell, Msg::Command(Command::SaveAs))?;
+    assert_eq!(shell.active, other_tab);
+    send(&mut shell, Msg::Confirm)?;
     assert_eq!(fs::read_to_string(&copy)?, before);
     assert_eq!(disk(&shell).file.path, copy);
     send(&mut shell, Msg::Select(first))?;
@@ -142,6 +152,33 @@ fn picked_multitabs_confirm_conflict_save_as_and_restore_after_restart() -> Resu
     assert_eq!(reopened.writer().unwrap().source(), Some(before.as_str()));
     assert!(reopened.tab().disk_dirty());
     assert_eq!(fs::read_to_string(original)?, "外部新内容");
+    Ok(())
+}
+
+#[test]
+fn conflicted_window_cannot_adopt_and_overwrite_another_windows_draft() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let profile = tmp.path().join("profile");
+    let original = tmp.path().join("会议.md");
+    fs::write(&original, "原件")?;
+    let mut first = start(&profile);
+    let mut second = start(&profile);
+    let tab = open_text(&mut first, &original)?;
+    open_text(&mut second, &original)?;
+    edit(&mut first, "甲")?;
+    edit(&mut second, "乙")?;
+    send(&mut second, Msg::Command(Command::Save))?;
+    let committed = fs::read_to_string(&original)?;
+    assert_eq!(committed, "乙原件");
+    for _ in 0..2 {
+        send(&mut first, Msg::Command(Command::Save))?;
+        assert!(
+            matches!(&first.modal, Some(Modal::Confirm { detail, action: Confirm::SaveCopy(id), .. })
+            if *id == tab && detail.contains("另一个窗口已更改"))
+        );
+        send(&mut first, Msg::Cancel)?;
+        assert_eq!(fs::read_to_string(&original)?, committed);
+    }
     Ok(())
 }
 
@@ -171,7 +208,7 @@ fn save_freezes_revision_and_acknowledges_only_the_matching_tab() -> Result<()> 
     send(&mut s, Msg::Select(id))?;
     assert_eq!(s.writer().unwrap().source(), Some("先保存再输入"));
     send(&mut s, Msg::Command(Command::Save))?;
-    assert_eq!(s.tab().state(), "已写回 · SHA-256");
+    assert_eq!(s.tab().state(), "已保存");
     assert_eq!(fs::read_to_string(&path)?, "先保存再输入");
     assert_eq!(s.db()?.backups()?.len(), 2);
     Ok(())
@@ -209,7 +246,7 @@ fn note_tree_workspace_shortcut_search_and_edit_through_modal() -> Result<()> {
     };
     edit(&mut s, "开头：失物招领")?;
     send(&mut s, Msg::Command(Command::Save))?;
-    assert_eq!(s.tab().state(), "工作区已提交（SQLite WAL）");
+    assert_eq!(s.tab().state(), "已保存");
     let parent_tab = s.active;
     send(&mut s, Msg::Act(Act::NewNote(Some(parent))))?;
     send(&mut s, Msg::FormText("子页".into()))?;
@@ -381,5 +418,57 @@ fn narrow_workbench_uses_injected_theme_in_the_real_editor_frame_and_releases_it
     send(&mut shell, Msg::Select(0))?;
     assert!(shell.frame.is_none() && shell.bitmap.is_none() && shell.ime.is_none());
     let _home = shell.view();
+    Ok(())
+}
+
+#[test]
+fn home_creates_six_files_and_switching_spaces_preserves_open_tabs() -> Result<()> {
+    let temp = TempDir::new()?;
+    let mut shell = start(&temp.path().join("profile"));
+    let extensions = ["docx", "xlsx", "pptx", "pdf", "md", "txt"];
+    let paths: Vec<_> = extensions
+        .iter()
+        .map(|ext| temp.path().join(format!("示例.{ext}")))
+        .collect();
+    shell.dialogs = Box::new(Picker {
+        save: RefCell::new(paths.iter().cloned().collect()),
+        ..Default::default()
+    });
+    for (ext, path) in extensions.iter().zip(&paths) {
+        send(&mut shell, Msg::Act(Act::NewFile((*ext).into())))?;
+        assert_eq!(disk(&shell).file.path, *path);
+        let bytes = fs::read(path)?;
+        match *ext {
+            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            "docx" | "xlsx" | "pptx" => assert!(bytes.starts_with(b"PK")),
+            _ => assert!(bytes.is_empty()),
+        }
+    }
+    assert_eq!(shell.recent.len(), 6);
+    assert!(shell.pages.is_empty());
+    send(&mut shell, Msg::Act(Act::NewNote(None)))?;
+    send(&mut shell, Msg::FormText("设计纪要".into()))?;
+    send(&mut shell, Msg::Confirm)?;
+    let note_tab = shell.active;
+    let first_space = shell.db()?.workspace_id();
+    edit(&mut shell, "留在最初的空间")?;
+    send(&mut shell, Msg::Act(Act::Form(Form::NewSpace)))?;
+    send(&mut shell, Msg::FormText("第二空间".into()))?;
+    send(&mut shell, Msg::Confirm)?;
+    assert_eq!(shell.nav, Nav::Tree);
+    assert!(shell.pages.is_empty());
+    assert_ne!(shell.db()?.workspace_id(), first_space);
+    assert_eq!(shell.tabs.len(), 8);
+    send(&mut shell, Msg::Select(note_tab))?;
+    assert_eq!(shell.db()?.workspace_id(), first_space);
+    let Origin::Note { id, .. } = shell.tab().origin else {
+        panic!("expected manuscript")
+    };
+    assert_eq!(shell.db()?.note(id)?, "留在最初的空间");
+    assert_eq!(shell.recent_pages.len(), 1);
+    send(&mut shell, Msg::Command(Command::Search))?;
+    send(&mut shell, Msg::Search("示例.txt".into()))?;
+    send(&mut shell, Msg::Confirm)?;
+    assert_eq!(disk(&shell).file.path, paths[5]);
     Ok(())
 }

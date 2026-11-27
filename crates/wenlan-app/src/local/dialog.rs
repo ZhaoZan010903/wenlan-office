@@ -21,6 +21,12 @@ impl Dialogs for NativeDialogs {
 #[cfg(windows)]
 use crate::platform::choose_path as choose;
 #[cfg(not(windows))]
+pub fn known_folder(name: &str) -> Result<PathBuf> {
+    anyhow::ensure!(matches!(name, "Desktop" | "Documents"), "未知的系统文件夹");
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("找不到用户目录"))?;
+    Ok(PathBuf::from(home).join(name))
+}
+#[cfg(not(windows))]
 fn choose(_directory: bool, _suggested: Option<String>) -> Result<Option<PathBuf>> {
     anyhow::bail!("native file picker is available on the Windows desktop")
 }

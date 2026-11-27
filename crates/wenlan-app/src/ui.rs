@@ -1,8 +1,10 @@
 //! Corporate Clean adapter shared by the workbench and editor widgets.
+mod icons;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Vector,
     widget::{button, container, text},
 };
+pub use icons::Icon;
 use wenlan_model::drawing::{ColorToken as T, Theme};
 
 #[derive(Clone, Debug)]

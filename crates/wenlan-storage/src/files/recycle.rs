@@ -9,7 +9,6 @@ impl FileCenter<'_> {
     /// Retain the actual directory entry on its own volume, with its stable file bindings.
     pub fn recycle_relative(&self, relative: &str) -> Result<()> {
         ensure!(!relative.is_empty(), "cannot recycle library root");
-        self.conn.execute_batch(RECEIPTS)?;
         let src = self.relative(relative)?;
         self.check_external(&src)?;
         let root = self.root()?.context("choose a local directory first")?;
@@ -23,15 +22,21 @@ impl FileCenter<'_> {
         );
         let dst = root.join(name);
         let ident = paths::object_identity(&src)?.context("source is missing")?;
-        self.conn.execute(
-            "INSERT INTO library_recycle VALUES(?,?,?,?,?)",
-            params![receipt, text(&root)?, relative, text(&dst)?, ident],
-        )?;
+        self.conn.write_immediate(|db| {
+            db.execute_batch(RECEIPTS)?;
+            db.execute(
+                "INSERT INTO library_recycle VALUES(?,?,?,?,?)",
+                params![receipt, text(&root)?, relative, text(&dst)?, ident],
+            )?;
+            Ok(())
+        })?;
         // Keep the receipt on error; a move may have reached disk before the journal commit.
         self.relocate(&src, &dst)
     }
     pub fn recycled_entries(&self) -> Result<Vec<(String, PathBuf)>> {
-        self.conn.execute_batch(RECEIPTS)?;
+        if !self.has_recycle_receipts()? {
+            return Ok(Vec::new());
+        }
         let Some(root) = self.root()? else {
             return Ok(Vec::new());
         };
@@ -49,8 +54,7 @@ impl FileCenter<'_> {
         Ok(out)
     }
     pub fn parked(&self, path: &Path) -> Result<bool> {
-        let installed:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='library_recycle' AND type='table')",[],|r|r.get(0))?;
-        if !installed {
+        if !self.has_recycle_receipts()? {
             return Ok(false);
         }
         let mut q = self.conn.prepare("SELECT parked FROM library_recycle")?;
@@ -61,8 +65,14 @@ impl FileCenter<'_> {
         }
         Ok(false)
     }
+    fn has_recycle_receipts(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='library_recycle' AND type='table')",
+            [], |row| row.get(0),
+        )?)
+    }
     pub fn restore_recycled(&self, receipt: &str) -> Result<()> {
-        self.conn.execute_batch(RECEIPTS)?;
+        ensure!(self.has_recycle_receipts()?, "unknown recycle receipt");
         let root = self.root()?.context("choose a local directory first")?;
         let (relative, parked, identity): (String, String, Vec<u8>) = self.conn.query_row(
             "SELECT relative,parked,identity FROM library_recycle WHERE receipt=? AND root=?",
@@ -84,7 +94,7 @@ impl FileCenter<'_> {
         );
         self.relocate(src, &target)?;
         self.conn
-            .execute("DELETE FROM library_recycle WHERE receipt=?", [receipt])?;
+            .execute_immediate("DELETE FROM library_recycle WHERE receipt=?", [receipt])?;
         Ok(())
     }
 }

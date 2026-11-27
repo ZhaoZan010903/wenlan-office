@@ -8,6 +8,7 @@ pub enum InlineKind {
     Strong,
     Emphasis,
     Strike,
+    Task(bool),
     Code,
     Link(String),
     Image(String),
@@ -165,7 +166,11 @@ fn inline(
             ),
             Event::SoftBreak | Event::HardBreak => emit("\n".into(), None, false),
             Event::Html(t) | Event::InlineHtml(t) => emit(t.into_string(), None, true),
-            Event::TaskListMarker(done) => emit(if done { "☑" } else { "☐" }.into(), None, true),
+            Event::TaskListMarker(done) => emit(
+                if done { "☑" } else { "☐" }.into(),
+                Some(InlineKind::Task(done)),
+                true,
+            ),
             _ => {}
         }
     }

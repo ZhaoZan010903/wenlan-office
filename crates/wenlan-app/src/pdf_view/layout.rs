@@ -8,6 +8,15 @@ pub enum Zoom {
     FitPage,
     Percent(u16),
 }
+impl std::fmt::Display for Zoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FitWidth => f.write_str("适合页宽"),
+            Self::FitPage => f.write_str("整页"),
+            Self::Percent(value) => write!(f, "{value}%"),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Placement {
     pub x: f64,

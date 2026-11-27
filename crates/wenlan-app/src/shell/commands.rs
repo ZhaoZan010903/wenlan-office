@@ -3,9 +3,12 @@ use iced::keyboard::{Key, Modifiers, key::Named};
 pub enum Command {
     Save,
     SaveAs,
+    Print,
     Close,
     Search,
     SwitchMode,
+    Focus,
+    Typewriter,
     Find,
     Goto,
     Undo,
@@ -21,12 +24,18 @@ pub enum Command {
 pub fn shortcut(key: &Key, mods: Modifiers) -> Option<Command> {
     use Command::*;
     if !mods.control() {
-        return matches!(key, Key::Named(Named::F10)).then_some(Ribbon);
+        return match key {
+            Key::Named(Named::F8) => Some(Focus),
+            Key::Named(Named::F9) => Some(Typewriter),
+            Key::Named(Named::F10) => Some(Ribbon),
+            _ => None,
+        };
     }
     match key.as_ref() {
         Key::Named(Named::F1) => Some(Collapse),
         Key::Character(s) => match s.to_ascii_lowercase().as_str() {
             "s" => Some(if mods.shift() { SaveAs } else { Save }),
+            "p" => Some(Print),
             "w" => Some(Close),
             "k" => Some(Search),
             "/" => Some(SwitchMode),

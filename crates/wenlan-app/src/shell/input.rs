@@ -108,7 +108,20 @@ impl Shell {
                         .create(true)
                         .open(path)
                     {
-                        let _ = writeln!(f, "tab={} {name}", self.active);
+                        let selection = match &e {
+                            platform::ImeEvent::Start { selection }
+                            | platform::ImeEvent::Commit { selection, .. } => Some(selection),
+                            _ => None,
+                        };
+                        if let Some(range) = selection {
+                            let _ = writeln!(
+                                f,
+                                "tab={} acp={}..{} {name}",
+                                self.active, range.start, range.end
+                            );
+                        } else {
+                            let _ = writeln!(f, "tab={} {name}", self.active);
+                        }
                     }
                 }
                 match e {
@@ -214,6 +227,13 @@ impl Shell {
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 self.mouse = Some(position);
+                let r = self.region;
+                if self
+                    .writer()
+                    .is_some_and(|w| w.hover_fence(position.x - r.x, position.y - r.y))
+                {
+                    self.reframe()?;
+                }
                 if self.dragging && self.text_focus {
                     let r = self.region;
                     if let Some(w) = self.writer() {
@@ -228,7 +248,9 @@ impl Shell {
                 {
                     return Ok(window::drag_resize(id, dir));
                 }
-                if self.modal.is_none()
+                if !self.menu
+                    && self.modal.is_none()
+                    && self.editor_menu.is_none()
                     && self.mouse.is_some_and(|p| self.region.contains(p))
                     && self.writer_present()
                     && status != iced::event::Status::Captured
@@ -261,6 +283,7 @@ impl Shell {
             Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if self.writer_present()
                     && self.modal.is_none()
+                    && self.editor_menu.is_none()
                     && self.mouse.is_some_and(|p| self.region.contains(p)) =>
             {
                 let (x, y) = match delta {
@@ -283,7 +306,13 @@ impl Shell {
                 },
             ) => {
                 self.shift = modifiers.shift();
-                if self.modal.is_some() {
+                if self.editor_menu.is_some() {
+                    if key == &Key::Named(Named::Escape) {
+                        return self.dispatch(Msg::EditorMenu(None));
+                    }
+                    return Ok(Task::none());
+                }
+                if self.menu || self.modal.is_some() {
                     if key == &Key::Named(Named::Escape) {
                         return self.dispatch(Msg::Cancel);
                     }
@@ -357,6 +386,24 @@ impl Shell {
                 if self.text_focus && self.window_focus && status != iced::event::Status::Captured {
                     if let Some(w) = self.writer() {
                         let e = w.keyboard(k)?;
+                        if matches!(key, Key::Named(Named::Home | Named::ArrowRight))
+                            && std::env::var_os("WENLAN_PROBE_MICROSOFT_PINYIN").is_some()
+                            && let Some(path) = std::env::var_os("WENLAN_STEP6_IME_TRACE")
+                            && let Ok(mut file) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(path)
+                        {
+                            use std::io::Write;
+                            let selection = w.input_window()?;
+                            let _ = writeln!(
+                                file,
+                                "key={key:?} shift={} anchor={} head={}",
+                                modifiers.shift(),
+                                selection.anchor,
+                                selection.head
+                            );
+                        }
                         return self.writing_effect(self.active, e);
                     }
                 }

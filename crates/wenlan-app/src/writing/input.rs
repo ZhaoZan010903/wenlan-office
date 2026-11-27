@@ -455,12 +455,13 @@ impl Writing {
     pub fn hit(&mut self, x: f32, y: f32, extend: bool) -> io::Result<()> {
         self.preedit = None;
         let (x, y) = (f64::from(x), f64::from(y));
-        let hit_width = if self.is_markdown() && self.screen_width > 620. {
-            62.
+        let marker = markdown_inset(f64::from(self.screen_width));
+        let in_gutter = if self.is_markdown() {
+            (marker - 1. ..marker + 17.).contains(&x)
         } else {
-            40.
+            (0. ..40.).contains(&x)
         };
-        if x < hit_width
+        if in_gutter
             && !extend
             && let Some((_, number, task)) = self.gutter.iter().find(|(r, _, _)| r.contains(&y))
         {

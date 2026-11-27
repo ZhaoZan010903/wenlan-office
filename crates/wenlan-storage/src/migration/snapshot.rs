@@ -75,6 +75,7 @@ pub(super) fn separate(source: &Path, dest: &Path) -> Result<()> {
 
 fn backup(src: &Connection, output: &Path) -> Result<()> {
     let mut dst = Connection::open(output)?;
+    dst.busy_timeout(crate::database::BUSY_TIMEOUT)?;
     let start = Instant::now();
     {
         let backup = Backup::new(src, &mut dst)?;
@@ -261,6 +262,7 @@ fn capture_once(source: &Path, target: &Path) -> Result<String> {
             scratch.path().join("workspace.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
+        copy.busy_timeout(crate::database::BUSY_TIMEOUT)?;
         private_capture = Some((scratch, hashes));
         Some(copy)
     } else {

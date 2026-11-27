@@ -11,6 +11,8 @@ use tempfile::TempDir;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Home,
+    Files,
+    Library,
     Markdown,
     Txt,
     Pdf,
@@ -20,6 +22,8 @@ impl Screen {
     fn parse(name: &str) -> Result<Self> {
         match name {
             "home" => Ok(Self::Home),
+            "files" => Ok(Self::Files),
+            "library" => Ok(Self::Library),
             "markdown" => Ok(Self::Markdown),
             "txt" => Ok(Self::Txt),
             "pdf" => Ok(Self::Pdf),
@@ -29,6 +33,8 @@ impl Screen {
     fn name(self) -> &'static str {
         match self {
             Self::Home => "01-file-center",
+            Self::Files => "05-files",
+            Self::Library => "06-library",
             Self::Markdown => "02-markdown",
             Self::Txt => "03-text",
             Self::Pdf => "04-pdf",
@@ -36,7 +42,7 @@ impl Screen {
     }
     fn sample(self) -> Option<&'static str> {
         match self {
-            Self::Home => None,
+            Self::Home | Self::Files | Self::Library => None,
             Self::Markdown => Some("项目交付手记.md"),
             Self::Txt => Some("发布验证记录.txt"),
             Self::Pdf => Some("本地文档阅读报告.pdf"),
@@ -163,13 +169,20 @@ impl Launch {
                 .and_then(|v| v.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let screen = match extension.as_str() {
-                "" => Screen::Home,
+            let inferred = match extension.as_str() {
+                _ if open.as_ref().is_some_and(|path| path.is_dir()) => Screen::Files,
+                "" if open.is_none() => Screen::Home,
                 "md" | "markdown" => Screen::Markdown,
                 "txt" => Screen::Txt,
                 "pdf" => Screen::Pdf,
-                _ => bail!("性能采样支持文件中心、Markdown、TXT 或 PDF"),
+                _ => bail!("性能采样支持首页、文件、澜阁、Markdown、TXT 或 PDF"),
             };
+            let screen = screen.unwrap_or(inferred);
+            anyhow::ensure!(
+                screen == inferred
+                    || (open.is_none() && matches!(screen, Screen::Files | Screen::Library)),
+                "采样视图与打开文件类型不符"
+            );
             (
                 profile.unwrap_or_else(|| sandbox.path().join("profile")),
                 vec![screen],
@@ -245,6 +258,54 @@ impl Shell {
             if !tree.iter().any(|p| p.id == home && p.favorite) {
                 local.favorite(home, true)?;
             }
+            local.record_page_open(home)?;
+            if cap.screens.contains(&Screen::Library) {
+                for (kind, title) in [
+                    ("spreadsheet", "交付进度"),
+                    ("database", "访谈资料"),
+                    ("presentation", "设计评审"),
+                    ("board", "发布流程"),
+                ] {
+                    if !tree
+                        .iter()
+                        .any(|p| p.title == title && p.parent == Some(home))
+                    {
+                        local.create_page(kind, title, Some(home))?;
+                    }
+                }
+            }
+            if cap.screens.contains(&Screen::Files) {
+                for (name, ext) in [
+                    ("项目说明.docx", "docx"),
+                    ("发布计划.xlsx", "xlsx"),
+                    ("自动汇总.xlsm", "xlsm"),
+                    ("交付评审.pptx", "pptx"),
+                ] {
+                    let path = disk.join(name);
+                    if !path.exists() {
+                        let data = if ext == "xlsm" {
+                            // A macro-enabled workbook may contain no active VBA project.
+                            use wenlan_ooxml::opc::{Package, Parts};
+                            let workbook = files::blank_file("xlsx")?;
+                            let mut package =
+                                Package::open(std::io::Cursor::new(workbook), Default::default())?;
+                            let part = "[Content_Types].xml";
+                            let types = String::from_utf8(package.bytes(part)?)?;
+                            let mut parts = Parts::new();
+                            parts.put(part, types.replace(
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                                "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                            ).into_bytes())?;
+                            let mut data = Vec::new();
+                            package.rewrite(parts, &mut data)?;
+                            data
+                        } else {
+                            files::blank_file(ext)?
+                        };
+                        local.save_as(&path, data.as_slice())?;
+                    }
+                }
+            }
             for kind in [Screen::Txt, Screen::Pdf, Screen::Markdown] {
                 let target = disk.join(kind.sample().context("缺少样例名称")?);
                 let file = if target.is_file() {
@@ -254,7 +315,9 @@ impl Shell {
                         Screen::Txt => RECORD.as_bytes().to_vec(),
                         Screen::Pdf => wenlan_app::pdf_view::demo_pdf()?,
                         Screen::Markdown => JOURNAL.as_bytes().to_vec(),
-                        Screen::Home => unreachable!("documents only"),
+                        Screen::Home | Screen::Files | Screen::Library => {
+                            unreachable!("documents only")
+                        }
                     };
                     local.save_as(&target, data.as_slice())?
                 };
@@ -278,10 +341,13 @@ impl Shell {
                 .sample()
                 .map(|s| c.sandbox.path().join("交付资料").join(s))
         };
-        if let Some(path) = path {
-            self.open_file(path, None)
-        } else {
-            self.select(0)
+        let screen = c.screens[c.index];
+        match (screen, path) {
+            (Screen::Files, Some(directory)) => self.action(Act::SelectRoot(directory)),
+            (_, Some(path)) => self.open_file(path, None),
+            (Screen::Files, None) => self.action(Act::Nav(Nav::Folder)),
+            (Screen::Library, None) => self.action(Act::Nav(Nav::Tree)),
+            _ => self.select(0),
         }
     }
     pub(super) fn capture_timer() -> Task<Msg> {
@@ -325,6 +391,16 @@ impl Shell {
             return Ok(Self::capture_timer());
         };
         let ready = match (&self.tab().body, screen) {
+            (Body::Home, Screen::Files) => {
+                self.nav == Nav::Folder
+                    && self.local.is_some()
+                    && (cap.measure || !self.entries.is_empty())
+            }
+            (Body::Home, Screen::Library) => {
+                self.nav == Nav::Tree
+                    && self.local.is_some()
+                    && (cap.measure || !self.pages.is_empty())
+            }
             (Body::Home, Screen::Home) => {
                 self.local.is_some()
                     && (cap.measure || (self.recent.len() >= 3 && self.pages.len() >= 2))
@@ -457,5 +533,48 @@ mod tests {
         assert_eq!(c.screens, vec![Screen::Markdown]);
         assert!(config.profile.starts_with(c.sandbox.path()));
         assert!(Launch::parse(["--capture-screen", "other"].map(Into::into)).is_err());
+    }
+    #[test]
+    fn supplementary_channels_show_disk_formats_and_library_kinds_in_their_own_trees() -> Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        for screen in ["files", "library"] {
+            let config = Launch::parse([
+                OsString::from("--capture-step6"),
+                folder.path().into(),
+                OsString::from("--capture-screen"),
+                OsString::from(screen),
+            ])?;
+            let (shell, _) = Shell::boot(&config.profile, config.clone());
+            assert!(shell.notice.is_empty(), "{}", shell.notice);
+            if screen == "files" {
+                assert_eq!(shell.nav, Nav::Folder);
+                let extensions: std::collections::BTreeSet<_> = shell
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.path.extension()?.to_str())
+                    .collect();
+                assert_eq!(
+                    extensions,
+                    ["docx", "md", "pdf", "pptx", "txt", "xlsm", "xlsx"].into()
+                );
+            } else {
+                assert_eq!(shell.nav, Nav::Tree);
+                let kinds: std::collections::BTreeSet<_> =
+                    shell.pages.iter().map(|page| page.kind.as_str()).collect();
+                assert_eq!(
+                    kinds,
+                    [
+                        "board",
+                        "database",
+                        "document",
+                        "presentation",
+                        "spreadsheet"
+                    ]
+                    .into()
+                );
+            }
+        }
+        Ok(())
     }
 }

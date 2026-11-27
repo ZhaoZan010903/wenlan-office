@@ -164,6 +164,26 @@ fn activate_owned(hwnd: HWND) -> WResult<()> {
 }
 #[allow(
     unsafe_code,
+    reason = "Inspect the exact target UI thread's foreground and focused windows before sending test input"
+)]
+fn focus_handles(hwnd: HWND) -> WResult<(HWND, HWND)> {
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GUITHREADINFO is initialized to its ABI size. The owned HWND
+    // selects the thread whose focus Windows writes into this live stack slot.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        if thread == 0 {
+            return Err(windows::core::Error::new(E_ABORT, "target window is gone"));
+        }
+        GetGUIThreadInfo(thread, &mut gui)?;
+        Ok((GetForegroundWindow(), gui.hwndFocus))
+    }
+}
+#[allow(
+    unsafe_code,
     reason = "One hardware click activates only the verified owned window at its caption or its private document viewport; cursor and topmost state are restored"
 )]
 fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
@@ -172,12 +192,12 @@ fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
-        if document || GetForegroundWindow() != hwnd {
+        if document || focus_handles(hwnd)? != (hwnd, hwnd) {
             let mut old = POINT::default();
             GetCursorPos(&mut old)?;
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
-            let target = if document {
+            let mut target = if document {
                 POINT {
                     x: rect.left + (rect.right - rect.left) / 2,
                     y: rect.top + (rect.bottom - rect.top) / 2,
@@ -195,11 +215,40 @@ fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             )?;
             let result = (|| -> WResult<()> {
-                if WindowFromPoint(target) != hwnd {
-                    return Err(windows::core::Error::from_hresult(E_ABORT));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while WindowFromPoint(target) != hwnd {
+                    // A floating window can cover the exact centre even after
+                    // activation. Use only unobstructed points well inside
+                    // our own editor, with the same ownership and client HIT.
+                    if document {
+                        let point = |x: i32, y: i32| POINT {
+                            x: rect.left + (rect.right - rect.left) * x / 10,
+                            y: rect.top + (rect.bottom - rect.top) * y / 10,
+                        };
+                        if let Some(exposed) = [(4, 4), (6, 4), (4, 6), (6, 6), (7, 7)]
+                            .into_iter()
+                            .map(|(x, y)| point(x, y))
+                            .find(|&p| WindowFromPoint(p) == hwnd)
+                        {
+                            target = exposed;
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(windows::core::Error::new(
+                            E_ABORT,
+                            format!(
+                                "target at ({},{}) is {:?}, expected {hwnd:?}",
+                                target.x,
+                                target.y,
+                                WindowFromPoint(target)
+                            ),
+                        ));
+                    }
+                    let _ = pump(Duration::from_millis(20));
                 }
                 let xy = LPARAM(
                     (((target.y as u32 & 0xffff) << 16) | (target.x as u32 & 0xffff)) as isize,
@@ -217,13 +266,22 @@ fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
                         target.x, target.y
                     );
                 } else {
-                    return Err(windows::core::Error::from_hresult(E_ABORT));
+                    return Err(windows::core::Error::new(
+                        E_ABORT,
+                        format!(
+                            "unexpected hit test {:?} for {hwnd:?} at ({},{})",
+                            hit.0, target.x, target.y
+                        ),
+                    ));
                 }
                 SetCursorPos(target.x, target.y)?;
                 let mut actual = POINT::default();
                 GetCursorPos(&mut actual)?;
                 if actual != target || WindowFromPoint(actual) != hwnd {
-                    return Err(windows::core::Error::from_hresult(E_ABORT));
+                    return Err(windows::core::Error::new(
+                        E_ABORT,
+                        "cursor left the verified target before activation",
+                    ));
                 }
                 let click = |state| INPUT {
                     r#type: INPUT_MOUSE,
@@ -259,7 +317,29 @@ fn activate_hit_checked(hwnd: HWND, document: bool) -> WResult<()> {
             );
             result?;
         }
-        let _ = SetFocus(Some(hwnd));
+        // SetFocus can act only on a window attached to the caller's input
+        // queue. A physical click requests focus on the worker's own UI thread.
+        if GetWindowThreadProcessId(hwnd, None)
+            == windows::Win32::System::Threading::GetCurrentThreadId()
+        {
+            let _ = SetFocus(Some(hwnd));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (foreground, focus) = focus_handles(hwnd)?;
+            if foreground == hwnd && focus == hwnd {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(windows::core::Error::new(
+                    E_ABORT,
+                    format!(
+                        "activation timed out: expected {hwnd:?}, foreground {foreground:?}, focus {focus:?}"
+                    ),
+                ));
+            }
+            let _ = pump(Duration::from_millis(20));
+        }
         Ok(())
     }
 }
@@ -334,37 +414,75 @@ fn geometry(text: &str, sel: usize, x: i32, y: i32) -> Snapshot {
 fn key(hwnd: HWND, vk: u16) -> WResult<()> {
     chord(hwnd, &[vk])
 }
+fn chord(hwnd: HWND, keys: &[u16]) -> WResult<()> {
+    send_strokes(
+        hwnd,
+        keys.iter()
+            .map(|&v| (v, KEYBD_EVENT_FLAGS(0)))
+            .chain(keys.iter().rev().map(|&v| (v, KEYEVENTF_KEYUP))),
+    )
+}
 #[allow(
     unsafe_code,
-    reason = "Inject one complete chord after checking the exact probe worker's foreground and focused window"
+    reason = "Inject physical key transitions after checking the exact probe worker's foreground and focused window"
 )]
-fn chord(hwnd: HWND, keys: &[u16]) -> WResult<()> {
-    // SAFETY: GUITHREADINFO records its struct size before the OS writes it.
-    // Every INPUT has the keyboard tag and arm, and the array lives through SendInput.
+fn send_strokes(
+    hwnd: HWND,
+    keys: impl IntoIterator<Item = (u16, KEYBD_EVENT_FLAGS)>,
+) -> WResult<()> {
+    // SAFETY: Every INPUT has the keyboard tag and arm, and the array lives through SendInput.
     unsafe {
-        let mut gui = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut gui)?;
-        if GetForegroundWindow() != hwnd || gui.hwndFocus != hwnd {
-            return Err(windows::core::Error::from_hresult(E_ABORT));
+        let (foreground, focus) = focus_handles(hwnd)?;
+        if foreground != hwnd || focus != hwnd {
+            return Err(windows::core::Error::new(
+                E_ABORT,
+                format!(
+                    "no keys sent: expected {hwnd:?}, foreground {foreground:?}, focus {focus:?}"
+                ),
+            ));
         }
-        let stroke = |vk: u16, flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16,
-                    dwFlags: flags,
-                    ..Default::default()
+        let stroke = |vk: u16, flags| {
+            // Home and the navigation-cluster arrows share their low scan
+            // code with numpad keys. Preserve the physical E0 prefix on both
+            // edges so winit receives the same keys as the real keyboard.
+            let scan = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX);
+            // Some installed layouts return the unprefixed keypad alias
+            // (e.g. 0x47 / 0x4d), even with MAPVK_VK_TO_VSC_EX.
+            let extended = scan >> 8 == 0xe0
+                || matches!(
+                    VIRTUAL_KEY(vk),
+                    VK_HOME
+                        | VK_END
+                        | VK_LEFT
+                        | VK_RIGHT
+                        | VK_UP
+                        | VK_DOWN
+                        | VK_PRIOR
+                        | VK_NEXT
+                        | VK_INSERT
+                        | VK_DELETE
+                );
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: (scan & 0xff) as u16,
+                        dwFlags: flags
+                            | KEYEVENTF_SCANCODE
+                            | if extended {
+                                KEYEVENTF_EXTENDEDKEY
+                            } else {
+                                KEYBD_EVENT_FLAGS(0)
+                            },
+                        ..Default::default()
+                    },
                 },
-            },
+            }
         };
         let sequence: Vec<_> = keys
-            .iter()
-            .map(|&v| stroke(v, KEYBD_EVENT_FLAGS(0)))
-            .chain(keys.iter().rev().map(|&v| stroke(v, KEYEVENTF_KEYUP)))
+            .into_iter()
+            .map(|(vk, flags)| stroke(vk, flags))
             .collect();
         if SendInput(&sequence, std::mem::size_of::<INPUT>() as i32) != sequence.len() as u32 {
             return Err(windows::core::Error::from_thread());

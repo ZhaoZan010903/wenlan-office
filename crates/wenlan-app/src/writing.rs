@@ -61,6 +61,7 @@ pub enum WritingMsg {
     NextBookmark(bool),
     Line(LineCommand),
     Encoding(TextEncoding),
+    FormatEncoding(TextEncoding, bool),
     Ending(LineEnding),
     Bom,
     OpenFind,
@@ -149,6 +150,7 @@ enum Outcome {
     Found(Vec<Range<usize>>, bool),
     Replaced(TextDocument, usize),
     Exported(PathBuf),
+    Printed,
     Failed(String),
 }
 impl std::fmt::Debug for Outcome {
@@ -185,6 +187,9 @@ pub struct Writing {
     panel: Panel,
     message: String,
     stats: markdown::Statistics,
+    markdown_ending: &'static str,
+    hovered_fence: Option<usize>,
+    fence_regions: Vec<(Rect, usize)>,
     headings: Vec<markdown::OutlineEntry>,
     references: BTreeMap<String, markdown::Reference>,
     assets: Assets,
@@ -204,6 +209,10 @@ pub struct Writing {
 fn invalid(s: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s.to_string())
 }
+fn markdown_inset(width: f64) -> f64 {
+    ((width - 800.) / 2.).max(if width > 620. { 40. } else { 20. })
+}
+
 impl Writing {
     fn new(body: Body) -> Self {
         let mut out = Self {
@@ -228,6 +237,9 @@ impl Writing {
             panel: Panel::default(),
             message: String::new(),
             stats: Default::default(),
+            markdown_ending: "LF",
+            hovered_fence: None,
+            fence_regions: vec![],
             headings: vec![],
             references: BTreeMap::new(),
             assets: Default::default(),
@@ -379,6 +391,16 @@ impl Writing {
     fn metadata(&mut self) {
         if let Body::Markdown { doc, .. } = &self.body {
             self.stats = doc.statistics();
+            self.markdown_ending = match doc
+                .source()
+                .as_bytes()
+                .iter()
+                .position(|&b| matches!(b, b'\n' | b'\r'))
+            {
+                Some(i) if doc.source().as_bytes()[i..].starts_with(b"\r\n") => "CRLF",
+                Some(i) if doc.source().as_bytes()[i] == b'\r' => "CR",
+                _ => "LF",
+            };
             self.headings = doc.outline();
             self.references = doc.references().into_iter().collect();
         }
@@ -488,6 +510,7 @@ impl Writing {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn fence_latency(&self) -> Option<f64> {
         let mut times: Vec<_> = self.fence_edits.iter().copied().collect();
         times.sort_unstable();

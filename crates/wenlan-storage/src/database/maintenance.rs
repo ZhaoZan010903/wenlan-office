@@ -1,5 +1,5 @@
 use super::content::entity;
-use super::{Database, Id};
+use super::{Database, Id, ImmediateWrite};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, backup::Backup,
@@ -185,6 +185,7 @@ impl Database {
         let path = staging.path().join("workspace.sqlite");
         {
             let mut dst = Connection::open(&path)?;
+            dst.busy_timeout(super::BUSY_TIMEOUT)?;
             let backup = Backup::new(&self.conn, &mut dst)?;
             backup.run_to_completion(128, Duration::from_millis(5), None)?;
             drop(backup);
@@ -212,7 +213,7 @@ impl Database {
         // Preserve files before the row referencing them can become durable. A failure after
         // this point leaves a self-contained unregistered snapshot which may be verified again.
         let _dir = staging.keep();
-        self.conn.execute("INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(ws_id,ws_rev) DO UPDATE SET snapshot_path=excluded.snapshot_path,sha256=excluded.sha256",
+        self.conn.execute_immediate("INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(ws_id,ws_rev) DO UPDATE SET snapshot_path=excluded.snapshot_path,sha256=excluded.sha256",
             params![ws,revision,path.to_str().context("checkpoint path encoding")?,sha256])?;
         Ok(Checkpoint {
             workspace: ws,
@@ -328,7 +329,7 @@ impl Database {
             !role.starts_with("typed:"),
             "replace retained projections transactionally"
         );
-        Ok(self.conn.execute(
+        Ok(self.conn.execute_immediate(
             "DELETE FROM axis_pins WHERE owner_id=? AND role=?",
             params![owner, role],
         )?)

@@ -37,6 +37,13 @@ pub enum PdfEffect {
     Extract(Vec<usize>),
     CopyText(String),
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PdfTab {
+    Read,
+    Annotate,
+    Organize,
+}
+
 #[derive(Clone, Debug)]
 pub enum PdfMessage {
     Rendered(u64, Result<Arc<Scene>, String>),
@@ -56,7 +63,8 @@ pub enum PdfMessage {
     AllPages(bool),
     NextHit(bool),
     CopySelection,
-    ToggleOrganizer,
+    Tab(PdfTab),
+    Comments,
     ToggleSidebar,
     ShowOutlines(bool),
     OutlineOffset(usize),
@@ -105,7 +113,8 @@ pub struct PdfView {
     drag: Option<(usize, Point)>,
     pub status: String,
     show_find: bool,
-    organize: bool,
+    pub tab: PdfTab,
+    comments: bool,
     sidebar: bool,
     outlines: bool,
     outline_offset: usize,
@@ -151,7 +160,8 @@ impl PdfView {
             drag: None,
             status: "本地 PDF".into(),
             show_find: false,
-            organize: false,
+            tab: PdfTab::Read,
+            comments: false,
             sidebar: true,
             outlines: false,
             outline_offset: 0,
@@ -199,7 +209,7 @@ impl PdfView {
         let mut task = Task::done(message);
         for (visible, id) in [
             (true, "wenlan-pdf-page"),
-            (self.organize, "wenlan-pdf-range"),
+            (self.tab == PdfTab::Organize, "wenlan-pdf-range"),
             (self.show_find, "wenlan-pdf-find"),
             (self.note_position.is_some(), "wenlan-pdf-note"),
         ] {
@@ -569,7 +579,8 @@ impl PdfView {
                     fx = Some(PdfEffect::CopyText(text.into()))
                 }
             }
-            ToggleOrganizer => self.organize = !self.organize,
+            Tab(tab) => self.tab = tab,
+            Comments => self.comments = !self.comments,
             ToggleSidebar => self.sidebar = !self.sidebar,
             ShowOutlines(b) => {
                 self.outlines = b;

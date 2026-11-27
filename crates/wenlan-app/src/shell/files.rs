@@ -12,7 +12,8 @@ pub(super) struct Completion {
     tab: TabId,
     revision: u64,
     published: bool,
-    result: JobResult<DiskBinding>,
+    binding: DiskBinding,
+    result: Result<()>,
 }
 impl Shell {
     pub(super) fn open_file(
@@ -78,6 +79,11 @@ impl Shell {
         let mut t = Tab {
             id,
             title,
+            space: if matches!(origin, Origin::Note { .. }) {
+                Some(self.db()?.workspace_id())
+            } else {
+                None
+            },
             origin,
             body,
             working: false,
@@ -97,7 +103,7 @@ impl Shell {
         };
         self.menu = false;
         self.modal = None;
-        self.narrow_inspector = false;
+        self.editor_menu = None;
         self.narrow_outline = false;
         if self.active == id {
             return Ok(Task::none());
@@ -113,20 +119,28 @@ impl Shell {
         }
         self.frame = None;
         self.bitmap = None;
+        if let Some(space) = self.tabs[next].space
+            && self.db()?.workspace_id() != space
+        {
+            self.db_mut()?.switch_space(space)?;
+            self.refresh()?;
+        }
         self.active = id;
+        self.load_markdown_siblings()?;
         let pdf = if let Body::Pdf(p) = &mut self.tabs[next].body {
             let _ = p.update(PdfMessage::ScaleFactor(f64::from(self.dpi)));
             p.activate().map(move |m| Msg::Pdf(id, m))
         } else {
             Task::none()
         };
-        self.workspace_side = matches!(&self.tabs[next].origin, Origin::Note { .. });
         self.focus(self.writer_present())?;
         self.reframe()?;
         let pending = self.autosave(old)?;
         Ok(Task::batch([pdf, pending]))
     }
     pub(super) fn open_note(&mut self, id: DocumentId) -> Result<Task<Msg>> {
+        self.db()?.record_page_open(id)?;
+        self.recent_pages = self.db()?.recent_pages()?;
         if let Some(t) = self
             .tabs
             .iter()
@@ -140,13 +154,10 @@ impl Shell {
             .find(|p| p.id == id)
             .context("找不到页面")?;
         anyhow::ensure!(!p.trashed, "请先从回收站恢复页面");
-        if !self.db()?.editable_note(id)? {
+        if p.kind != "document" || !self.db()?.editable_note(id)? {
             return self.show_modal(Modal::Info {
                 title: p.title.clone(),
-                detail: format!(
-                    "{} · 修订 {}。此工作区对象保留原结构，可从工作区导出。",
-                    p.kind, p.revision
-                ),
+                detail: format!("{} · 已保存在澜阁", manuscript_label(&p.kind)),
             });
         }
         let source = self.db()?.note(id)?;
@@ -190,7 +201,13 @@ impl Shell {
                     bail!("文稿类型不匹配")
                 };
                 let source = w.source().context("工作区文稿缺少源码")?.to_owned();
-                let saved = self.db_mut()?.commit_note_at(did, expected, &source)?;
+                let space = self.tabs[i].space.context("找不到文稿所属空间")?;
+                let saved = if self.db()?.workspace_id() == space {
+                    self.db_mut()?.commit_note_at(did, expected, &source)?
+                } else {
+                    Local::worker_in(&self.profile, space)?
+                        .commit_note_at(did, expected, &source)?
+                };
                 self.tabs[i].origin = Origin::Note {
                     id: did,
                     db_revision: saved,
@@ -216,9 +233,9 @@ impl Shell {
         let profile = self.profile.clone();
         Ok(Task::perform(
             async move {
+                let mut b = b;
                 let result = (|| -> Result<_> {
                     let mut local = Local::worker(&profile)?;
-                    let mut b = b;
                     let mut stage = tempfile::tempfile()?;
                     match payload {
                         Payload::Text(w) => w.write_to(&mut stage)?,
@@ -232,13 +249,13 @@ impl Shell {
                     } else {
                         local.store_draft(&mut b, stage)?;
                     }
-                    Ok(b)
-                })()
-                .map_err(|e| format!("{e:#}"));
+                    Ok(())
+                })();
                 Delivery::new(Completion {
                     tab: id,
                     revision,
                     published: publish,
+                    binding: b,
                     result,
                 })
             },
@@ -250,21 +267,27 @@ impl Shell {
             return Ok(Task::none());
         };
         self.tabs[i].working = false;
-        let b = match c.result {
-            Ok(b) => b,
-            Err(e) => {
-                self.tabs[i].close_after = false;
-                self.tabs[i].publish_after = false;
-                self.closing = false;
-                // A failed disk publication can still leave a successful local draft checkpoint.
-                if let Origin::Disk(old) = &self.tabs[i].origin
-                    && let Some(fresh) = self.db()?.existing_binding(&old.file)?
-                {
-                    self.tabs[i].origin = Origin::Disk(fresh)
-                }
-                bail!("{e}")
-            }
-        };
+        let b = c.binding;
+        if let Err(e) = c.result {
+            self.tabs[i].close_after = false;
+            self.tabs[i].publish_after = false;
+            self.closing = false;
+            let detail = if e.is::<wenlan_storage::files::OriginalChanged>() {
+                self.tabs[i].checkpoint = c.revision;
+                "磁盘原件已更改。已保留本次保存的草稿，可以另存为新文件。".to_owned()
+            } else {
+                format!("可以将当前编辑另存为新文件。\n{e:#}")
+            };
+            // Only adopt revisions actually acknowledged to this writer. A
+            // stale writer must not inherit another window's draft revision.
+            self.tabs[i].origin = Origin::Disk(b);
+            self.save_errors.push_back(Modal::Confirm {
+                title: format!("未能保存「{}」", self.tabs[i].title),
+                detail,
+                action: Confirm::SaveCopy(c.tab),
+            });
+            return Ok(Task::none());
+        }
         if c.published
             && let Body::Pdf(p) = &mut self.tabs[i].body
         {
@@ -357,7 +380,7 @@ impl Shell {
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
             "文件扩展名须为 .{ext}"
         );
-        let file = self.db()?.save_as(&path, Cursor::new([]))?;
+        let file = self.db()?.save_as(&path, Cursor::new(blank_file(ext)?))?;
         self.open_file(file.metadata.path, Some(TextEncoding::Utf8))
     }
     pub(super) fn debounce(&mut self) -> Task<Msg> {
@@ -452,37 +475,142 @@ fn load(profile: &Path, path: &Path, encoding: Option<TextEncoding>) -> Result<L
     let file = local.inspect(path)?;
     let metadata = file.metadata;
     let old = local.existing_binding(&metadata)?;
-    let mut input = if let Some(b) = &old {
+    let input = if let Some(b) = &old {
         local.load_draft(b)?.unwrap_or(file.reader)
     } else {
         file.reader
     };
-    let body = match metadata.format {
-        FileFormat::Md => {
-            let mut data = vec![];
-            input.read_to_end(&mut data)?;
-            let mut w = Writing::markdown_bytes(data)?;
-            w.bind_resources(path, &local.roots()?)?;
-            Body::Writing(Box::new(w))
-        }
-        FileFormat::Txt => match Writing::txt(&mut input, encoding) {
-            Ok(w) => Body::Writing(Box::new(w)),
-            Err(wenlan_doc::text::Error::EncodingChoice(d)) => {
-                input.rewind()?;
-                return Ok(Loaded::Encoding(
-                    path.into(),
-                    EncodingPreview::read(&mut input)?,
-                    d.candidates,
-                ));
+    finish_open(&mut local, metadata, input, old, encoding)
+}
+fn finish_open(
+    local: &mut Local,
+    metadata: wenlan_storage::files::DiskFile,
+    mut input: std::fs::File,
+    mut previous: Option<DiskBinding>,
+    encoding: Option<TextEncoding>,
+) -> Result<Loaded> {
+    loop {
+        let body = match metadata.format {
+            FileFormat::Md => {
+                let mut data = vec![];
+                input.read_to_end(&mut data)?;
+                let mut w = Writing::markdown_bytes(data)?;
+                w.bind_resources(&metadata.path, &local.roots()?)?;
+                Body::Writing(Box::new(w))
             }
-            Err(e) => return Err(e.into()),
-        },
-        FileFormat::Pdf => Body::Pdf(Box::new(PdfView::open(input)?)),
-        _ => Body::Office,
+            FileFormat::Txt => match Writing::txt(&mut input, encoding) {
+                Ok(w) => Body::Writing(Box::new(w)),
+                Err(wenlan_doc::text::Error::EncodingChoice(d)) => {
+                    input.rewind()?;
+                    return Ok(Loaded::Encoding(
+                        metadata.path,
+                        EncodingPreview::read(&mut input)?,
+                        d.candidates,
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            },
+            FileFormat::Pdf => Body::Pdf(Box::new(PdfView::open(input)?)),
+            _ => Body::Office,
+        };
+        let binding = match previous {
+            Some(b) => b,
+            None => {
+                let binding = local.bind(&metadata)?;
+                if binding.dirty {
+                    // Another editor created a draft while we were decoding the
+                    // original. Open the exact bytes associated with its revision.
+                    input = local.load_draft(&binding)?.context("找不到已保存的草稿")?;
+                    previous = Some(binding);
+                    continue;
+                }
+                binding
+            }
+        };
+        return Ok(Loaded::Disk { binding, body });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_open_reads_the_draft_created_during_decode() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = temp.path().join("profile");
+        let path = temp.path().join("会议.md");
+        std::fs::write(&path, "磁盘原件")?;
+        let mut opening = Local::open(&profile)?;
+        let file = opening.inspect(&path)?;
+        let prior = opening.existing_binding(&file.metadata)?;
+        assert!(prior.is_none());
+
+        let mut other = Local::worker(&profile)?;
+        let mut new_binding = other.bind(&file.metadata)?;
+        other.store_draft(&mut new_binding, "另一窗的草稿".as_bytes())?;
+        let loaded = finish_open(&mut opening, file.metadata, file.reader, prior, None)?;
+        let Loaded::Disk {
+            binding,
+            body: Body::Writing(editor),
+        } = loaded
+        else {
+            bail!("expected a disk-backed Markdown editor")
+        };
+        assert_eq!(binding.revision, new_binding.revision);
+        assert_eq!(editor.source(), Some("另一窗的草稿"));
+        assert_eq!(std::fs::read_to_string(path)?, "磁盘原件");
+        Ok(())
+    }
+}
+pub(super) fn blank_file(ext: &str) -> Result<Vec<u8>> {
+    use wenlan_ooxml::{
+        docx::Document,
+        pptx::DeckBuilder,
+        xlsx::{Spreadsheet, Worksheet},
     };
-    let binding = match old {
-        Some(b) => b,
-        None => local.bind(&metadata)?,
-    };
-    Ok(Loaded::Disk { binding, body })
+    let mut bytes = Vec::new();
+    match ext {
+        "md" | "txt" => {}
+        "docx" => Document::new().write_new(&mut bytes)?,
+        "xlsx" => {
+            let sheet = Worksheet::new(
+                wenlan_model::id::SheetId::from_bytes(*uuid::Uuid::now_v7().as_bytes())?,
+                "工作表1",
+                "xl/worksheets/sheet1.xml",
+            );
+            Spreadsheet::new(sheet).write(&mut bytes)?;
+        }
+        "pptx" => DeckBuilder::default().write(&mut bytes)?,
+        "pdf" => {
+            use wenlan_doc::output::{self, ExportOptions, Page};
+            use wenlan_model::drawing::{DisplayList, Rect};
+            let temp = tempfile::tempdir()?;
+            let target = temp.path().join("blank.pdf");
+            let page = Page {
+                display: DisplayList {
+                    page: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 595.28,
+                        height: 841.89,
+                    },
+                    items: vec![],
+                },
+                links: vec![],
+            };
+            output::export(
+                &[page],
+                &Default::default(),
+                &[],
+                &ExportOptions::new(0),
+                &std::sync::atomic::AtomicU64::new(0),
+                &AtomicBool::new(false),
+                &target,
+            )?;
+            bytes = std::fs::read(target)?;
+        }
+        _ => bail!("无法新建这种文件"),
+    }
+    Ok(bytes)
 }

@@ -54,6 +54,65 @@ impl Flow<'_> {
             end: r.end as u64,
         })
     }
+    fn checkbox(&mut self, checked: bool, source: Range<usize>) {
+        use wenlan_model::drawing::{FillRule, PaintedPath, Path, PathElement, Point, Stroke};
+        let box_size = 10.;
+        let x = self.x + 0.5;
+        let y = self.y + 2.25;
+        let bounds = Rect {
+            x,
+            y,
+            width: box_size,
+            height: box_size,
+        };
+        let anchor = Some(self.anchor(source));
+        self.items.push(DrawItem {
+            anchor: anchor.clone(),
+            command: DrawCommand::Path(PaintedPath {
+                path: crate::display::rect_path(bounds),
+                fill: Some(Paint::Theme(if checked {
+                    ColorToken::Primary
+                } else {
+                    ColorToken::Paper
+                })),
+                stroke: Some(Stroke {
+                    width: 0.9,
+                    paint: Paint::Theme(if checked {
+                        ColorToken::Primary
+                    } else {
+                        ColorToken::ImportantText
+                    }),
+                }),
+            }),
+        });
+        if checked {
+            let point = |dx, dy| Point {
+                x: x + dx,
+                y: y + dy,
+            };
+            self.items.push(DrawItem {
+                anchor,
+                command: DrawCommand::Path(PaintedPath {
+                    path: Path {
+                        elements: vec![
+                            PathElement::Move(point(1.8, 5.0)),
+                            PathElement::Line(point(4.1, 7.3)),
+                            PathElement::Line(point(8.3, 2.8)),
+                        ],
+                        rule: FillRule::NonZero,
+                    },
+                    fill: None,
+                    stroke: Some(Stroke {
+                        width: 1.3,
+                        paint: Paint::Theme(ColorToken::OnPrimary),
+                    }),
+                }),
+            });
+        }
+        self.line_height = self.line_height.max(box_size + 4.);
+        self.x += box_size + 6.;
+    }
+
     fn text(
         &mut self,
         text: &str,
@@ -269,6 +328,13 @@ impl Document {
             } else {
                 for piece in &p.pieces {
                     let logical = self.line_at(piece.source.start);
+                    if let Some(checked) = piece.marks.iter().find_map(|mark| match mark {
+                        InlineKind::Task(checked) => Some(*checked),
+                        _ => None,
+                    }) {
+                        flow.checkbox(checked, piece.source.clone());
+                        continue;
+                    }
                     if let Some(url) = piece.marks.iter().find_map(|m| {
                         if let InlineKind::Image(s) = m {
                             Some(s)

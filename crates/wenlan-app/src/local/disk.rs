@@ -55,6 +55,21 @@ impl Local {
         let center = self.db.file_center()?;
         center.open_path(path)
     }
+    pub fn markdown_files(&self, directory: &Path) -> Result<Vec<PathBuf>> {
+        let center = self.db.file_center()?;
+        let mut files = Vec::new();
+        for e in center.list_selected_directory(directory)? {
+            if !e.directory
+                && e.path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+                && !center.parked(&e.path)?
+            {
+                files.push(e.path);
+            }
+        }
+        Ok(files)
+    }
     pub fn list(&self, relative: &str) -> Result<Vec<DirectoryRow>> {
         let center = self.db.file_center()?;
         let mut rows = vec![];
@@ -217,9 +232,13 @@ impl Local {
     }
     pub fn bind(&mut self, file: &DiskFile) -> Result<DiskBinding> {
         let key = file.id.to_bytes();
-        let owner: Option<Id> = self
-            .db
-            .connection()
+        // Select the private page and journal its creation under one writer
+        // reservation. Concurrent opens must never allocate an orphan page.
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.connection(),
+            TransactionBehavior::Immediate,
+        )?;
+        let owner: Option<Id> = tx
             .query_row(
                 "SELECT doc_id FROM desktop_disk_drafts WHERE file_id=?",
                 [key],
@@ -231,9 +250,7 @@ impl Local {
         } else {
             // Recover an interrupted create before allocating another private draft.
             let title = Uuid::from_bytes(key).to_string();
-            let prior: Option<Id> = self
-                .db
-                .connection()
+            let prior: Option<Id> = tx
                 .query_row(
                     "SELECT doc_id FROM documents WHERE ws_id=? AND title=? ORDER BY rowid LIMIT 1",
                     params![DISK_WS, title],
@@ -244,8 +261,16 @@ impl Local {
                 id
             } else {
                 let id = new_id();
-                self.change(
+                let head: i64 = tx.query_row(
+                    "SELECT head_rev FROM workspaces WHERE ws_id=?",
+                    [DISK_WS],
+                    |r| r.get(0),
+                )?;
+                Database::commit_in(
+                    &tx,
                     DISK_WS,
+                    new_id(),
+                    head,
                     &[Change::CreateDocument {
                         id,
                         parent: None,
@@ -256,25 +281,17 @@ impl Local {
                 )?;
                 id
             };
-            self.db.connection().execute(
-                "INSERT OR IGNORE INTO desktop_disk_drafts VALUES(?,?)",
+            tx.execute(
+                "INSERT INTO desktop_disk_drafts VALUES(?,?)",
                 params![key, id],
             )?;
-            DocumentId::from_bytes(self.db.connection().query_row(
-                "SELECT doc_id FROM desktop_disk_drafts WHERE file_id=?",
-                [key],
-                |r| r.get(0),
-            )?)?
+            DocumentId::from_bytes(id)?
         };
         let b = self.db.file_center()?.bind_document(file, doc)?;
-        if !b.dirty && b.base != Some(file.sha256) {
-            self.db.connection().execute("UPDATE bindings SET base_sha256=? WHERE file_id=? AND doc_id=? AND dirty=0 AND current_doc_rev=?",
-                params![file.sha256,key,doc.to_bytes(),b.current_revision])?;
-        }
-        let b = self.db.file_center()?.binding(file.id, doc)?;
         let mut metadata = file.clone();
         metadata.sha256 = b.base.context("missing original digest")?;
         let wrote:bool=self.db.connection().query_row("SELECT EXISTS(SELECT 1 FROM write_receipts WHERE file_id=? AND sha256=? AND output_rev=?)",params![key,metadata.sha256,b.saved_revision],|r|r.get(0))?;
+        tx.commit()?;
         Ok(DiskBinding {
             file: metadata,
             doc,
@@ -286,16 +303,8 @@ impl Local {
     /// Rehydrate a private read/seek file without building an in-memory text copy.
     pub fn load_draft(&self, b: &DiskBinding) -> Result<Option<File>> {
         let tx = self.db.connection().unchecked_transaction()?;
-        let state: (bool, u64) = tx.query_row(
-            "SELECT dirty,current_doc_rev FROM bindings WHERE file_id=? AND doc_id=?",
-            params![b.file.id.to_bytes(), b.doc.to_bytes()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        ensure!(
-            state.1 == b.revision,
-            "the draft was edited in another window"
-        );
-        if !state.0 {
+        verify_snapshot(&tx, b)?;
+        if !b.dirty {
             return Ok(None);
         }
         let mut file = tempfile::tempfile()?;
@@ -318,15 +327,8 @@ impl Local {
             .db
             .connection_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: u64 = tx.query_row(
-            "SELECT current_doc_rev FROM bindings WHERE file_id=? AND doc_id=?",
-            params![key, b.doc.to_bytes()],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            current == b.revision,
-            "the local draft changed in another window"
-        );
+        verify_snapshot(&tx, b)?;
+        let current = b.revision;
         let mut index = 0_u64;
         let mut changed = false;
         let mut buffer = vec![0u8; 256 * 1024];
@@ -375,20 +377,40 @@ impl Local {
         let intent =
             center.prepare_save(b.file.id, b.file.sha256, Some((b.doc, b.revision)), file)?;
         center.publish(intent)?;
+        self.acknowledge_publication(b)
+    }
+    pub(super) fn acknowledge_publication(&self, b: &mut DiskBinding) -> Result<()> {
+        let center = self.db.file_center()?;
         let state = center.binding(b.file.id, b.doc)?;
         let out = center.open_recent(b.file.id)?.metadata;
         ensure!(
-            state.base == Some(out.sha256),
-            "disk changed immediately after save"
+            state.saved_revision == b.revision && state.base == Some(out.sha256),
+            "另一个窗口已更改刚保存的原件"
         );
         b.file = out;
-        b.dirty = state.dirty;
-        b.written = !state.dirty;
-        b.revision = state.current_revision;
-        if !state.dirty {
-            self.db.connection().execute("DELETE FROM desktop_draft_chunks WHERE file_id=? AND EXISTS(SELECT 1 FROM bindings WHERE file_id=? AND doc_id=? AND current_doc_rev=? AND dirty=0)",
-            params![b.file.id.to_bytes(),b.file.id.to_bytes(),b.doc.to_bytes(),state.current_revision])?;
-        }
+        // This tab's own frozen revision made it to disk. Another window
+        // may already own a newer unpublished draft on the shared binding.
+        b.dirty = false;
+        b.written = true;
+        self.db.connection().execute_immediate("DELETE FROM desktop_draft_chunks WHERE file_id=? AND EXISTS(SELECT 1 FROM bindings WHERE file_id=? AND doc_id=? AND current_doc_rev=? AND dirty=0)",
+            params![b.file.id.to_bytes(),b.file.id.to_bytes(),b.doc.to_bytes(),b.revision])?;
         Ok(())
     }
+}
+
+fn verify_snapshot(tx: &rusqlite::Transaction<'_>, b: &DiskBinding) -> Result<()> {
+    let matches: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bindings WHERE file_id=? AND doc_id=?
+            AND current_doc_rev=? AND base_sha256=? AND dirty=?)",
+        params![
+            b.file.id.to_bytes(),
+            b.doc.to_bytes(),
+            b.revision,
+            b.file.sha256,
+            b.dirty
+        ],
+        |row| row.get(0),
+    )?;
+    ensure!(matches, "另一个窗口已更改这份草稿");
+    Ok(())
 }

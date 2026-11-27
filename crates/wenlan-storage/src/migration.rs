@@ -14,7 +14,7 @@ pub use archive::restore_source_archive;
 use crate::database::{Database, put_page_content, read_page_content};
 use anyhow::{Context, Result, bail, ensure};
 use model::{IdMap, required};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -327,7 +327,9 @@ fn install(
     } else {
         None
     };
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO workspaces(ws_id,head_rev,active_doc_id) VALUES(?,?,?)",
         params![
@@ -420,16 +422,13 @@ fn install(
         )?;
     }
     tx.commit()?;
-    resources::import(
-        src,
-        stage,
-        db.connection(),
-        data,
-        library.as_ref(),
-        &mut ids,
-    )?;
-    archive::install(src, stage, db.connection(), digest, &mut ids)?;
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // This connection belongs to the private staging generation. Install its
+    // resource references, source archive and ID mapping as one unit.
+    resources::import(src, stage, &tx, data, library.as_ref(), &mut ids)?;
+    archive::install(src, stage, &tx, digest, &mut ids)?;
     for ((kind, scope, key), id) in ids.entries {
         tx.execute(
             "INSERT INTO legacy_id_map VALUES(?,?,?,?,?)",

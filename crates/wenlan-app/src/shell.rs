@@ -74,6 +74,7 @@ struct Tab {
     title: String,
     origin: Origin,
     body: Body,
+    space: Option<[u8; 16]>,
     checkpoint: u64,
     working: bool,
     publish_after: bool,
@@ -106,15 +107,22 @@ impl Tab {
         }
     }
     fn state(&self) -> &'static str {
-        match &self.origin {
-            Origin::Home => "本地文件中心",
-            Origin::Note { .. } if self.pending() => "工作区待提交",
-            Origin::Note { .. } => "工作区已提交（SQLite WAL）",
-            Origin::Disk(_) if self.working => "正在保存",
-            Origin::Disk(_) if self.disk_dirty() => "本地草稿 · 待写回",
-            Origin::Disk(b) if b.written => "已写回 · SHA-256",
-            Origin::Disk(_) => "原件已读取 · SHA-256",
+        if self.working {
+            "正在保存"
+        } else if self.disk_dirty() {
+            "未保存"
+        } else {
+            "已保存"
         }
+    }
+}
+fn manuscript_label(kind: &str) -> &'static str {
+    match kind {
+        "spreadsheet" => "电子表格",
+        "database" => "多维表格",
+        "presentation" => "演示稿",
+        "board" => "文澜画板",
+        _ => "电子文档",
     }
 }
 fn format_token(f: FileFormat) -> T {
@@ -131,6 +139,7 @@ fn format_token(f: FileFormat) -> T {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Nav {
     Home,
+    Settings,
     Recent,
     Tree,
     Favorites,
@@ -138,15 +147,10 @@ enum Nav {
     Trash,
     Folder,
 }
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Filter {
-    All,
-    Disk,
-    Workspace,
-    Protected,
-}
 #[derive(Clone, Debug)]
 enum Form {
+    NewSpace,
+    NewPage(&'static str),
     NewNote(Option<DocumentId>),
     RenameNote(DocumentId),
     MoveNote(DocumentId),
@@ -158,13 +162,17 @@ enum Form {
 #[derive(Clone, Debug)]
 enum Act {
     Nav(Nav),
-    Filter(Filter),
-    Sidebar(bool),
-    Inspector,
     Outline,
+    MarkdownFiles(bool),
+    MarkdownDirectory,
+    WritingTheme(bool),
     SelectRoot(PathBuf),
     RemoveRoot(PathBuf),
     AddRoot,
+    KnownFolder(&'static str),
+    Space([u8; 16]),
+    FileMenu(String, bool),
+    PageMenu(DocumentId),
     Folder(String),
     Open(PathBuf),
     PickFile,
@@ -181,10 +189,11 @@ enum Act {
     Import(TabId),
     ExportNote(DocumentId),
     Migrate,
-    Plan(String),
     Up,
 }
 enum Modal {
+    FileMenu(String, bool),
+    PageMenu(DocumentId),
     Search {
         query: String,
         rows: Vec<SearchRow>,
@@ -211,6 +220,8 @@ enum Modal {
 }
 #[derive(Clone, Debug)]
 enum Confirm {
+    SaveCopy(TabId),
+    Print(TabId),
     Close(TabId),
     RestoreBackup(FileId, [u8; 32]),
     Migrate,
@@ -223,6 +234,7 @@ enum Msg {
     Wake,
     Region(Rectangle, bool),
     Command(Command),
+    EditorMenu(Option<view::EditorMenu>),
     Act(Act),
     Select(TabId),
     Close(TabId),
@@ -231,7 +243,7 @@ enum Msg {
     Loaded(Delivery<JobResult<files::Loaded>>),
     Saved(Delivery<files::Completion>),
     Search(String),
-    SearchRows(String, Delivery<JobResult<Vec<SearchRow>>>),
+    SearchRows([u8; 16], String, Delivery<JobResult<Vec<SearchRow>>>),
     SearchHit(DocumentId, usize),
     FormText(String),
     Confirm,
@@ -243,9 +255,10 @@ enum Msg {
     Exit,
     Drag,
     NewMenu,
-    ShowMenu,
+    SystemMenu,
     CopyFromSystem(TabId, Option<String>),
     PdfCopied(Delivery<(TabId, u64, bool, JobResult<String>)>),
+    PrintDone(JobResult<()>),
     CaptureReady,
     Shot(window::Screenshot),
 }
@@ -258,10 +271,11 @@ struct Shell {
     active: TabId,
     next: TabId,
     nav: Nav,
-    filter: Filter,
-    workspace_side: bool,
-    inspector: bool,
-    narrow_inspector: bool,
+    print_dir: Option<tempfile::TempDir>,
+    editor_menu: Option<view::EditorMenu>,
+    markdown_files: bool,
+    siblings: Vec<PathBuf>,
+    markdown_directory: Option<PathBuf>,
     narrow_outline: bool,
     outline: bool,
     collapsed: bool,
@@ -273,9 +287,12 @@ struct Shell {
     entries: Vec<DirectoryRow>,
     recent: Vec<DirectoryRow>,
     pages: Vec<PageRow>,
+    spaces: Vec<wenlan_app::local::SpaceRow>,
+    recent_pages: Vec<PageRow>,
     backups: Vec<BackupRow>,
     trash: Vec<TrashRow>,
     modal: Option<Modal>,
+    save_errors: std::collections::VecDeque<Modal>,
     notice: String,
     window: Option<window::Id>,
     width: f32,
@@ -347,21 +364,23 @@ impl Shell {
             },
             tabs: vec![Tab {
                 id: 0,
-                title: "文件中心".into(),
+                title: "首页".into(),
                 body: Body::Home,
                 origin: Origin::Home,
                 working: false,
                 publish_after: false,
+                space: None,
                 checkpoint: 0,
                 close_after: false,
             }],
             active: 0,
             next: 1,
             nav: Nav::Home,
-            filter: Filter::All,
-            workspace_side: false,
-            inspector: true,
-            narrow_inspector: false,
+            print_dir: None,
+            editor_menu: None,
+            markdown_files: false,
+            siblings: vec![],
+            markdown_directory: None,
             narrow_outline: false,
             outline: true,
             collapsed: false,
@@ -373,9 +392,12 @@ impl Shell {
             entries: vec![],
             recent: vec![],
             pages: vec![],
+            spaces: vec![],
+            recent_pages: vec![],
             backups: vec![],
             trash: vec![],
             modal: None,
+            save_errors: Default::default(),
             notice,
             window: None,
             width: 1380.,
@@ -424,6 +446,8 @@ impl Shell {
         let roots = db.roots()?;
         let root = db.root()?;
         let pages = db.tree()?;
+        let spaces = db.spaces()?;
+        let recent_pages = db.recent_pages()?;
         let recent = db.recent()?;
         let backups = db.backups()?;
         let trash = db.trash_entries()?;
@@ -435,6 +459,8 @@ impl Shell {
         self.roots = roots;
         self.root = root;
         self.pages = pages;
+        self.spaces = spaces;
+        self.recent_pages = recent_pages;
         self.recent = recent;
         self.backups = backups;
         self.trash = trash;
@@ -469,6 +495,15 @@ impl Shell {
         self.finish(r)
     }
     fn dispatch(&mut self, msg: Msg) -> Result<Task<Msg>> {
+        let task = self.handle(msg)?;
+        if self.modal.is_none()
+            && let Some(report) = self.save_errors.pop_front()
+        {
+            return Ok(Task::batch([task, self.show_modal(report)?]));
+        }
+        Ok(task)
+    }
+    fn handle(&mut self, msg: Msg) -> Result<Task<Msg>> {
         if self.attached {
             self.drain_input()?
         }
@@ -477,6 +512,28 @@ impl Shell {
             self.ui.software = true;
             self.notice = "图形设备已重建 · 使用软件绘制".into();
             self.reframe()?
+        }
+        if matches!(
+            msg,
+            Msg::Act(_)
+                | Msg::Command(_)
+                | Msg::Writing(_, _)
+                | Msg::Cancel
+                | Msg::NewMenu
+                | Msg::Pdf(_, _)
+        ) {
+            // Background jobs keep their state even while an editor menu is open.
+            if !matches!(
+                msg,
+                Msg::Writing(_, WritingMsg::Job(_))
+                    | Msg::Pdf(
+                        _,
+                        PdfMessage::Rendered(..) | PdfMessage::Found(..) | PdfMessage::Size(..)
+                    )
+            ) && self.editor_menu.take().is_some()
+            {
+                self.focus(self.writer_present())?;
+            }
         }
         match msg {
             Msg::Event(id, e, st) => self.event(id, e, st),
@@ -504,13 +561,19 @@ impl Shell {
             Msg::Handle(result) => {
                 #[cfg(windows)]
                 {
-                    platform::attach(result.map_err(anyhow::Error::msg)?)
-                        .map_err(anyhow::Error::msg)?;
+                    let hwnd = result.map_err(anyhow::Error::msg)?;
+                    platform::attach_caption(hwnd)?;
+                    platform::attach(hwnd).map_err(anyhow::Error::msg)?;
                     self.attached = true;
                     self.focus(self.text_focus)?;
                 }
                 #[cfg(not(windows))]
                 let _ = result;
+                Ok(Task::none())
+            }
+            Msg::EditorMenu(menu) => {
+                self.editor_menu = menu.filter(|menu| self.editor_menu != Some(*menu));
+                self.focus(self.editor_menu.is_none() && self.writer_present())?;
                 Ok(Task::none())
             }
             Msg::Act(a) => self.action(a),
@@ -534,7 +597,10 @@ impl Shell {
                 }
             }
             Msg::Search(q) => self.search(q),
-            Msg::SearchRows(key, rows) => {
+            Msg::SearchRows(space, key, rows) => {
+                if self.db()?.workspace_id() != space {
+                    return Ok(Task::none());
+                }
                 if let Some(Modal::Search {
                     query,
                     rows: visible,
@@ -575,7 +641,11 @@ impl Shell {
             Msg::Maximize => Ok(self.window.map(window::toggle_maximize).unwrap_or_default()),
             Msg::Drag => Ok(self.window.map(window::drag).unwrap_or_default()),
             Msg::Exit => self.exit_request(),
-            Msg::NewMenu | Msg::ShowMenu => {
+            Msg::SystemMenu => Ok(self
+                .window
+                .map(window::show_system_menu)
+                .unwrap_or_default()),
+            Msg::NewMenu => {
                 self.menu = !self.menu;
                 self.focus(false)?;
                 Ok(Task::none())
@@ -599,6 +669,12 @@ impl Shell {
                         return self.close_now(id);
                     }
                 }
+                Ok(Task::none())
+            }
+            Msg::PrintDone(result) => {
+                self.external_busy = self.external_busy.saturating_sub(1);
+                result.map_err(anyhow::Error::msg)?;
+                self.notice = "已交给系统打印程序".into();
                 Ok(Task::none())
             }
             Msg::CaptureReady => self.capture_ready(),

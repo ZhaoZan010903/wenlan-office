@@ -3,6 +3,14 @@ use std::fs::OpenOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Intent(pub Uuid);
+#[derive(Debug)]
+pub struct OriginalChanged;
+impl std::fmt::Display for OriginalChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("磁盘原件已更改或被替换")
+    }
+}
+impl std::error::Error for OriginalChanged {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntentState {
     Retryable,
@@ -52,10 +60,10 @@ impl FileCenter<'_> {
         )?;
         let mut original = read_file(&path, true)?;
         let ident = identity(&original)?;
-        ensure!(
-            observed.as_ref().is_none_or(|v| v == &ident) && revision(&mut original)?.0 == expected,
-            "disk original changed or was replaced"
-        );
+        if observed.as_ref().is_some_and(|v| v != &ident) || revision(&mut original)?.0 != expected
+        {
+            return Err(OriginalChanged.into());
+        }
         if let Some((doc, rev)) = document {
             let state = self.binding(id, doc)?;
             ensure!(
@@ -148,7 +156,7 @@ impl FileCenter<'_> {
                 "file moved during staging"
             );
         }
-        self.conn.execute(
+        self.conn.execute_immediate(
             "INSERT INTO write_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'prepared')",
             params![
                 handle.0.to_string(),
@@ -322,7 +330,7 @@ impl FileCenter<'_> {
                 );
             }
             self.preserve_original(w.file, *old, &mut *original)?;
-            self.conn.execute(
+            self.conn.execute_immediate(
                 "UPDATE write_intents SET phase='backed' WHERE intent_id=?",
                 [w.handle.0.to_string()],
             )?;
@@ -348,14 +356,16 @@ impl FileCenter<'_> {
     }
     fn conflict<T>(&self, w: &Work) -> Result<T> {
         self.restore_unexpected_displacement(w)?;
-        self.conn.execute(
+        self.conn.execute_immediate(
             "UPDATE write_intents SET phase='conflict' WHERE intent_id=?",
             [w.handle.0.to_string()],
         )?;
-        bail!(
-            "disk save conflict; retained staging/recovery data for {}",
-            w.path.display()
-        )
+        Err(anyhow::Error::new(OriginalChanged)).with_context(|| {
+            format!(
+                "disk save conflict; retained staging/recovery data for {}",
+                w.path.display()
+            )
+        })
     }
     fn finish(&self, w: &Work, identity: Vec<u8>) -> Result<FileId> {
         let tx = self.write_transaction()?;
@@ -430,7 +440,7 @@ impl FileCenter<'_> {
             if p.try_exists()? && paths::remove_artifact(&p, sha, &id).is_err() {
                 continue;
             }
-            self.conn.execute(
+            self.conn.execute_immediate(
                 "DELETE FROM file_cleanup WHERE intent_id=? AND suffix=?",
                 params![key, suffix],
             )?;
@@ -506,7 +516,7 @@ impl FileCenter<'_> {
                 "staging output changed during discard"
             );
         }
-        self.conn.execute(
+        self.conn.execute_immediate(
             "DELETE FROM write_intents WHERE intent_id=?",
             [handle.0.to_string()],
         )?;

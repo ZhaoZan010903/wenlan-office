@@ -103,7 +103,9 @@ fn trigram_and_short_postings_verify_original_text_across_two_types_of_boundary(
     // Put a physical piece split just before the index's 2048-scalar boundary.
     let first = format!("{}文", "a".repeat(2046));
     let second = "澜企业办公 ＦｏＯİ \0引\"号";
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("INSERT INTO entities VALUES(?,?,'block')", params![id, doc])?;
     tx.execute(
         "INSERT INTO blocks(block_id,doc_id,kind) VALUES(?,?,'source')",
@@ -273,7 +275,9 @@ fn oversized_blocks_stream_short_terms_across_pieces_and_return_to_postings_afte
             now: 1,
         }],
     )?;
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO entities VALUES(?,?,'block')",
         params![block, document],
@@ -384,7 +388,9 @@ fn opening_a_v1_database_replaces_only_oversized_short_postings_and_keeps_pendin
         }],
     )?;
     // Reproduce the complete v1 index state for this alphabet, including its queue and FTS fragments.
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch("DROP TRIGGER legacy_range_pins; DROP VIEW legacy_axis_ranges;
         DROP TABLE axis_redo; DROP TABLE axis_heads; DROP TABLE axis_history; DROP TABLE projection_coverage;
         DROP INDEX pins_by_interval; DROP TABLE search_short_scan; PRAGMA user_version=1")?;

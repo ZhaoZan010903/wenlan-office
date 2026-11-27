@@ -341,6 +341,21 @@ impl Scene {
     }
 }
 impl Writing {
+    pub fn hover_fence(&mut self, x: f32, y: f32) -> bool {
+        let hovered = self
+            .fence_regions
+            .iter()
+            .find(|(r, _)| {
+                f64::from(x) >= r.x
+                    && f64::from(x) <= r.x + r.width
+                    && f64::from(y) >= r.y
+                    && f64::from(y) <= r.y + r.height
+            })
+            .map(|(_, i)| *i);
+        let changed = self.hovered_fence != hovered;
+        self.hovered_fence = hovered;
+        changed
+    }
     pub fn frame(&mut self, width: f32, height: f32, theme: &Theme) -> anyhow::Result<Frame> {
         self.sync_images()?;
         let w = f64::from(width.max(1.));
@@ -357,6 +372,7 @@ impl Writing {
             self.panel.hits.clone(),
         );
         let mut y = 22.;
+        self.fence_regions.clear();
         let first = self.top;
         let mut last_line = first;
         let small = TextStyle {
@@ -425,7 +441,7 @@ impl Writing {
                 }
             }
             Body::Markdown { doc, .. } => {
-                let x = if w > 620. { 40. } else { 20. };
+                let x = markdown_inset(w);
                 let content = (w - 2. * x).max(24.);
                 let byte = doc
                     .line_range(first)
@@ -441,58 +457,8 @@ impl Writing {
                         matches!(lang, "mermaid" | "flow" | "sequence" | "math")
                     });
                     let fold = doc.is_folded(i);
-                    if let Some(lang) = &fence
-                        && !figure
-                        && doc.view.mode == Mode::Preview
-                    {
-                        scene
-                            .list
-                            .items
-                            .push(fill(box_at(x - 4., y - 3., content + 8., 29.), T::AppShell));
-                        let name = if lang.is_empty() { "text" } else { lang };
-                        let bw = scene.code_button(
-                            &mut sh,
-                            name,
-                            x + 3.,
-                            y,
-                            i,
-                            WritingMsg::LanguagePicker,
-                            false,
-                        )?;
-                        if content > 340. {
-                            let mut bx = x + content - 187.;
-                            if bx > x + bw + 5. {
-                                bx += scene.code_button(
-                                    &mut sh,
-                                    "软换行",
-                                    bx,
-                                    y,
-                                    i,
-                                    WritingMsg::ToggleWrap,
-                                    doc.view.soft_wrap,
-                                )? + 4.;
-                                bx += scene.code_button(
-                                    &mut sh,
-                                    "复制代码",
-                                    bx,
-                                    y,
-                                    i,
-                                    WritingMsg::CopyCode,
-                                    false,
-                                )? + 4.;
-                                scene.code_button(
-                                    &mut sh,
-                                    if fold { "展开" } else { "折叠" },
-                                    bx,
-                                    y,
-                                    i,
-                                    WritingMsg::ToggleFold,
-                                    false,
-                                )?;
-                            }
-                        }
-                        y += 28.;
-                    }
+                    let fence_top = y;
+                    let controls = fence.is_some() && !figure && doc.view.mode == Mode::Preview;
                     if doc.view.mode == Mode::Source
                         || (fence.is_some() && !figure && !fold)
                         || (b.lines.len() > 100 && !figure)
@@ -542,7 +508,24 @@ impl Writing {
                                     r.end = r.start + len;
                                 }
                             }
-                            let styles = spans
+                            let mut style = if raw && !code {
+                                TextStyle::default()
+                            } else {
+                                small.clone()
+                            };
+                            if raw && let BlockKind::Heading(level) = b.kind {
+                                style.size_pt = match level {
+                                    1 => 22.,
+                                    2 => 18.,
+                                    3 => 15.,
+                                    _ => 13.,
+                                };
+                                style.bold = true;
+                            }
+                            if !doc.focus_mask(i) {
+                                style.paint = ink(T::SecondaryText);
+                            }
+                            let mut styles = spans
                                 .iter()
                                 .filter_map(|v| {
                                     let a = v.range.start.max(r.start);
@@ -558,6 +541,32 @@ impl Writing {
                                     })
                                 })
                                 .collect::<Vec<_>>();
+                            if raw {
+                                let source = &doc.source()[r.clone()];
+                                let mut start = None;
+                                let heading = matches!(b.kind, BlockKind::Heading(_));
+                                let is_fence_line =
+                                    code && (line == b.lines.start || r.start >= b.body.end);
+                                for (offset, ch) in source
+                                    .char_indices()
+                                    .chain(std::iter::once((source.len(), '\0')))
+                                {
+                                    let marker = (!code
+                                        && (matches!(ch, '*' | '_' | '`') || heading && ch == '#'))
+                                        || (is_fence_line && matches!(ch, '`' | '~'));
+                                    if marker {
+                                        start.get_or_insert(offset);
+                                    } else if let Some(a) = start.take() {
+                                        styles.push((
+                                            a..offset,
+                                            TextStyle {
+                                                paint: ink(T::SecondaryText),
+                                                ..style.clone()
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
                             let ly = y;
                             let dy = scene.raw(
                                 &mut sh,
@@ -565,17 +574,18 @@ impl Writing {
                                 r.start,
                                 Coordinates::Bytes,
                                 line,
-                                x + 36.,
+                                x + if code { 36. } else { 0. },
                                 y,
-                                content - 45.,
+                                content - if code { 45. } else { 0. },
                                 doc.view.soft_wrap,
                                 &styles,
-                                &small,
+                                &style,
                             )?;
                             let source_line = doc.line_range(line).expect("visible source line");
-                            let number = if raw {
+                            let number = if raw && code {
                                 Some(line + 1)
-                            } else if source_line.start >= b.body.start
+                            } else if code
+                                && source_line.start >= b.body.start
                                 && source_line.start < b.body.end
                             {
                                 Some(line - doc.line_at(b.body.start) + 1)
@@ -690,6 +700,69 @@ impl Writing {
                         }
                         last_line = b.lines.end.saturating_sub(1);
                     }
+                    if controls {
+                        let lang = fence.as_deref().filter(|s| !s.is_empty()).unwrap_or("text");
+                        let label: String = lang.chars().take(16).collect();
+                        let footer = y;
+                        scene.list.items.push(fill(
+                            box_at(x - 4., footer - 3., content + 8., 27.),
+                            T::Hover,
+                        ));
+                        let mut right = x + content;
+                        for (label, msg, chosen) in [
+                            (
+                                if fold { "展开" } else { "折叠" },
+                                WritingMsg::ToggleFold,
+                                false,
+                            ),
+                            ("软换行", WritingMsg::ToggleWrap, doc.view.soft_wrap),
+                            (label.as_str(), WritingMsg::LanguagePicker, false),
+                        ] {
+                            let width = sh
+                                .shape(
+                                    label,
+                                    &TextStyle {
+                                        size_pt: 8.25,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                )?
+                                .lines[0]
+                                .width;
+                            let pad = if matches!(msg, WritingMsg::LanguagePicker) {
+                                25.
+                            } else {
+                                14.
+                            };
+                            right -= width + pad;
+                            scene.code_button(
+                                &mut sh,
+                                label,
+                                right.max(x),
+                                footer,
+                                i,
+                                msg,
+                                chosen,
+                            )?;
+                            right -= 4.;
+                        }
+                        y += 30.;
+                        self.fence_regions.push((
+                            box_at(x - 4., fence_top - 3., content + 8., y - fence_top),
+                            i,
+                        ));
+                        if self.hovered_fence == Some(i) && footer - fence_top > 24. {
+                            scene.code_button(
+                                &mut sh,
+                                "复制",
+                                x + content - 45.,
+                                fence_top,
+                                i,
+                                WritingMsg::CopyCode,
+                                false,
+                            )?;
+                        }
+                    }
                     i += 1;
                 }
             }
@@ -719,6 +792,44 @@ impl Writing {
         } else {
             box_at(40., 22., 1.5, 19.)
         };
+        if draw_caret && matches!(&self.body, Body::Markdown {doc,..} if doc.view.typewriter) {
+            // Keep TSF candidate geometry, pointer targets and the painted line on the same baseline.
+            let delta = (h - self.caret.height) / 2. - self.caret.y;
+            scene.list.items.splice(
+                1..1,
+                [
+                    DrawItem {
+                        anchor: None,
+                        command: DrawCommand::Save,
+                    },
+                    DrawItem {
+                        anchor: None,
+                        command: DrawCommand::Transform(Transform {
+                            f: delta,
+                            ..Transform::IDENTITY
+                        }),
+                    },
+                ],
+            );
+            scene.list.items.push(DrawItem {
+                anchor: None,
+                command: DrawCommand::Restore,
+            });
+            for b in &mut scene.boxes {
+                b.rect.y += delta;
+            }
+            for (ys, _, _) in &mut scene.gutter {
+                ys.start += delta;
+                ys.end += delta;
+            }
+            for (rect, ..) in &mut scene.tools {
+                rect.y += delta;
+            }
+            for (rect, _) in &mut self.fence_regions {
+                rect.y += delta;
+            }
+            self.caret.y += delta;
+        }
         self.draft_boxes.clear();
         if let Some((pre, cursor)) = &self.preedit
             && draw_caret

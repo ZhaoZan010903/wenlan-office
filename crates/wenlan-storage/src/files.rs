@@ -6,11 +6,12 @@ mod recycle;
 mod snapshots;
 #[cfg(test)]
 mod tests;
+use crate::database::ImmediateWrite;
 use anyhow::{Context, Result, bail, ensure};
 pub use paths::valid_name;
 pub(crate) use paths::{DirectoryGuard, move_exclusive, read_file, within};
 use paths::{child, identity, key, normalized, protect, text};
-pub use publish::{Intent, IntentState};
+pub use publish::{Intent, IntentState, OriginalChanged};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 pub use snapshots::{snapshot_assets, verify_snapshot_assets};
@@ -121,6 +122,7 @@ impl<'a> FileCenter<'a> {
         rusqlite::Transaction::new_unchecked(self.conn, rusqlite::TransactionBehavior::Immediate)
     }
     pub fn open(profile: &Path, conn: &'a Connection) -> Result<Self> {
+        conn.busy_timeout(crate::database::BUSY_TIMEOUT)?;
         Self::open_generation(profile, profile, conn)
     }
     pub(crate) fn open_generation(
@@ -171,7 +173,7 @@ impl<'a> FileCenter<'a> {
             !within(&self.protected_home, path)?,
             "profile cannot be the file center root"
         );
-        self.conn.execute("INSERT INTO file_settings VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[text(path)?])?;
+        self.conn.execute_immediate("INSERT INTO file_settings VALUES('root',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[text(path)?])?;
         Ok(())
     }
     pub fn root(&self) -> Result<Option<PathBuf>> {
@@ -207,10 +209,15 @@ impl<'a> FileCenter<'a> {
         Ok(p)
     }
     pub fn list(&self, relative: &str) -> Result<Vec<DirectoryEntry>> {
-        let path = self.relative(relative)?;
-        let _pin = DirectoryGuard::acquire(&path)?;
+        self.list_selected_directory(&self.relative(relative)?)
+    }
+    /// Enumerate a directory selected by the user without replacing the file center's active root.
+    pub fn list_selected_directory(&self, path: &Path) -> Result<Vec<DirectoryEntry>> {
+        let _pin = DirectoryGuard::acquire(path)?;
+        ensure!(!within(&self.protected_home, path)?, "profile is protected");
+        ensure!(!self.parked(path)?, "restore recycled item before opening");
         let mut out = Vec::new();
-        for entry in fs::read_dir(&path)? {
+        for entry in fs::read_dir(path)? {
             let item = entry?;
             let p = item.path();
             let ft = item.file_type()?;
@@ -266,10 +273,23 @@ impl<'a> FileCenter<'a> {
             "file moved during open"
         );
         let candidate = fresh_id()?;
-        let id=self.conn.query_row("INSERT INTO files(file_id,path,path_key,observed_sha,observed_identity,recent)
-            VALUES(?1,?2,?3,?4,?5,(SELECT COALESCE(max(recent),0)+1 FROM files)) ON CONFLICT(path_key) DO UPDATE SET
-            observed_sha=excluded.observed_sha, observed_identity=excluded.observed_identity, recent=excluded.recent,trashed=0 RETURNING file_id",
-            params![candidate.to_bytes(),text(&path)?,key(&path)?,sha256,ident],|r|r.get::<_,Vec<u8>>(0))?;
+        let id = self.conn.write_immediate(|db| {
+            Ok(db.query_row(
+                "INSERT INTO files(file_id,path,path_key,observed_sha,observed_identity,recent)
+                 VALUES(?1,?2,?3,?4,?5,(SELECT COALESCE(max(recent),0)+1 FROM files))
+                 ON CONFLICT(path_key) DO UPDATE SET observed_sha=excluded.observed_sha,
+                 observed_identity=excluded.observed_identity, recent=excluded.recent,trashed=0
+                 RETURNING file_id",
+                params![
+                    candidate.to_bytes(),
+                    text(&path)?,
+                    key(&path)?,
+                    sha256,
+                    ident
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?)
+        })?;
         Ok(OpenFile {
             metadata: DiskFile {
                 id: blob_id(id)?,
@@ -336,7 +356,7 @@ impl<'a> FileCenter<'a> {
         paths::lexical(path)?;
         format(path)?;
         ensure!(!within(&self.protected_home, path)?, "profile is protected");
-        self.conn.execute("INSERT INTO files(file_id,path,path_key,observed_sha,recent) VALUES(?1,?2,?3,?4,?5)
+        self.conn.execute_immediate("INSERT INTO files(file_id,path,path_key,observed_sha,recent) VALUES(?1,?2,?3,?4,?5)
         ON CONFLICT(file_id) DO UPDATE SET observed_sha=COALESCE(excluded.observed_sha,observed_sha) WHERE path_key=excluded.path_key",
         params![id.to_bytes(),text(path)?,key(path)?,expected,order])?;
         ensure!(
@@ -361,7 +381,7 @@ impl<'a> FileCenter<'a> {
             "invalid bound revisions"
         );
         let extension = format(&self.bound_path(id)?)?.extension();
-        self.conn.execute("INSERT INTO bindings(file_id,doc_id,base_sha256,saved_doc_rev,current_doc_rev,dirty,close_acknowledged,extension) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        self.conn.execute_immediate("INSERT INTO bindings(file_id,doc_id,base_sha256,saved_doc_rev,current_doc_rev,dirty,close_acknowledged,extension) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
             ON CONFLICT(file_id,doc_id) DO UPDATE SET base_sha256=excluded.base_sha256,saved_doc_rev=excluded.saved_doc_rev,
             current_doc_rev=excluded.current_doc_rev,dirty=excluded.dirty,close_acknowledged=excluded.close_acknowledged",
             params![id.to_bytes(),doc.to_bytes(),base_sha,saved_rev,current_rev,dirty,ack,extension])?;
@@ -375,27 +395,37 @@ impl<'a> FileCenter<'a> {
     /// Bind the exact revision opened by the editor. An existing dirty binding
     /// is returned as-is so reopening a tab cannot discard its draft.
     pub fn bind_document(&self, file: &DiskFile, doc: DocumentId) -> Result<Binding> {
-        let tx = self.write_transaction()?;
-        let current: u64 = tx.query_row(
-            "SELECT doc_rev FROM documents WHERE doc_id=?",
-            [doc.to_bytes()],
-            |r| r.get(0),
-        )?;
-        let observed: Option<Sha256Digest> = tx.query_row(
-            "SELECT observed_sha FROM files WHERE file_id=? AND path_key=? AND trashed=0",
-            params![file.id.to_bytes(), key(&file.path)?],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            observed == Some(file.sha256) && format(&file.path)? == file.format,
-            "opened file revision is stale"
-        );
-        tx.execute("INSERT INTO bindings(file_id,doc_id,base_sha256,saved_doc_rev,current_doc_rev,dirty,close_acknowledged,extension)
-            VALUES(?1,?2,?3,?4,?4,0,0,?5) ON CONFLICT(file_id,doc_id) DO NOTHING",
-            params![file.id.to_bytes(),doc.to_bytes(),file.sha256,current,file.format.extension()])?;
-        let result = self.binding(file.id, doc)?;
-        tx.commit()?;
-        Ok(result)
+        self.conn.write_immediate(|tx| {
+            let current: u64 = tx.query_row(
+                "SELECT doc_rev FROM documents WHERE doc_id=?",
+                [doc.to_bytes()],
+                |r| r.get(0),
+            )?;
+            let observed: Option<Sha256Digest> = tx.query_row(
+                "SELECT observed_sha FROM files WHERE file_id=? AND path_key=? AND trashed=0",
+                params![file.id.to_bytes(), key(&file.path)?],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                observed == Some(file.sha256) && format(&file.path)? == file.format,
+                "opened file revision is stale"
+            );
+            tx.execute(
+                "INSERT INTO bindings(file_id,doc_id,base_sha256,saved_doc_rev,current_doc_rev,
+                                      dirty,close_acknowledged,extension)
+                 VALUES(?1,?2,?3,?4,?4,0,0,?5)
+                 ON CONFLICT(file_id,doc_id) DO UPDATE SET base_sha256=excluded.base_sha256
+                 WHERE dirty=0 AND base_sha256 IS NOT excluded.base_sha256",
+                params![
+                    file.id.to_bytes(),
+                    doc.to_bytes(),
+                    file.sha256,
+                    current,
+                    file.format.extension()
+                ],
+            )?;
+            self.binding(file.id, doc)
+        })
     }
     /// Acknowledge closing this revision while retaining any unsaved local draft.
     pub fn acknowledge_close(
@@ -404,12 +434,12 @@ impl<'a> FileCenter<'a> {
         doc: DocumentId,
         expected_revision: u64,
     ) -> Result<()> {
-        ensure!(self.conn.execute("UPDATE bindings SET close_acknowledged=1 WHERE file_id=? AND doc_id=? AND current_doc_rev=?",
+        ensure!(self.conn.execute_immediate("UPDATE bindings SET close_acknowledged=1 WHERE file_id=? AND doc_id=? AND current_doc_rev=?",
             params![id.to_bytes(),doc.to_bytes(),expected_revision])?==1,"bound draft changed before close confirmation");
         Ok(())
     }
     pub fn mark_dirty(&self, id: FileId, doc: DocumentId, current_rev: u64) -> Result<()> {
-        ensure!(self.conn.execute("UPDATE bindings SET current_doc_rev=?1,dirty=1,close_acknowledged=0 WHERE file_id=?2 AND doc_id=?3 AND current_doc_rev<=?1",
+        ensure!(self.conn.execute_immediate("UPDATE bindings SET current_doc_rev=?1,dirty=1,close_acknowledged=0 WHERE file_id=?2 AND doc_id=?3 AND current_doc_rev<=?1",
             params![current_rev,id.to_bytes(),doc.to_bytes()])?==1,"unknown or stale bound revision");
         Ok(())
     }
@@ -430,7 +460,7 @@ impl<'a> FileCenter<'a> {
         let mut encoded = Vec::new();
         wenlan_model::encode(&metadata, &mut encoded)?;
         ensure!(
-            self.conn.execute(
+            self.conn.execute_immediate(
                 "UPDATE bindings SET format_options=? WHERE file_id=? AND doc_id=? AND extension=?",
                 params![
                     encoded,
@@ -588,7 +618,7 @@ impl<'a> FileCenter<'a> {
             self.apply_location(src, dst)?;
         } else if source.as_ref() == Some(&id) {
             self.conn
-                .execute("DELETE FROM file_location_intent WHERE slot=1", [])?;
+                .execute_immediate("DELETE FROM file_location_intent WHERE slot=1", [])?;
         } else {
             bail!("interrupted move has conflicting locations; bindings remain recoverable");
         }

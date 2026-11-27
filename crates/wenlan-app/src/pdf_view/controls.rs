@@ -17,82 +17,35 @@ fn label_for(kind: PageTextKind) -> &'static str {
 impl PdfView {
     pub(super) fn controls<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, PdfMessage> {
         use PdfMessage as M;
-        let zoom_label = self
-            .layout
-            .pages
-            .get(self.page)
-            .map_or_else(|| "缩放".to_owned(), |p| format!("{:.0}%", p.scale * 75.));
-        let secondary = ui.color(T::ImportantText);
-        let foreground = ui.color(T::Text);
-        let edge = ui.color(T::Border);
-        let fill = ui.color(T::Card);
-        let toolbar = row![
-            ui.action("导航", M::ToggleSidebar, B::Outline),
-            ui.action(
-                "适宽",
-                M::Zoom(Zoom::FitWidth),
-                if self.zoom == Zoom::FitWidth {
-                    B::Active
-                } else {
+        let mut top = Column::new().spacing(4).padding([3, 10]);
+        let tools = match self.tab {
+            PdfTab::Read => row![
+                ui.action("导航", M::ToggleSidebar, B::Plain),
+                ui.action("适合页宽", M::Zoom(Zoom::FitWidth), B::Plain),
+                ui.action("整页", M::Zoom(Zoom::FitPage), B::Plain),
+                ui.action("查找", M::Find, B::Plain),
+                ui.action("复制选区", M::CopySelection, B::Plain)
+            ],
+            PdfTab::Annotate => row![
+                ui.action(
+                    "文本高亮",
+                    M::AddHighlight(ui.model.color(T::Warning)),
                     B::Plain
-                }
-            ),
-            ui.action(
-                "整页",
-                M::Zoom(Zoom::FitPage),
-                if self.zoom == Zoom::FitPage {
-                    B::Active
-                } else {
-                    B::Plain
-                }
-            ),
-            iced::widget::pick_list(
-                [50u16, 75, 100, 125, 150, 200, 300, 400],
-                match self.zoom {
-                    Zoom::Percent(p) => Some(p),
-                    _ => None,
-                },
-                |n| M::Zoom(Zoom::Percent(n))
-            )
-            .placeholder(zoom_label)
-            .style(move |theme, status| {
-                let mut style = iced::widget::pick_list::default(theme, status);
-                style.placeholder_color = secondary;
-                style.text_color = foreground;
-                style.handle_color = secondary;
-                style.background = fill.into();
-                style.border.color = edge;
-                style
-            })
-            .width(74)
-            .text_size(12)
-            .padding([4, 6]),
-            ui.action("查找", M::Find, B::Plain),
-            ui.action(
-                "高亮",
-                M::AddHighlight(ui.model.color(T::Warning)),
-                B::Plain
-            ),
-            ui.action(
-                "便签",
-                M::NoteMode,
-                if self.note_mode { B::Active } else { B::Plain }
-            ),
-            ui.action(
-                "页面组织",
-                M::ToggleOrganizer,
-                if self.organize { B::Active } else { B::Plain }
-            ),
-            ui.action("另存副本", M::SaveCopy, B::Outline),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .wrap();
-        let mut top = column![toolbar].spacing(5).padding([6, 10]);
-        if self.organize {
-            let mut organize = row![
-                ui.action("逆时针 90°", M::Rotate(-90), B::Plain),
-                ui.action("顺时针 90°", M::Rotate(90), B::Plain),
+                ),
+                ui.action(
+                    "便签",
+                    M::NoteMode,
+                    if self.note_mode { B::Active } else { B::Plain }
+                ),
+                ui.action(
+                    "批注列表",
+                    M::Comments,
+                    if self.comments { B::Active } else { B::Plain }
+                )
+            ],
+            PdfTab::Organize => row![
+                ui.action("左旋", M::Rotate(-90), B::Plain),
+                ui.action("右旋", M::Rotate(90), B::Plain),
                 ui.action("前移", M::Move(-1), B::Plain),
                 ui.action("后移", M::Move(1), B::Plain),
                 ui.action("删除页", M::Delete, B::Danger),
@@ -101,16 +54,14 @@ impl PdfView {
                     .on_input(M::Range)
                     .width(74)
                     .size(12),
-                ui.action("提取", M::Extract, B::Outline),
-                ui.action("合并 PDF", M::Merge, B::Outline)
-            ]
-            .spacing(3)
-            .align_y(Alignment::Center);
-            if !self.copy_only() {
-                organize = organize.push(ui.action("写回原件…", M::RequestOriginal, B::Outline))
-            }
-            top = top.push(organize.wrap());
+                ui.action("提取", M::Extract, B::Plain),
+                ui.action("合并", M::Merge, B::Plain)
+            ],
         }
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .wrap();
+        top = top.push(container(tools).center_x(Length::Fill));
         if self.show_find {
             let n = self.hits.hits.len();
             let count = if self.searching {
@@ -216,7 +167,7 @@ impl PdfView {
                         if self.outlines { B::Plain } else { B::Active }
                     ),
                     ui.action(
-                        "目录",
+                        "书签",
                         M::ShowOutlines(true),
                         if self.outlines { B::Active } else { B::Plain }
                     )
@@ -324,44 +275,119 @@ impl PdfView {
                 .width(Length::Fill)
                 .height(Length::Fill),
         );
+
+        if self.comments {
+            use wenlan_pdf::annotations::Annotation;
+            let sheet = &self.history.sheets[self.page];
+            let mut entries = Column::new().spacing(7);
+            for original in self.scene.notes.get(&self.page).into_iter().flatten() {
+                let label = match original {
+                    Annotation::Highlight { .. } => "文本高亮",
+                    Annotation::Note { contents, .. } => contents,
+                };
+                entries = entries.push(ui.label(label, 13., T::Text));
+            }
+            for mark in &sheet.marks {
+                let label = match mark {
+                    Mark::Highlight(..) => "文本高亮",
+                    Mark::Note(_, s) => s.as_str(),
+                };
+                entries = entries.push(ui.label(label, 13., T::Text));
+            }
+            if sheet.marks.is_empty() && self.scene.notes.get(&self.page).is_none_or(Vec::is_empty)
+            {
+                entries = entries.push(ui.label("此页暂无批注", 13., T::SecondaryText));
+            }
+            let side = ui.panel(T::Sidebar, Some(T::Border), 0., false);
+            content = content.push(
+                container(
+                    column![
+                        row![
+                            ui.heading("本页批注", 14.),
+                            iced::widget::Space::new().width(Length::Fill),
+                            ui.action("×", M::Comments, B::Plain)
+                        ]
+                        .align_y(Alignment::Center),
+                        scrollable(entries).height(Length::Fill)
+                    ]
+                    .spacing(10),
+                )
+                .padding(10)
+                .width(180)
+                .height(Length::Fill)
+                .style(move |_| side),
+            );
+        }
+        column![top, content].height(Length::Fill).into()
+    }
+
+    fn zoom_picker<'a>(&self, ui: &UiTheme) -> Element<'a, PdfMessage> {
+        use PdfMessage as M;
+        let zoom_label = self
+            .layout
+            .pages
+            .get(self.page)
+            .map_or_else(|| "缩放".to_owned(), |p| format!("{:.0}%", p.scale * 75.));
+        let secondary = ui.color(T::ImportantText);
+        let foreground = ui.color(T::Text);
+        let edge = ui.color(T::Border);
+        let fill = ui.color(T::Card);
+        iced::widget::pick_list(
+            [50, 75, 100, 125, 150, 200, 300, 400].map(Zoom::Percent),
+            match self.zoom {
+                Zoom::Percent(_) => Some(self.zoom),
+                _ => None,
+            },
+            M::Zoom,
+        )
+        .placeholder(zoom_label)
+        .style(move |theme, status| {
+            let mut style = iced::widget::pick_list::default(theme, status);
+            style.placeholder_color = secondary;
+            style.text_color = foreground;
+            style.handle_color = secondary;
+            style.background = fill.into();
+            style.border.color = edge;
+            style
+        })
+        .width(74)
+        .text_size(12)
+        .padding([4, 6])
+        .into()
+    }
+
+    pub fn status_controls<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, PdfMessage> {
+        use PdfMessage as M;
         let kind = self
             .scene
             .layers
             .get(&self.page)
             .map_or("读取页面…", |l| label_for(l.kind));
         let page = format!("/ {}", self.page_count());
-        let foot = row![
-            ui.action("‹", M::Goto(self.page.saturating_sub(1)), B::Plain),
+        row![
+            ui.action("‹", M::Goto(self.page.saturating_sub(1)), B::Plain)
+                .padding([0, 6]),
             text_input("页", &self.jump)
                 .id("wenlan-pdf-page")
                 .on_input(M::PageNumber)
                 .on_submit(M::JumpPage)
-                .width(50)
-                .size(12),
+                .width(42)
+                .size(12)
+                .padding([1, 4]),
             ui.label(page, 12., T::SecondaryText),
             ui.action(
                 "›",
                 M::Goto((self.page + 1).min(self.page_count() - 1)),
                 B::Plain
-            ),
-            ui.label(kind, 12., T::SecondaryText),
-            ui.action("复制选区", M::CopySelection, B::Plain),
-            ui.label(
-                if self.rendering {
-                    "渲染中"
-                } else {
-                    self.status.as_str()
-                },
-                12.,
-                T::ImportantText
             )
+            .padding([0, 6]),
+            ui.label(kind, 11., T::SecondaryText),
+            iced::widget::Space::new().width(Length::Fill),
+            self.zoom_picker(ui)
         ]
-        .spacing(3)
+        .spacing(4)
         .align_y(Alignment::Center)
-        .wrap();
-        column![top, content, container(foot).padding([3, 8])]
-            .height(Length::Fill)
-            .into()
+        .into()
     }
     fn page_label(&self, i: usize) -> String {
         let s = &self.history.sheets[i];

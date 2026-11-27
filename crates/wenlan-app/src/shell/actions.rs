@@ -2,199 +2,223 @@ use super::*;
 impl Shell {
     pub(super) fn action(&mut self, a: Act) -> Result<Task<Msg>> {
         self.menu = false;
-        match a{
+        if matches!(self.modal, Some(Modal::PageMenu(_) | Modal::FileMenu(..))) {
+            self.modal = None;
+        }
+        match a {
+            Act::Nav(n) => {
+                self.nav = n;
+                self.refresh()?;
+                let t = self.select(0)?;
+                return Ok(t);
+            }
+            Act::MarkdownDirectory => {
+                if let Some(path) = self.dialogs.directory()? {
+                    self.siblings = self.db()?.markdown_files(&path)?;
+                    self.markdown_directory = Some(path);
+                }
+            }
+            Act::MarkdownFiles(files) => {
+                self.markdown_files = files;
+                if files {
+                    self.load_markdown_siblings()?;
+                }
+            }
+            Act::WritingTheme(soft) => {
+                let base = wenlan_model::drawing::Theme::corporate_clean_light();
+                let model = wenlan_model::drawing::Theme::try_from_fn(|role| {
+                    base.color(if soft && role == T::Paper {
+                        T::AppShell
+                    } else {
+                        role
+                    })
+                })?;
+                let software = self.ui.software;
+                self.ui = UiTheme::new(model);
+                self.ui.software = software;
+                self.reframe()?;
+            }
+            Act::Outline => {
+                if self.width < 760. {
+                    self.narrow_outline = !self.narrow_outline
+                } else {
+                    self.outline = !self.outline
+                }
+            }
+            Act::Folder(rel) => {
+                let entries = self.db()?.list(&rel)?;
+                self.relative = rel;
+                self.entries = entries;
+                self.nav = Nav::Folder;
+                return self.select(0);
+            }
+            Act::Up => {
+                self.relative = Path::new(&self.relative)
+                    .parent()
+                    .map_or(String::new(), |p| p.to_string_lossy().replace('\\', "/"));
+                self.refresh()?
+            }
+            Act::SelectRoot(p) => {
+                self.db()?.select_root(&p)?;
+                self.relative.clear();
+                self.nav = Nav::Folder;
+                self.refresh()?;
+                return self.select(0);
+            }
+            Act::RemoveRoot(p) => {
+                self.db()?.remove_root(&p)?;
+                self.relative.clear();
+                self.nav = Nav::Home;
+                self.refresh()?;
+                let roots = &self.roots;
+                for t in &mut self.tabs {
+                    if let (Origin::Disk(b), Body::Writing(w)) = (&t.origin, &mut t.body) {
+                        w.bind_resources(&b.file.path, roots)?;
+                    }
+                }
+                self.reframe()?
+            }
+            Act::KnownFolder(name) => {
+                let path = wenlan_app::local::known_folder(name)?;
+                return self.action(Act::SelectRoot(path));
+            }
+            Act::FileMenu(path, directory) => {
+                return self.show_modal(Modal::FileMenu(path, directory));
+            }
+            Act::PageMenu(id) => return self.show_modal(Modal::PageMenu(id)),
+            Act::Space(space) => {
+                if self.db()?.workspace_id() != space {
+                    self.db_mut()?.switch_space(space)?;
+                }
+                return self.action(Act::Nav(Nav::Tree));
+            }
+            Act::AddRoot => {
+                if let Some(p) = self.dialogs.directory()? {
+                    return self.action(Act::SelectRoot(p));
+                }
+            }
+            Act::PickFile => {
+                if let Some(path) = self.dialogs.open_file()? {
+                    return self.open_file(path, None);
+                }
+            }
+            Act::Open(path) => {
+                self.modal = None;
+                return self.open_file(path, None);
+            }
 
-      Act::Nav(n)=>{
-self.nav=n;
-self.refresh()?;
-let t=self.select(0)?;
-self.workspace_side=matches!(n,
-Nav::Tree|Nav::Favorites);
-return Ok(t)}
-,
+            Act::NewFile(ext) => return self.new_file(&ext),
+            Act::NewNote(p) => return self.form(Form::NewNote(p), String::new()),
+            Act::Note(n) => return self.open_note(n),
 
-      Act::Filter(f)=>self.filter=f,
-Act::Sidebar(v)=>self.workspace_side=v,
-Act::Inspector=>{
-if self.width<930.{
-self.narrow_inspector=!self.narrow_inspector}
-else{
-self.inspector=!self.inspector}
-}
-,
-Act::Outline=>{
-if self.width<760.{
-self.narrow_outline=!self.narrow_outline}
-else{
-self.outline=!self.outline}
-}
-,
-
-      Act::Folder(rel)=>{
-let entries=self.db()?.list(&rel)?;
-self.relative=rel;
-self.entries=entries;
-self.nav=Nav::Folder;
-return self.select(0)}
-,
-
-      Act::Up=>{
-self.relative=Path::new(&self.relative).parent().map_or(String::new(),
-|p|p.to_string_lossy().replace('\\',
-"/"));
-self.refresh()?}
-,
-
-      Act::SelectRoot(p)=>{
-self.db()?.select_root(&p)?;
-self.relative.clear();
-self.nav=Nav::Folder;
-self.refresh()?;
-return self.select(0)}
-,
-
-      Act::RemoveRoot(p)=>{
-self.db()?.remove_root(&p)?;
-self.relative.clear();
-self.nav=Nav::Home;
-self.refresh()?;
-let roots=&self.roots;
-for t in &mut self.tabs{
-if let (Origin::Disk(b),
-Body::Writing(w))=(&t.origin,
-&mut t.body){
-w.bind_resources(&b.file.path,
-roots)?;
-}
-}
-self.reframe()?}
-,
-
-      Act::AddRoot=>{
-if let Some(p)=self.dialogs.directory()?{
-return self.action(Act::SelectRoot(p))}
-}
-,
-
-      Act::PickFile=>{
-if let Some(path)=self.dialogs.open_file()?{
-return self.open_file(path,
-None)}
-}
-,
-Act::Open(path)=>return self.open_file(path,
-None),
-
-      Act::NewFile(ext)=>return self.new_file(&ext),
-Act::NewNote(p)=>return self.form(Form::NewNote(p),
-String::new()),
-Act::Note(n)=>return self.open_note(n),
-
-      Act::Favorite(id,
-v)=>{
-self.set_meta(id,
-wenlan_app::local::NoteMeta::Favorite(v))?;
-self.refresh()?}
-,
-
-      Act::TrashNote(id,
-v)=>{
-if self.tabs.iter().any(|t|matches!(t.origin,
+            Act::Favorite(id, v) => {
+                self.set_meta(id, wenlan_app::local::NoteMeta::Favorite(v))?;
+                self.refresh()?
+            }
+            Act::TrashNote(id, v) => {
+                if self.tabs.iter().any(|t| {
+                    matches!(t.origin,
 Origin::Note{
 id:n,
 ..}
  if self.ancestor_or_self(n,
-id))){
-bail!("请先关闭此页面及子页的编辑标签，再更改回收状态")}
-self.db_mut()?.recycle_note(id,
-v)?;
-self.refresh()?}
-,
+id))
+                }) {
+                    bail!("请先关闭此页面及子页的编辑标签，再更改回收状态")
+                }
+                self.db_mut()?.recycle_note(id, v)?;
+                self.refresh()?
+            }
+            Act::Form(f) => {
+                let value = match &f {
+                    Form::RenameNote(id) => self
+                        .pages
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .map(|p| p.title.clone())
+                        .unwrap_or_default(),
+                    Form::RenameFile(path) => Path::new(path)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => String::new(),
+                };
+                return self.form(f, value);
+            }
+            Act::Recycle(r) => {
+                self.guard_closed_path(&r)?;
+                self.db()?.recycle_file(&r)?;
+                self.refresh()?
+            }
+            Act::Restore(key) => {
+                self.db()?.restore_file(&key)?;
+                self.refresh()?
+            }
+            Act::ExportBackup(id, digest) => {
+                let name = self
+                    .backups
+                    .iter()
+                    .find(|b| b.id == id && b.digest == digest)
+                    .context("备份版本不存在")?
+                    .path
+                    .file_name()
+                    .context("缺少文件名称")?
+                    .to_string_lossy();
+                let suggested = format!("备份-{name}");
+                if let Some(path) = self.dialogs.save_file(&suggested)? {
+                    self.db()?.export_backup_version(id, digest, &path)?;
+                    self.notice = "已导出原件备份".into()
+                }
+            }
+            Act::RestoreBackup(id, digest) => {
+                return self.show_modal(Modal::Confirm {
+                    title: "恢复原件备份".into(),
+                    detail: "将备份内容写回绑定的磁盘文件。请确认已关闭对应编辑标签。".into(),
+                    action: Confirm::RestoreBackup(id, digest),
+                });
+            }
 
-      Act::Form(f)=>{
-let value=match &f{
-Form::RenameNote(id)=>self.pages.iter().find(|p|p.id==*id).map(|p|p.title.clone()).unwrap_or_default(),
-Form::RenameFile(path)=>Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned(),
-_=>String::new()}
-;
-return self.form(f,
-value)}
-,
+            Act::Migrate => {
+                return self.show_modal(Modal::Confirm {
+                    title: "迁入砚页工作区".into(),
+                    detail:
+                        "将从旧工作区创建一致副本并核对内容，迁入后打开新工作区。请先关闭编辑标签。"
+                            .into(),
+                    action: Confirm::Migrate,
+                });
+            }
 
-      Act::Recycle(r)=>{
-self.guard_closed_path(&r)?;
-self.db()?.recycle_file(&r)?;
-self.refresh()?}
-,
-
-      Act::Restore(key)=>{
-self.db()?.restore_file(&key)?;
-self.refresh()?}
-,
-
-      Act::ExportBackup(id,
-digest)=>{
-let name=self.backups.iter().find(|b|b.id==id&&b.digest==digest).context("备份版本不存在")?.path.file_name().context("缺少文件名称")?.to_string_lossy();
-let suggested=format!("备份-{name}");
-if let Some(path)=self.dialogs.save_file(&suggested)?{
-self.db()?.export_backup_version(id,
-digest,
-&path)?;
-self.notice="已导出原件备份".into()}
-}
-,
-
-      Act::RestoreBackup(id,
-digest)=>return self.show_modal(Modal::Confirm{
-title:"恢复原件备份".into(),
-detail:"将备份内容写回绑定的磁盘文件。请确认已关闭对应编辑标签。".into(),
-action:Confirm::RestoreBackup(id,
-digest)}
-),
-
-      Act::Migrate=>return self.show_modal(Modal::Confirm{
-title:"迁入砚页工作区".into(),
-detail:"将从旧工作区创建一致副本并核对内容，迁入后打开新工作区。请先关闭编辑标签。".into(),
-action:Confirm::Migrate}
-),
-
-      Act::Plan(kind)=>return self.show_modal(Modal::Info{
-title:kind,
-detail:"当前版本可打开对应的本地 Office 文件、查看磁盘元数据和备份。电子表格与多维表的编辑界面位于 Step 7，Word、演示稿与流程图界面位于 Step 8A。".into()}
-),
-
-      Act::Import(id)=>{
-let i=self.index(id).context("找不到文件")?;
-let Origin::Disk(b)=&self.tabs[i].origin else{
-bail!("请选择磁盘文稿")}
-;
-let file=b.file.clone();
-let Body::Writing(w)=&self.tabs[i].body else{
-bail!("请选择 Markdown 或 TXT 文稿")}
-;
-let source=if let Some(s)=w.source(){
-s.to_owned()}
-else{
-w.note_text()?}
-;
-let id=self.db_mut()?.import_note(&file,
-&source)?;
-self.refresh()?;
-return self.open_note(id)}
-,
-
-      Act::ExportNote(id)=>{
-let p=self.pages.iter().find(|p|p.id==id).context("找不到文稿")?;
-if let Some(target)=self.dialogs.save_file(&format!("{}.md",
-p.title))?{
-self.db()?.export_note(id,
-&target)?;
-self.notice=format!("已导出 {}",
-target.display())}
-}
-,
-
-    }
+            Act::Import(id) => {
+                let i = self.index(id).context("找不到文件")?;
+                let Origin::Disk(b) = &self.tabs[i].origin else {
+                    bail!("请选择磁盘文稿")
+                };
+                let file = b.file.clone();
+                let Body::Writing(w) = &self.tabs[i].body else {
+                    bail!("请选择 Markdown 或 TXT 文稿")
+                };
+                let source = if let Some(s) = w.source() {
+                    s.to_owned()
+                } else {
+                    w.note_text()?
+                };
+                let id = self.db_mut()?.import_note(&file, &source)?;
+                self.refresh()?;
+                return self.open_note(id);
+            }
+            Act::ExportNote(id) => {
+                let p = self
+                    .pages
+                    .iter()
+                    .find(|p| p.id == id)
+                    .context("找不到文稿")?;
+                if let Some(target) = self.dialogs.save_file(&format!("{}.md", p.title))? {
+                    self.db()?.export_note(id, &target)?;
+                    self.notice = format!("已导出 {}", target.display())
+                }
+            }
+        }
 
         Ok(Task::none())
     }
@@ -259,19 +283,27 @@ target.display())}
             return Ok(Task::none());
         };
         match m {
+            Modal::PageMenu(_) | Modal::FileMenu(..) => Ok(Task::none()),
             Modal::Encoding { path, chosen, .. } => self.open_file(path, Some(chosen)),
             Modal::Info { .. } => {
                 self.focus(self.writer_present())?;
                 Ok(Task::none())
             }
-            Modal::Search { rows, .. } => {
+            Modal::Search { rows, query } => {
                 if let Some(r) = rows.first() {
                     self.hit_search(r.doc, r.start_byte as usize)
+                } else if let Some(file) = self.matching_files(&query).first() {
+                    self.open_file(file.path.clone(), None)
                 } else {
                     Ok(Task::none())
                 }
             }
             Modal::Confirm { action, .. } => match action {
+                Confirm::SaveCopy(id) => {
+                    self.focus(self.writer_present())?;
+                    self.save_as(id)
+                }
+                Confirm::Print(id) => self.print_document(id),
                 Confirm::Close(id) => {
                     if let Some(i) = self.index(id)
                         && matches!(self.tabs[i].body, Body::Pdf(_))
@@ -304,6 +336,20 @@ target.display())}
             Modal::Form { form, value } => {
                 let val = value.trim();
                 match form {
+                    Form::NewSpace => {
+                        anyhow::ensure!(!val.is_empty(), "请输入空间名称");
+                        self.db_mut()?.create_space(val)?;
+                        return self.action(Act::Nav(Nav::Tree));
+                    }
+                    Form::NewPage(kind) => {
+                        let id = self.db_mut()?.create_page(kind, val, None)?;
+                        self.nav = Nav::Tree;
+                        self.refresh()?;
+                        if kind == "document" {
+                            return self.open_note(id);
+                        }
+                        return self.select(0);
+                    }
                     Form::NewNote(parent) => {
                         let id = self.db_mut()?.create_note(val, parent, "")?;
                         self.refresh()?;
@@ -360,6 +406,25 @@ target.display())}
             }
         }
     }
+    pub(super) fn matching_files(&self, query: &str) -> Vec<&DirectoryRow> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.recent
+            .iter()
+            .chain(&self.entries)
+            .filter(|f| {
+                !f.directory
+                    && f.path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&query))
+                    && seen.insert(&f.path)
+            })
+            .take(50)
+            .collect()
+    }
     pub(super) fn search(&mut self, q: String) -> Result<Task<Msg>> {
         self.modal = Some(Modal::Search {
             query: q.clone(),
@@ -369,14 +434,15 @@ target.display())}
             return Ok(Task::none());
         }
         let profile = self.profile.clone();
+        let space = self.db()?.workspace_id();
         Ok(Task::perform(
             async move {
-                let rows = Local::worker(&profile)
+                let rows = Local::worker_in(&profile, space)
                     .and_then(|mut l| l.search(&q))
                     .map_err(|e| format!("{e:#}"));
-                (q, Delivery::new(rows))
+                (space, q, Delivery::new(rows))
             },
-            |(q, rows)| Msg::SearchRows(q, rows),
+            |(space, q, rows)| Msg::SearchRows(space, q, rows),
         ))
     }
     pub(super) fn hit_search(&mut self, id: DocumentId, offset: usize) -> Result<Task<Msg>> {
@@ -409,6 +475,15 @@ target.display())}
                 }
             }
             Command::SaveAs => self.save_as(id),
+            Command::Print if matches!(self.tab().body, Body::Pdf(_) | Body::Writing(_)) => self
+                .show_modal(Modal::Confirm {
+                    title: "打印文稿".into(),
+                    detail: format!(
+                        "把《{}》的当前内容交给 Windows 打印程序？系统可能直接使用默认打印机。",
+                        self.tab().title
+                    ),
+                    action: Confirm::Print(id),
+                }),
             Command::Close => self.request_close(id),
             Command::Ribbon => {
                 self.ribbon = Some(0);
@@ -446,6 +521,8 @@ target.display())}
                         Command::Undo => WritingMsg::Undo,
                         Command::Redo => WritingMsg::Redo,
                         Command::SwitchMode => WritingMsg::ToggleMode,
+                        Command::Focus => WritingMsg::Focus,
+                        Command::Typewriter => WritingMsg::Typewriter,
                         Command::Copy => WritingMsg::Copy,
                         _ => return Ok(Task::none()),
                     };
@@ -454,6 +531,51 @@ target.display())}
             }
         }
     }
+    fn print_document(&mut self, id: TabId) -> Result<Task<Msg>> {
+        let idx = self.index(id).context("找不到待打印的文稿")?;
+        if self.print_dir.is_none() {
+            self.print_dir = Some(tempfile::Builder::new().prefix("wenlan-print-").tempdir()?);
+        }
+        let dir = self
+            .print_dir
+            .as_ref()
+            .context("打开打印临时目录失败")?
+            .path();
+        let name = uuid::Uuid::now_v7().to_string();
+        let theme = self.ui.model.clone();
+        let job: Box<dyn FnOnce() -> Result<()> + Send> = match &mut self.tabs[idx].body {
+            Body::Writing(writer) if writer.is_markdown() => {
+                let effect = writer.start_print(dir.join(name).with_extension("pdf"), theme)?;
+                return self.writing_effect(id, effect);
+            }
+            Body::Writing(writer) => {
+                let source = writer.file_snapshot();
+                let path = dir.join(name).with_extension("txt");
+                Box::new(move || {
+                    source.write_to(&mut std::fs::File::create_new(&path)?)?;
+                    platform::print_file(&path)?;
+                    Ok(())
+                })
+            }
+            Body::Pdf(pdf) => {
+                let source = pdf.snapshot();
+                let path = dir.join(name).with_extension("pdf");
+                Box::new(move || {
+                    source.save_copy(&path, true, &AtomicBool::new(false))?;
+                    platform::print_file(&path)?;
+                    Ok(())
+                })
+            }
+            _ => return Ok(Task::none()),
+        };
+        self.external_busy += 1;
+        self.focus(self.writer_present())?;
+        Ok(Task::perform(
+            async move { job().map_err(|e| format!("{e:#}")) },
+            Msg::PrintDone,
+        ))
+    }
+
     pub(super) fn write_msg(&mut self, id: TabId, msg: WritingMsg) -> Result<Task<Msg>> {
         let Some(i) = self.index(id) else {
             return Ok(Task::none());
@@ -489,13 +611,8 @@ target.display())}
             if let Some(target) = focus.filter(|_| opened) {
                 self.focus(false)?;
                 self.collapsed = false;
-                if target == "writing-language" {
-                    self.inspector = true;
-                    self.narrow_inspector = true;
-                }
                 task = Task::batch([task, iced::widget::operation::focus(target)]);
             } else if resume {
-                self.narrow_inspector = false;
                 self.narrow_outline = false;
                 self.focus(true)?;
             }
@@ -506,8 +623,6 @@ target.display())}
         let task = match e {
             writing::Effect::FocusLanguage => {
                 self.focus(false)?;
-                self.inspector = true;
-                self.narrow_inspector = true;
                 iced::widget::operation::focus("writing-language")
             }
             writing::Effect::None => Task::none(),

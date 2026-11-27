@@ -22,26 +22,17 @@ impl FileCenter<'_> {
         doc_rev: u64,
         sha: Sha256Digest,
     ) -> Result<()> {
-        let previous: Option<Sha256Digest> = self
-            .conn
-            .query_row(
+        self.conn.write_immediate(|db| {
+            db.execute("INSERT INTO binding_bases VALUES(?,?,?,?) ON CONFLICT(file_id,doc_id,doc_rev) DO NOTHING",
+                params![id.to_bytes(), doc.to_bytes(), doc_rev, sha])?;
+            let pinned: Sha256Digest = db.query_row(
                 "SELECT base_sha256 FROM binding_bases WHERE file_id=? AND doc_id=? AND doc_rev=?",
                 params![id.to_bytes(), doc.to_bytes(), doc_rev],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(previous) = previous {
-            ensure!(
-                previous == sha,
-                "document revision already pinned to a different workbook"
-            );
-            return Ok(());
-        }
-        self.conn.execute(
-            "INSERT INTO binding_bases VALUES(?,?,?,?)",
-            params![id.to_bytes(), doc.to_bytes(), doc_rev, sha],
-        )?;
-        Ok(())
+                |row| row.get(0),
+            )?;
+            ensure!(pinned == sha, "document revision already pinned to a different workbook");
+            Ok(())
+        })
     }
     pub fn workbook_base_at(&self, id: FileId, doc: DocumentId, doc_rev: u64) -> Result<File> {
         let sha = self.conn.query_row(
@@ -164,7 +155,7 @@ impl FileCenter<'_> {
     ) -> Result<Sha256Digest> {
         ensure!(!role.is_empty(), "blob reference needs a role");
         let sha = self.archive_blob(source, None)?;
-        self.conn.execute(
+        self.conn.execute_immediate(
             "INSERT OR IGNORE INTO blob_refs VALUES(?,?,?)",
             params![owner.to_bytes(), role, sha],
         )?;
@@ -213,7 +204,7 @@ impl FileCenter<'_> {
             }
             Err(e) => return Err(e.into()),
         }
-        self.conn.execute(
+        self.conn.execute_immediate(
             "INSERT OR IGNORE INTO blobs(sha256,byte_len) VALUES(?,?)",
             params![sha, length],
         )?;
@@ -236,15 +227,17 @@ impl FileCenter<'_> {
             "not a workbook binding"
         );
         self.archive_blob(src, Some(sha))?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO package_bases VALUES(?,?)",
-            params![id.to_bytes(), sha],
-        )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO blob_refs VALUES(?,'workbook-base',?)",
-            params![id.to_bytes(), sha],
-        )?;
-        Ok(())
+        self.conn.write_immediate(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO package_bases VALUES(?,?)",
+                params![id.to_bytes(), sha],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO blob_refs VALUES(?,'workbook-base',?)",
+                params![id.to_bytes(), sha],
+            )?;
+            Ok(())
+        })
     }
     pub fn pin_workbook_base(&self, id: FileId, sha: Sha256Digest) -> Result<()> {
         ensure!(
@@ -292,13 +285,17 @@ impl FileCenter<'_> {
             read_file(&path, true)?;
         }
         temp.persist(&path)?;
-        self.conn.execute_batch(include_str!("history.sql"))?;
-        self.conn.execute("INSERT INTO file_backups VALUES(?,?) ON CONFLICT(file_id) DO UPDATE SET sha256=excluded.sha256",params![id.to_bytes(),sha])?;
-        Ok(())
+        self.conn.write_immediate(|db| {
+            db.execute_batch(include_str!("history.sql"))?;
+            db.execute("INSERT INTO file_backups VALUES(?,?) ON CONFLICT(file_id) DO UPDATE SET sha256=excluded.sha256", params![id.to_bytes(),sha])?;
+            Ok(())
+        })
     }
     pub fn enable_backup_history(&self) -> Result<()> {
-        self.conn.execute_batch(include_str!("history.sql"))?;
-        self.conn.execute("INSERT OR IGNORE INTO file_backup_versions(file_id,sha256) SELECT file_id,sha256 FROM file_backups",[])?;
+        let tx = self.write_transaction()?;
+        tx.execute_batch(include_str!("history.sql"))?;
+        tx.execute("INSERT OR IGNORE INTO file_backup_versions(file_id,sha256) SELECT file_id,sha256 FROM file_backups",[])?;
+        tx.commit()?;
         Ok(())
     }
     pub fn backup_version(&self, id: FileId, sha: Sha256Digest) -> Result<File> {

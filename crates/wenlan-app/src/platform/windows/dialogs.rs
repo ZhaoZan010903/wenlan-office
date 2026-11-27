@@ -8,13 +8,82 @@ use windows::{
             CoTaskMemFree, CoUninitialize,
         },
         UI::Shell::{
-            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-            FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
+            FOLDERID_Desktop, FOLDERID_Documents, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
+            IFileOpenDialog, IFileSaveDialog, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
             SIGDN_FILESYSPATH,
         },
     },
     core::{HSTRING, Interface, PWSTR},
 };
+// Owned NUL-terminated path allocated by a Windows Shell API.
+struct ShellString(PWSTR);
+impl ShellString {
+    #[allow(
+        unsafe_code,
+        reason = "Copy the owned, NUL-terminated Shell path before releasing it"
+    )]
+    fn into_path(self) -> PathBuf {
+        // SAFETY: Both constructors receive an owned PWSTR on a successful Shell call.
+        PathBuf::from(OsString::from_wide(unsafe { self.0.as_wide() }))
+    }
+}
+
+/// Ask the locally registered Windows print handler to print this prepared snapshot.
+#[allow(
+    unsafe_code,
+    reason = "ShellExecuteW is the Win32 API for a registered document print verb"
+)]
+pub fn print_file(path: &std::path::Path) -> std::io::Result<()> {
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{PCWSTR, w},
+    };
+    let name = HSTRING::from(path.as_os_str());
+    // SAFETY: The verb is static and the NUL-terminated path is alive through this call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("print"),
+            &name,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "Windows 无法打开此格式的打印程序（错误 {code}）"
+        )))
+    }
+}
+impl Drop for ShellString {
+    #[allow(
+        unsafe_code,
+        reason = "Both Shell APIs allocate returned paths with the COM task allocator"
+    )]
+    fn drop(&mut self) {
+        // SAFETY: The allocation is uniquely owned by this guard.
+        unsafe { CoTaskMemFree(Some(self.0.0.cast())) }
+    }
+}
+#[allow(
+    unsafe_code,
+    reason = "Resolve the current user's known folder, including Windows folder redirection"
+)]
+pub fn known_folder(name: &str) -> Result<PathBuf> {
+    let id = match name {
+        "Desktop" => FOLDERID_Desktop,
+        "Documents" => FOLDERID_Documents,
+        _ => anyhow::bail!("未知的系统文件夹"),
+    };
+    // SAFETY: The GUID lives for this call. No token means the current user.
+    let path = unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None) }?;
+    Ok(ShellString(path).into_path())
+}
 pub(crate) fn choose_path(directory: bool, suggested: Option<String>) -> Result<Option<PathBuf>> {
     std::thread::Builder::new()
         .name("wenlan-native-dialog".into())
@@ -32,13 +101,6 @@ fn picker(directory: bool, suggested: Option<String>) -> Result<Option<PathBuf>>
         fn drop(&mut self) {
             // SAFETY: This guard is created once for a successful CoInitializeEx on this STA thread.
             unsafe { CoUninitialize() }
-        }
-    }
-    struct ShellString(PWSTR);
-    impl Drop for ShellString {
-        fn drop(&mut self) {
-            // SAFETY: GetDisplayName allocated this pointer with the COM task allocator.
-            unsafe { CoTaskMemFree(Some(self.0.0.cast())) }
         }
     }
     // SAFETY: No prior apartment has been created on this fresh thread; COM reserves the first parameter.
@@ -74,6 +136,6 @@ fn picker(directory: bool, suggested: Option<String>) -> Result<Option<PathBuf>>
         }
         let item = dlg.GetResult()?;
         let path = ShellString(item.GetDisplayName(SIGDN_FILESYSPATH)?);
-        Ok(Some(PathBuf::from(OsString::from_wide(path.0.as_wide()))))
+        Ok(Some(path.into_path()))
     }
 }

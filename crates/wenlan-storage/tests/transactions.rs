@@ -490,7 +490,9 @@ fn operating_system_kill_recovers_prior_wal_commit_only() -> Result<()> {
         db.connection()
             .pragma_update(None, "wal_autocheckpoint", 0)?;
         db.commit(id(1), id(2), 0, &[page(3)])?;
-        let tx = db.connection_mut().transaction()?;
+        let tx = db
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("UPDATE documents SET title='未确认'", [])?;
         fs::write(path.join("in-flight"), "ready")?;
         // The parent terminates this process with the real SQLite connection open.
@@ -549,7 +551,9 @@ fn chunked_text_over_legacy_limit_keeps_one_character_edit_small() -> Result<()>
         &[page(2), Change::block(id(2), &block(3, ""), 0)?],
     )?;
     let length = 25 * 1024 * 1024;
-    let tx = db.connection_mut().transaction()?;
+    let tx = db
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     replace_block_text_from(&tx, &id(3), std::io::repeat(b'a').take(length))?;
     tx.commit()?;
     db.commit(

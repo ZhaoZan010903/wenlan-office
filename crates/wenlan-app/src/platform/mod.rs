@@ -2,6 +2,27 @@
 //! ACP indices count UTF-16 code units. Geometry is physical client pixels.
 use std::ops::Range;
 
+pub const CAPTION_BUTTON_WIDTH: u32 = 40;
+pub const CAPTION_HEIGHT: u32 = 36;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct CaptionState {
+    pub hovered: Option<CaptionButton>,
+    pub pressed: Option<CaptionButton>,
+    pub maximized: bool,
+}
+#[cfg(windows)]
+pub use windows::{attach_caption, caption_state};
+#[cfg(not(windows))]
+pub fn caption_state() -> CaptionState {
+    CaptionState::default()
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PixelRect {
     pub left: i32,
@@ -113,9 +134,17 @@ mod windows;
 pub(crate) use windows::choose_path;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    attach, cancel, detach, drain, focus, layout_changed, profile_description, sync,
-    use_test_pinyin,
+    attach, cancel, detach, drain, focus, known_folder, layout_changed, print_file,
+    profile_description, sync, use_test_pinyin,
 };
+
+#[cfg(not(windows))]
+pub fn print_file(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "系统打印需要 Windows",
+    ))
+}
 
 /// Find a single replacement in two UTF-16 buffers while preserving the
 /// original selected range when TSF only edits inside that range.

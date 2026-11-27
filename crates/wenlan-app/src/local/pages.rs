@@ -28,12 +28,29 @@ pub struct SearchRow {
 }
 impl Local {
     pub fn tree(&self) -> Result<Vec<PageRow>> {
+        self.page_rows(false)
+    }
+    pub fn recent_pages(&self) -> Result<Vec<PageRow>> {
+        self.page_rows(true)
+    }
+    pub fn record_page_open(&self, id: DocumentId) -> Result<()> {
+        let changed = self.db.connection().execute_immediate(
+            "INSERT OR REPLACE INTO desktop_recent_pages(doc_id)
+             SELECT doc_id FROM documents WHERE ws_id=? AND doc_id=? AND deleted_at IS NULL",
+            params![self.workspace, id.to_bytes()],
+        )?;
+        ensure!(changed == 1, "找不到文稿");
+        Ok(())
+    }
+    fn page_rows(&self, recent: bool) -> Result<Vec<PageRow>> {
         let mut q=self.db.connection().prepare("WITH RECURSIVE tree(id,hidden,level,sort_key) AS (
            SELECT doc_id,deleted_at IS NOT NULL,0,printf('%020d:%s',order_key,hex(doc_id)) FROM documents WHERE ws_id=?1 AND parent_id IS NULL
             UNION ALL SELECT d.doc_id,t.hidden OR d.deleted_at IS NOT NULL,t.level+1,t.sort_key || '/' || printf('%020d:%s',d.order_key,hex(d.doc_id))
               FROM documents d JOIN tree t ON d.parent_id=t.id WHERE d.ws_id=?1)
-           SELECT d.doc_id,d.parent_id,d.title,d.kind,d.favorite,t.hidden,d.doc_rev FROM tree t JOIN documents d ON d.doc_id=t.id ORDER BY t.sort_key")?;
-        let mut rows = q.query([self.workspace])?;
+           SELECT d.doc_id,d.parent_id,d.title,d.kind,d.favorite,t.hidden,d.doc_rev FROM tree t JOIN documents d ON d.doc_id=t.id
+           LEFT JOIN desktop_recent_pages h ON h.doc_id=d.doc_id WHERE NOT ?2 OR (NOT t.hidden AND h.doc_id IS NOT NULL)
+           ORDER BY CASE WHEN ?2 THEN h.opened END DESC,t.sort_key LIMIT CASE WHEN ?2 THEN 50 ELSE -1 END")?;
+        let mut rows = q.query(params![self.workspace, recent])?;
         let mut out = vec![];
         while let Some(row) = rows.next()? {
             out.push(PageRow {
@@ -71,16 +88,68 @@ impl Local {
         parent: Option<DocumentId>,
         source: &str,
     ) -> Result<DocumentId> {
-        ensure!(!title.trim().is_empty(), "page title is empty");
-        if let Some(p) = parent {
-            self.page_rev(p)?;
-        }
         let id = DocumentId::from_bytes(new_id())?;
         let block = Block {
             id: BlockId::from_bytes(new_id())?,
             parent: None,
             content: BlockContent::Source(source.to_owned()),
         };
+        self.insert_page(id, title, parent, Change::block(id.to_bytes(), &block, 0)?)
+    }
+    pub fn create_page(
+        &mut self,
+        kind: &str,
+        title: &str,
+        parent: Option<DocumentId>,
+    ) -> Result<DocumentId> {
+        use wenlan_model::{
+            base::Base,
+            deck::{Deck, Slide},
+            id::{AxisRunId, FieldId, SheetId, SlideId, ViewId},
+            sheet::{Sheet, Workbook},
+            workspace::PageContent,
+        };
+        let content = match kind {
+            "document" => return self.create_note(title, parent, ""),
+            "spreadsheet" => PageContent::Spreadsheet(Workbook::new(Sheet::new(
+                SheetId::from_bytes(new_id())?,
+                "工作表1",
+                AxisRunId::from_bytes(new_id())?,
+                AxisRunId::from_bytes(new_id())?,
+            )?)),
+            "database" => PageContent::Database(Base::new(
+                FieldId::from_bytes(new_id())?,
+                ViewId::from_bytes(new_id())?,
+            )),
+            "presentation" => PageContent::Presentation(Deck {
+                slides: vec![Slide {
+                    id: SlideId::from_bytes(new_id())?,
+                    master: None,
+                    background: None,
+                    objects: vec![],
+                    notes: String::new(),
+                    transition: Default::default(),
+                    effects: vec![],
+                }],
+                ..Default::default()
+            }),
+            "board" => PageContent::Board(Default::default()),
+            _ => anyhow::bail!("未知的澜阁文稿类型"),
+        };
+        let id = DocumentId::from_bytes(new_id())?;
+        self.insert_page(id, title, parent, Change::content(id.to_bytes(), &content)?)
+    }
+    fn insert_page(
+        &mut self,
+        id: DocumentId,
+        title: &str,
+        parent: Option<DocumentId>,
+        content: Change,
+    ) -> Result<DocumentId> {
+        ensure!(!title.trim().is_empty(), "请输入文稿名称");
+        if let Some(p) = parent {
+            self.page_rev(p)?;
+        }
         self.change(
             self.workspace,
             &[
@@ -91,7 +160,7 @@ impl Local {
                     order: self.order(parent)?,
                     now: unix_time(),
                 },
-                Change::block(id.to_bytes(), &block, 0)?,
+                content,
             ],
         )?;
         Ok(id)
