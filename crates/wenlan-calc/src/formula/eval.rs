@@ -143,6 +143,18 @@ impl Criterion {
             pattern,
         }
     }
+    fn count_matches(&self, v: &Scalar, excel: bool) -> Res<bool> {
+        if excel && let Scalar::Number(n) = &self.value {
+            match v {
+                Scalar::Blank => return Ok(self.op == "<>"),
+                Scalar::Text(s) if self.op == "=" => {
+                    return Ok(s.trim().parse::<f64>().ok() == Some(*n));
+                }
+                _ => {}
+            }
+        }
+        self.matches(v)
+    }
     fn matches(&self, v: &Scalar) -> Res<bool> {
         if let Scalar::Error(e) = v {
             return Err((*e).into());
@@ -314,13 +326,24 @@ impl Runtime<'_> {
         })?;
         Ok((len, values))
     }
+    fn criterion(&self, arg: &Arg, count: bool) -> Res<Criterion> {
+        let value = self.scalar(arg)?;
+        if count
+            && self.book.excel_count_criteria
+            && matches!(arg, Arg::Ref(..))
+            && value == Scalar::Blank
+        {
+            return Ok(Criterion::new(Scalar::Number(0.)));
+        }
+        Ok(Criterion::new(value))
+    }
     fn single_conditional(&self, name: &str, args: &[&Arg]) -> Res<Scalar> {
         let sum = name == "SUMIF";
         if !(args.len() == 2 || sum && args.len() == 3) {
             return Err(E::Value.into());
         }
         let (count, samples) = self.flat_values(args[0])?;
-        let criterion = Criterion::new(self.scalar(args[1])?);
+        let criterion = self.criterion(args[1], !sum)?;
         if sum {
             let amounts = if args.len() == 3 {
                 Some(self.flat_values(args[2])?)
@@ -340,13 +363,15 @@ impl Runtime<'_> {
             }
             Ok(Scalar::number(result))
         } else {
-            let mut matched = if criterion.matches(&Scalar::Blank)? {
-                count - samples.len() as u64
-            } else {
-                0
-            };
+            let mut matched =
+                if criterion.count_matches(&Scalar::Blank, self.book.excel_count_criteria)? {
+                    count - samples.len() as u64
+                } else {
+                    0
+                };
             for value in samples.values() {
-                matched += u64::from(criterion.matches(value)?);
+                matched +=
+                    u64::from(criterion.count_matches(value, self.book.excel_count_criteria)?);
             }
             Ok(Scalar::Number(matched as f64))
         }
@@ -375,7 +400,7 @@ impl Runtime<'_> {
             if size(area) != dims {
                 return Err(E::Value.into());
             }
-            criteria.push((area, Criterion::new(self.scalar(pair[1])?)));
+            criteria.push((area, self.criterion(pair[1], !sum)?));
         }
         // All unoccupied offsets have the same truth value. Inspect every
         // populated criterion coordinate as it may hold a spreadsheet error.
@@ -387,9 +412,10 @@ impl Runtime<'_> {
                 Ok::<(), Fault>(())
             })?;
         }
-        let blank_match = criteria
-            .iter()
-            .all(|(_, c)| c.matches(&Scalar::Blank).unwrap_or(false));
+        let blank_match = criteria.iter().all(|(_, c)| {
+            c.count_matches(&Scalar::Blank, !sum && self.book.excel_count_criteria)
+                .unwrap_or(false)
+        });
         let mut total = if !sum && blank_match {
             (u64::from(dims.0) * u64::from(dims.1) - offsets.len() as u64) as f64
         } else {
@@ -399,7 +425,10 @@ impl Runtime<'_> {
             self.check()?;
             let mut ok = true;
             for (area, test) in &criteria {
-                if !test.matches(&self.at(*area, r, c)?)? {
+                if !test.count_matches(
+                    &self.at(*area, r, c)?,
+                    !sum && self.book.excel_count_criteria,
+                )? {
                     ok = false;
                     break;
                 }

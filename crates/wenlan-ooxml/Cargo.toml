@@ -1,0 +1,19 @@
+[package]
+name = "wenlan-ooxml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Offline Open Packaging Conventions and spreadsheet file exchange for WenLan"
+
+[dependencies]
+wenlan-model = { path = "../wenlan-model" }
+wenlan-calc = { path = "../wenlan-calc" }
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = { version = "0.42", default-features = false, features = ["encoding"] }
+cfb = "0.14"
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+tempfile = "3"
+
+[lints]
+workspace = true

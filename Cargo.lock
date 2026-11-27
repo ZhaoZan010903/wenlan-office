@@ -571,6 +571,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2356,6 +2365,7 @@ version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
+ "encoding_rs",
  "memchr",
 ]
 
@@ -3320,6 +3330,20 @@ dependencies = [
 [[package]]
 name = "wenlan-model"
 version = "0.1.0"
+
+[[package]]
+name = "wenlan-ooxml"
+version = "0.1.0"
+dependencies = [
+ "cfb",
+ "encoding_rs",
+ "quick-xml",
+ "sha2",
+ "tempfile",
+ "wenlan-calc",
+ "wenlan-model",
+ "zip",
+]
 
 [[package]]
 name = "wenlan-storage"

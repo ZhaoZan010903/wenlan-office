@@ -31,8 +31,17 @@ pub struct WorksheetUndo {
 }
 impl WorksheetEditor {
     pub fn new(model: &Workbook) -> Result<Self, ModelError> {
-        Ok(Self {
-            book: FormulaBook::from_model(model)?,
+        Ok(Self::with_book(model, FormulaBook::from_model(model)?))
+    }
+    pub fn from_excel_model(model: &Workbook) -> Result<Self, ModelError> {
+        Ok(Self::with_book(
+            model,
+            FormulaBook::from_excel_model(model)?,
+        ))
+    }
+    fn with_book(model: &Workbook, book: FormulaBook) -> Self {
+        Self {
+            book,
             styles: Styles::default(),
             charts: BTreeMap::new(),
             dimensions: model
@@ -45,7 +54,7 @@ impl WorksheetEditor {
                 .iter()
                 .map(|s| (s.id, Rules::new(s.id)))
                 .collect(),
-        })
+        }
     }
     pub fn book(&self) -> &FormulaBook {
         &self.book

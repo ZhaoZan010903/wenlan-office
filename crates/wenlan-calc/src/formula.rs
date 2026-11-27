@@ -215,6 +215,7 @@ pub struct DependencyStats {
 }
 pub struct FormulaBook {
     scope: Arc<()>,
+    excel_count_criteria: bool,
     active: SheetId,
     order: Vec<SheetId>,
     sheets: BTreeMap<SheetId, SheetState>,
@@ -247,9 +248,21 @@ impl FormulaBook {
         }
     }
     pub fn from_model(model: &Workbook) -> Result<Self, CalcError> {
+        Self::with_count_criteria(model, false)
+    }
+    /// SpreadsheetML uses Excel's range-cell semantics for numeric COUNTIF(S).
+    /// Existing local workspaces keep the YanYe v0.10.0 calculation contract.
+    pub fn from_excel_model(model: &Workbook) -> Result<Self, CalcError> {
+        Self::with_count_criteria(model, true)
+    }
+    fn with_count_criteria(
+        model: &Workbook,
+        excel_count_criteria: bool,
+    ) -> Result<Self, CalcError> {
         model.validate()?;
         let mut book = Self {
             scope: Arc::new(()),
+            excel_count_criteria,
             active: model.active,
             order: vec![],
             sheets: BTreeMap::new(),
