@@ -1,0 +1,461 @@
+//! End-to-end evidence uses the same Worker entry point as the real launcher.
+use super::*;
+use std::{
+    io::Write,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
+struct Worker(Child, HWND, HWND);
+fn original_selection_intact(state_log: &str, text: &str) -> bool {
+    let Some(checkpoint) = state_log
+        .lines()
+        .last()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return false;
+    };
+    let e = &checkpoint["State"]["editor"];
+    e["text"] == text
+        && e["span"]["anchor"]["byte"] == 3
+        && e["span"]["focus"]["byte"] == 9
+        && e["undo"].as_array().is_some_and(Vec::is_empty)
+        && e["draft"].is_null()
+}
+fn wait_log(path: &std::path::Path, timeout: Duration, wanted: impl Fn(&str) -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if std::fs::read_to_string(path).is_ok_and(|s| wanted(&s)) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    false
+}
+fn measure(
+    dir: &std::path::Path,
+    tag: &str,
+    trace: &std::path::Path,
+    baseline: &frame::Frame,
+    current: &frame::Frame,
+) -> Result<Option<(i32, i32)>, Box<dyn std::error::Error>> {
+    let log = std::fs::read_to_string(trace)?;
+    let rect = log.lines().rev().find_map(|line| {
+        line.strip_prefix("tsf Trace(\"GetTextExt ACP 1..")
+            .and_then(|s| s.split_once(" screen "))
+            .filter(|(end, _)| end.parse::<i32>().is_ok_and(|end| end > 1))
+            .and_then(|(_, s)| s.strip_suffix("\")"))
+    });
+    let coords: Vec<i32> = if std::env::var_os("WENLAN_AB_ICED").is_some() {
+        let bb = log.lines().rev().find_map(|line| {
+            line.split_once("caret=Box2 { x: ")
+                .and_then(|(_, v)| v.split_once(" }"))
+                .map(|(v, _)| v)
+        });
+        let numbers = bb
+            .unwrap_or_default()
+            .replace(", y: ", ",")
+            .replace(", width: ", ",")
+            .replace(", height: ", ",");
+        let fields: Vec<f32> = numbers.split(',').filter_map(|n| n.parse().ok()).collect();
+        if let [x, y, w, h] = fields[..] {
+            vec![
+                current.x + x.round() as i32,
+                current.y + y.round() as i32,
+                current.x + (x + w).round() as i32,
+                current.y + (y + h).round() as i32,
+            ]
+        } else {
+            vec![]
+        }
+    } else {
+        rect.unwrap_or_default()
+            .split(',')
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    if let [x, _, _, bottom] = coords[..]
+        && let Some((mx, my)) = current.candidate_mark(baseline, x, bottom)
+    {
+        std::fs::write(
+            dir.join(format!("{tag}-position.txt")),
+            format!(
+                "screen anchor_x={x} line_bottom={bottom} first_blue_mark_x={mx} first_blue_mark_y={my} delta_x={} delta_y={}",
+                mx - x,
+                my - bottom
+            ),
+        )?;
+        return Ok(Some((mx, my)));
+    }
+    if std::env::var_os("WENLAN_IME_MEASURE_LIGHT_THEME").is_some() {
+        return Err(format!(
+            "{tag}: missing preedit screen rectangle or first selection mark in actual screenshot"
+        )
+        .into());
+    }
+    Ok(None)
+}
+#[allow(
+    unsafe_code,
+    reason = "Drive only the spawned window's ordinary wheel messages and move that same foreground HWND"
+)]
+fn follow_window(
+    scenario: &str,
+    hwnd: HWND,
+    dir: &std::path::Path,
+    trace: &std::path::Path,
+    baseline: &frame::Frame,
+    first: (i32, i32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if scenario == "move" {
+        return follow_move(hwnd, dir, trace, baseline, first);
+    }
+    let pack =
+        |x: i32, y: i32| LPARAM((((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize);
+    // SAFETY: Both messages target the foreground worker and carry integer fields
+    // only. WM_MOUSEMOVE takes client coordinates and WM_MOUSEWHEEL takes screen coordinates.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return Err("probe lost focus before its wheel test".into());
+        }
+        PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pack(300, 320))?;
+        PostMessageW(
+            Some(hwnd),
+            WM_MOUSEWHEEL,
+            WPARAM(((-120i32 as u32) << 16) as usize),
+            pack(baseline.x + 300, baseline.y + 320),
+        )?;
+    }
+    if !wait_log(trace, Duration::from_secs(5), |s| {
+        s.lines()
+            .rev()
+            .filter(|s| s.starts_with("frame "))
+            .take(1)
+            .any(|l| l.contains("phase=Preedit") && !l.contains("scroll=[0.0, 0.0]"))
+    }) {
+        return Err("worker did not apply wheel during preedit".into());
+    }
+    let start = Instant::now();
+    let mut after_key = false;
+    loop {
+        thread::sleep(Duration::from_millis(140));
+        let current = frame::Frame::capture(hwnd)?;
+        let label = if after_key {
+            "scrolled-after-key"
+        } else {
+            "scrolled"
+        };
+        let pos = measure(dir, label, trace, baseline, &current)
+            .ok()
+            .flatten();
+        if let Some(p) = pos
+            && p.1 < first.1
+            && (scenario != "scroll-next-key" || after_key)
+        {
+            current.save(label)?;
+            return Ok(());
+        }
+        if !after_key && start.elapsed() > Duration::from_secs(3) {
+            current.save("scrolled")?;
+            if scenario != "scroll-next-key" {
+                return Err("visible candidate did not move upwards with vertical scroll".into());
+            }
+            key(hwnd, b'O'.into())?;
+            after_key = true;
+        }
+        if start.elapsed() > Duration::from_secs(8) {
+            return Err("visible candidate did not move even after the next typed letter".into());
+        }
+    }
+}
+#[allow(
+    unsafe_code,
+    reason = "Move only the explicitly spawned worker's top-level, foreground HWND"
+)]
+fn follow_move(
+    hwnd: HWND,
+    dir: &std::path::Path,
+    trace: &std::path::Path,
+    baseline: &frame::Frame,
+    first: (i32, i32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut rect = RECT::default();
+    // SAFETY: Move only the foreground test window. Coordinates are from its
+    // current rectangle. No user window is resized, activated or reordered.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return Err("probe lost focus before its move test".into());
+        }
+        GetWindowRect(hwnd, &mut rect)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left + 36,
+            rect.top + 28,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    thread::sleep(Duration::from_millis(500));
+    let moved = frame::Frame::capture(hwnd)?;
+    moved.save("tsf-moved")?;
+    let third =
+        measure(dir, "moved", trace, baseline, &moved)?.ok_or("moved candidate marker absent")?;
+    let shift = (moved.x - baseline.x, moved.y - baseline.y);
+    if shift == (0, 0) || (third.0 - first.0, third.1 - first.1) != shift {
+        return Err(format!(
+            "window delta {shift:?}, visible first candidate {first:?} -> {third:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+impl Drop for Worker {
+    #[allow(
+        unsafe_code,
+        reason = "Close only the spawned probe's window and restore focus if the probe still owns it"
+    )]
+    fn drop(&mut self) {
+        // SAFETY: GetForegroundWindow takes no pointer; only its opaque handle is compared.
+        let held = unsafe { GetForegroundWindow() } == self.1;
+        if !self.1.is_invalid() {
+            // SAFETY: The HWND was identified from the child's PID and caption.
+            // WM_CLOSE carries no pointer across the process boundary.
+            unsafe {
+                let _ = PostMessageW(Some(self.1), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        for _ in 0..50 {
+            if self.0.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20))
+        }
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+        if held && !self.2.is_invalid() {
+            // SAFETY: The saved foreground HWND is passed by value for best-effort restoration.
+            unsafe {
+                let _ = SetForegroundWindow(self.2);
+            }
+        }
+    }
+}
+#[allow(
+    unsafe_code,
+    reason = "Find only a visible top-level HWND belonging to the explicitly spawned worker PID"
+)]
+// SAFETY: Called only by synchronous EnumWindows with the live search tuple as token.
+unsafe extern "system" fn find(hwnd: HWND, token: LPARAM) -> windows::core::BOOL {
+    // SAFETY: EnumWindows invokes synchronously with our live (PID, HWND) pair.
+    let item = unsafe { &mut *(token.0 as *mut (u32, HWND)) };
+    let mut pid = 0;
+    // SAFETY: The enumerator supplies an opaque HWND. The PID slot and bounded
+    // title buffer remain writable throughout their respective Win32 calls.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == item.0 && IsWindowVisible(hwnd).as_bool() {
+            let mut title = [0u16; 128];
+            let n = GetWindowTextW(hwnd, &mut title);
+            if String::from_utf16_lossy(&title[..n.max(0) as usize]).contains("原生渲染与输入探针")
+            {
+                item.1 = hwnd;
+                return windows::core::BOOL(0);
+            }
+        }
+    }
+    windows::core::BOOL(1)
+}
+#[test]
+#[ignore = "requires WENLAN_IME_APP path, an interactive desktop, and active Chinese Microsoft Pinyin"]
+#[allow(
+    unsafe_code,
+    reason = "Operating-system verification of a specifically spawned GUI worker and its client area"
+)]
+fn desktop_probe_replaces_selection_and_undoes_exactly_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let exe = PathBuf::from(
+        std::env::var_os("WENLAN_IME_APP")
+            .ok_or("set WENLAN_IME_APP to the built wenlan-app executable")?,
+    );
+    let dir = PathBuf::from(
+        std::env::var_os("WENLAN_IME_EVIDENCE")
+            .ok_or("set WENLAN_IME_EVIDENCE to the evidence directory")?,
+    );
+    std::fs::create_dir_all(&dir)?;
+    let iced = std::env::var_os("WENLAN_AB_ICED").is_some();
+    let prefix = if iced { "iced" } else { "tsf" };
+    let states = dir.join(format!("{prefix}-state.jsonl"));
+    let trace = dir.join(format!("{prefix}-app.log"));
+    let mut command = Command::new(exe);
+    command.arg("--probe-worker");
+    if iced {
+        command.arg("--iced-ime");
+    }
+    if std::env::var_os("WENLAN_IME_SOFTWARE").is_some() {
+        command.arg("--software").env("ICED_BACKEND", "tiny-skia");
+    }
+    // SAFETY: Query only the foreground handle, solely for conditional restoration.
+    let old = unsafe { GetForegroundWindow() };
+    std::fs::write(&trace, [])?;
+    let mut child = command
+        .env("WENLAN_PROBE_TRACE", &trace)
+        .env("WENLAN_PROBE_MICROSOFT_PINYIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(&states)?)
+        .stderr(std::fs::File::create(
+            dir.join(format!("{prefix}-stderr.txt")),
+        )?)
+        .spawn()?;
+    let input = r#"{"editor":{"version":1,"text":"甲旧字乙","span":{"anchor":{"byte":3,"upstream":false},"focus":{"byte":9,"upstream":false}},"phase":"Closed","draft":null,"undo":[],"redo":[],"preferred_x":null},"zoom":1,"scroll":[0,0],"frozen":false}"#;
+    let zoom = std::env::var("WENLAN_IME_ZOOM")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<f32>()?;
+    if ![1.0, 1.25, 1.5, 2.0].contains(&zoom) {
+        return Err("unsupported probe zoom".into());
+    }
+    let scenario = std::env::var("WENLAN_IME_SCENARIO").unwrap_or_default();
+    if !["", "scroll", "move", "scroll-next-key"].contains(&scenario.as_str()) {
+        return Err("unknown WENLAN_IME_SCENARIO".into());
+    }
+    let follow = !scenario.is_empty();
+    let suffix = if follow {
+        "\\n第二行\\n第三行\\n第四行"
+    } else {
+        ""
+    };
+    let before = format!("\"text\":\"甲旧字乙{suffix}\"");
+    let after = format!("\"text\":\"甲你好乙{suffix}\"");
+    let input = input
+        .replace("\"zoom\":1", &format!("\"zoom\":{zoom}"))
+        .replace("\"text\":\"甲旧字乙\"", &before)
+        .replace(
+            "\"frozen\":false",
+            if follow {
+                "\"frozen\":true"
+            } else {
+                "\"frozen\":false"
+            },
+        );
+    let resume: serde_json::Value = serde_json::from_str(&input)?;
+    let original = resume["editor"]["text"]
+        .as_str()
+        .ok_or("missing fixture text")?;
+    child
+        .stdin
+        .take()
+        .ok_or("worker stdin")?
+        .write_all(input.as_bytes())?;
+    let mut worker = Worker(child, HWND::default(), old);
+    for _ in 0..350 {
+        let mut found = (worker.0.id(), HWND::default());
+        // SAFETY: find receives only this live stack pair during synchronous enumeration.
+        let _ = unsafe {
+            EnumWindows(
+                Some(find),
+                LPARAM((&mut found as *mut (u32, HWND)) as isize),
+            )
+        };
+        if !found.1.is_invalid() {
+            worker.1 = found.1;
+            break;
+        }
+        if let Some(s) = worker.0.try_wait()? {
+            return Err(format!("worker exited {s}").into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let hwnd = worker.1;
+    if hwnd.is_invalid() {
+        return Err("probe window did not appear".into());
+    }
+    activate_owned(hwnd)?;
+    if !iced {
+        assert!(wait_log(&trace, Duration::from_secs(20), |s| s.contains("host TSF")));
+    }
+    thread::sleep(Duration::from_millis(900));
+    let initial = frame::Frame::capture(hwnd)?;
+    std::fs::write(
+        dir.join(format!("{prefix}-client.txt")),
+        format!("{} {} {} {}", initial.x, initial.y, initial.w, initial.h),
+    )?;
+    initial.save(&format!("{prefix}-initial"))?;
+    if !original_selection_intact(&std::fs::read_to_string(&states)?, original) {
+        return Err("fixture text, selection or undo changed before the first test key".into());
+    }
+    key(hwnd, b'N'.into())?;
+    wait_log(&trace, Duration::from_secs(4), |s| {
+        s.contains("phase=Preedit") || s.contains("tsf Start")
+    });
+    let mut log = std::fs::read_to_string(&trace)?;
+    if !log.contains("phase=Preedit") && !log.contains("tsf Start") {
+        // The Pinyin profile remembers English/Chinese mode. Undo the one
+        // Latin probe character, then toggle the profile with its Shift key.
+        chord(hwnd, &[VK_CONTROL.0, b'Z'.into()])?;
+        thread::sleep(Duration::from_millis(160));
+        key(hwnd, VK_SHIFT.0)?;
+        thread::sleep(Duration::from_millis(250));
+        key(hwnd, b'N'.into())?;
+        thread::sleep(Duration::from_millis(250));
+    }
+    for (vk, word) in [(b'I', "ni"), (b'H', "h"), (b'A', "ha"), (b'O', "hao")] {
+        if vk == b'O' && scenario == "scroll-next-key" {
+            break;
+        }
+        key(hwnd, vk.into())?;
+        wait_log(&states, Duration::from_secs(8), |s| {
+            s.lines()
+                .last()
+                .unwrap_or_default()
+                .split("\"draft\":")
+                .nth(1)
+                .is_some_and(|suffix| suffix.contains(word))
+        });
+    }
+    thread::sleep(Duration::from_millis(300));
+    let candidate = frame::Frame::capture(hwnd)?;
+    candidate.save(&format!("{prefix}-candidate"))?;
+    let pos = measure(&dir, "candidate", &trace, &initial, &candidate)?;
+    if follow {
+        follow_window(
+            &scenario,
+            hwnd,
+            &dir,
+            &trace,
+            &initial,
+            pos.ok_or("initial candidate mark absent")?,
+        )?
+    }
+    key(hwnd, VK_SPACE.0)?;
+    wait_log(&states, Duration::from_secs(15), |s| {
+        s.lines().last().unwrap_or_default().contains(&after)
+    });
+    let state = std::fs::read_to_string(&states)?;
+    if !state.lines().last().unwrap_or_default().contains(&after) {
+        return Err(format!(
+            "worker did not replace selected text; inspect {}",
+            states.display()
+        )
+        .into());
+    }
+    chord(hwnd, &[VK_CONTROL.0, b'Z'.into()])?;
+    wait_log(&states, Duration::from_secs(12), |s| {
+        s.lines().last().unwrap_or_default().contains(&before)
+    });
+    let state = std::fs::read_to_string(&states)?;
+    assert!(state.lines().last().unwrap_or_default().contains(&before));
+    assert!(
+        original_selection_intact(&state, original),
+        "Undo must restore the original UTF-8 byte selection 3..9 with an empty undo stack"
+    );
+    log = std::fs::read_to_string(&trace)?;
+    assert!(log.contains("undo=1"));
+    if !iced {
+        assert_eq!(log.lines().filter(|s| s.contains("tsf Commit")).count(), 1);
+    }
+    frame::Frame::capture(hwnd)?.save(&format!("{prefix}-undo"))?;
+    println!("selection restored; evidence {}", dir.display());
+    Ok(())
+}

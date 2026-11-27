@@ -1,6 +1,10 @@
 [workspace]
-members = ["crates/wenlan-model", "crates/wenlan-storage", "crates/wenlan-calc"]
+members = ["crates/wenlan-model", "crates/wenlan-storage", "crates/wenlan-calc", "crates/wenlan-app"]
 resolver = "3"
+exclude = ["vendor/iced_wgpu"]
+
+[patch.crates-io]
+iced_wgpu = { path = "vendor/iced_wgpu" }
 
 [workspace.package]
 version = "0.1.0"

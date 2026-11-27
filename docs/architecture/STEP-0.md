@@ -28,7 +28,17 @@
 | **pdfium-render** | PDFium 提供成熟的页面渲染、字符位置及文本查询。Rust 包通过 FFI 调用原生 PDFium，静态链接也需构建 C++ 库，动态方式还要按 ABI 交付本机二进制。 | 留作验证机上的独立渲染对照。发行版采用 Hayro；渲染差异按样本修复或标注可见限制。[pdfium-render 加载与链接](https://github.com/ajrcarey/pdfium-render) |
 | **Parley / cosmic-text** | 两者均处理字体、复杂文字与换行。Parley 的字形运行、簇和行度量适合送往屏幕、PDF 与命中测试。cosmic-text 的缓冲区编辑和字形缓存对控件有价值；两者上层都需要独立的 Word 分页器。 | **正文统一采用 Parley + Fontique。** 普通 iced 控件可保留其内部文本栈，文件内容有一个排版权威。[Parley](https://github.com/linebender/parley) · [cosmic-text](https://github.com/pop-os/cosmic-text) |
 
-**一组可核对的 GPU 版本起点**是 `iced/iced_wgpu 0.14`、`wgpu 27`、`vello_hybrid 0.0.5` 和同代 `vello_cpu 0.0.5`。这是按已发布清单找到的同代组合，尚待 Windows 编译与同帧合成验证。新版本沿用 Vello 家族的 `vello_gpu` 名称，升级要整体检查 wgpu 主版本。Widget 将页面或可见瓦片绘入带采样用途的离屏纹理，交给 iced 的同一窗口合成，正常滚动路径无需 CPU 回读。Surface 失效先重建窗口表面；GPU 设备失效由文澜重建 compositor，必要时保存待提交编辑并以软件模式重启，恢复工作区修订与会话草稿，再由独立图像控件显示 CPU 绘制的可见瓦片。iced 的后端选择发生在初始化阶段。两套后端分别测字体、透明、剪裁和缩放。[iced_wgpu 依赖](https://docs.rs/crate/iced_wgpu/0.14.0) · [同代 wgpu 清单](https://github.com/linebender/vello/blob/v0.7.0/Cargo.toml) · [Hybrid 清单](https://github.com/linebender/vello/blob/v0.7.0/sparse_strips/vello_hybrid/Cargo.toml) · [CPU 清单](https://github.com/linebender/vello/blob/v0.7.0/sparse_strips/vello_cpu/Cargo.toml) · [iced 后端初始化](https://github.com/iced-rs/iced/blob/0.14.0/renderer/src/fallback.rs)
+**Step 3.5 Windows x64 锁定版本**。同一 HWND 的 iced 控件和文稿视口共用 wgpu Device、Queue 和呈现帧。下表按 Windows 目标的 `Cargo.lock` 与 `cargo tree -d --locked --offline` 核对。
+
+| 边界 | 实际版本 | 交换方式 |
+| --- | --- | --- |
+| 窗口与事件 | iced 0.14.0、iced_winit 0.14.1、winit 0.30.13 | 逻辑 DIP、显式焦点、窗口缩放事件 |
+| GPU 合成 | iced_wgpu 0.14.0（[窗口绑定组上限单行补丁](../../vendor/iced_wgpu/WENLAN.md)）、wgpu 27.0.1、vello_hybrid 0.0.5 | 同一设备的离屏纹理作为 iced Primitive 的采样源，像素读回只在验收截图使用 |
+| CPU 重放 | vello_cpu / vello_common 0.0.5、peniko 0.5.0、kurbo 0.12.0 | 同一显示列表；完整软件窗口由 iced_tiny_skia 0.14.1 呈现，其内部使用 kurbo 0.10.4 |
+| 正文排版与字体 | Parley / Fontique 0.7.0、skrifa 0.37.0 | Parley 产出字形位置、字体字节、面索引和字素几何。swash 0.2.10 另依赖 skrifa 0.44.0，私有类型止于库边界 |
+| PDF 引擎的后续接入 | Hayro 0.9.0 声明 vello_cpu ^0.3、kurbo ^0.13；hayro-font 0.5.0 声明 skrifa ^0.49。Krilla 0.8.2 声明 skrifa ^0.42、tiny-skia-path ^0.12 | Step 5A 通过渲染所得像素和文澜坐标传递 PDF 页面。Step 5C 向 Krilla 提供字体字节、face index、字形 ID、定位与 Unicode 簇。两者属于后续验证范围。[Hayro](https://docs.rs/crate/hayro/0.9.0) · [hayro-font](https://docs.rs/crate/hayro-font/0.5.0) · [Krilla](https://docs.rs/crate/krilla/0.8.2) |
+
+iced 在初始化时选择窗口 compositor。Surface 丢失由 iced_winit 重建窗口表面，Device 丢失时本地启动器从内存管道恢复编辑会话并重建设备。再次失败转入 Vello CPU 与 tiny-skia。探针工具栏可在同一窗口切换页面重放后端，`--software` 指定整个窗口的软件呈现。[iced_wgpu](https://docs.rs/crate/iced_wgpu/0.14.0) · [Hybrid](https://docs.rs/crate/vello_hybrid/0.0.5) · [CPU](https://docs.rs/crate/vello_cpu/0.0.5)
 
 ## 3. Cargo Workspace 与模块责任
 
@@ -74,6 +84,10 @@ wenlan-office/
 2. 命中直接查询排版结果的字形簇和行框，区分字素边界、双向文本的前后亲和性、UTF-8 字节与 Windows UTF-16 位置。冻结窗格、滚动、页间距、视图缩放最终映射为**窗口逻辑光标矩形**，重绘时向 iced 更新。跨屏 DPI 切换重新计算。仅当真机测试证明上游接口不足时，同一输入会话改接 Windows TSF；实现读写锁、选区映射、布局通知与 `GetTextExt` 屏幕物理矩形，同一窗口同一时刻只有一个组合输入宿主。[iced Shell](https://github.com/iced-rs/iced/blob/0.14.0/core/src/shell.rs) · [iced 的 winit 适配](https://github.com/iced-rs/iced/blob/0.14.0/winit/src/window.rs) · [TSF GetTextExt](https://learn.microsoft.com/en-us/windows/win32/api/textstor/nf-textstor-itextstoreacp-gettextext)
 3. 验收用微软拼音及可用的第三方中文输入法，在 100%、125%、150%、200% 缩放、左侧副屏负坐标、跨屏拖动、分页滚动和冻结格 F2 中选词。记录候选框贴近当前行、一次提交一次撤销、焦点归还和文件重开后的字符。辅助功能通过 Windows UI Automation 暴露 Ribbon 的角色与选中状态、活动编辑区文本范围、虚拟网格的坐标和值；键盘定位可请求一个屏外单元格进入可见区。
 4. 在独立的 Step 3.5 探针中，于同一 Windows 窗口验证 iced_wgpu 0.14 与 vello_hybrid 的同帧合成、微软拼音候选窗随滚动/缩放/跨屏跟随及单次撤销。通过后才能全面铺开 UI。IME 跟随失败即启用 Windows TSF 路径复测；GPU 合成失败单独修正设备、纹理和队列适配。 保留 F10、方向键、Home/End、Esc 回焦、Ctrl+F1、Ctrl+S/Shift+S 和窄窗口键盘验收。文档字号和纸张取自原文件。[Ribbon 操作规范](https://github.com/ZhaoZan010903/yanye-office/blob/18992374c93e112b5106a53002bc267c2ca5d338/docs/OFFICE_RIBBON.md)
+
+**Windows 输入宿主的回退依据。** iced_winit 0.14.1 的 `Window::enable_ime` 用逻辑光标矩形和 purpose 缓存更新条件。仅系统 DPI 改变、逻辑矩形相同的帧会跳过更新。winit 0.30.13 的 Windows 实现仅在收到该调用时把坐标乘当前 DPI，写入 IMM32 的候选区。使用 TSF 时，系统能按 UTF-16 选区查询当前屏幕物理矩形，窗口移动及 DPI、滚动、冻结或缩放变化均通知布局更新。`--iced-ime` 保留单独的原生路径作复测对照。[iced_winit 窗口源码](https://docs.rs/crate/iced_winit/0.14.1/source/src/window.rs) · [winit Windows IME](https://docs.rs/crate/winit/0.30.13/source/src/platform_impl/windows/ime.rs)
+
+Step 3.5 架构验收通过，Windows 使用单一 TSF 宿主。在本机 Windows 11 build 26300.9974 上，微软拼音保持预编辑且仅滚动正文时，文澜准确上报了新的 `GetTextExt` 矩形。增发 WinEvent 后候选条仍停留在旧位置，同机 Microsoft Edge 的真实候选条也表现相同。继续输入或移动文澜窗口即可重新定位。此项记为本机现代微软拼音系统行为边界，Step 6/7 在编辑器中评估组合区域滚出视口的策略。测量与复现见[探针验收记录](STEP-3.5-ACCEPTANCE.md)。
 
 ### Corporate Clean 主题映射
 
