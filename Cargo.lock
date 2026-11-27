@@ -971,6 +971,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wenlan-calc"
+version = "0.1.0"
+dependencies = [
+ "wenlan-model",
+]
+
+[[package]]
 name = "wenlan-model"
 version = "0.1.0"
 
@@ -995,6 +1002,7 @@ dependencies = [
  "trash",
  "url",
  "uuid",
+ "wenlan-calc",
  "wenlan-model",
  "windows-sys",
  "zip",

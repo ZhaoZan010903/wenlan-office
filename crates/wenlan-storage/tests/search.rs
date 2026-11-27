@@ -385,7 +385,9 @@ fn opening_a_v1_database_replaces_only_oversized_short_postings_and_keeps_pendin
     )?;
     // Reproduce the complete v1 index state for this alphabet, including its queue and FTS fragments.
     let tx = db.connection_mut().transaction()?;
-    tx.execute_batch("DROP TABLE search_short_scan; PRAGMA user_version=1")?;
+    tx.execute_batch("DROP TRIGGER legacy_range_pins; DROP VIEW legacy_axis_ranges;
+        DROP TABLE axis_redo; DROP TABLE axis_heads; DROP TABLE axis_history; DROP TABLE projection_coverage;
+        DROP INDEX pins_by_interval; DROP TABLE search_short_scan; PRAGMA user_version=1")?;
     for term in ["a", "aa", "a锚", "锚", "锚点", "点"] {
         tx.execute(
             "INSERT INTO search_short VALUES(?,'blocks',?,?)",
@@ -398,7 +400,7 @@ fn opening_a_v1_database_replaces_only_oversized_short_postings_and_keeps_pendin
     assert_eq!(
         db.connection()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-        2
+        3
     );
     let counts: (u32, u32, u32) = db.connection().query_row(
         "SELECT

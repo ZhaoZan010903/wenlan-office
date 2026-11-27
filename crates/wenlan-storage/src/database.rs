@@ -1,8 +1,10 @@
 //! Revision-checked local mutations under an immediate SQLite write transaction.
+pub mod axis;
 mod content;
 pub mod links;
 mod maintenance;
 mod presentations;
+mod projections;
 mod spreadsheets;
 mod text;
 pub use content::{content_kind, put_block, put_page_content, read_page_content};
@@ -31,7 +33,7 @@ use wenlan_model::{
 
 pub type Id = [u8; 16];
 const APP_ID: i64 = 0x574c4e31;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const JOURNAL_VERSION: i64 = 2;
 
 pub struct Database {
@@ -108,6 +110,9 @@ impl Database {
             tx.pragma_update(None, "application_id", APP_ID)?;
         } else if version == 1 {
             crate::search::upgrade_v1(&tx)?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("axis_schema.sql"))?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -443,6 +448,22 @@ pub enum Change {
         old_run: Id,
         first: u32,
     },
+    EditAxis {
+        document: Id,
+        sheet: Id,
+        axis: u8,
+        undo: bool,
+        #[serde(with = "frames")]
+        frame: Vec<u8>,
+    },
+    PutProjection {
+        document: Id,
+        row: projections::ProjectionRow,
+    },
+    RemoveProjection {
+        document: Id,
+        id: Id,
+    },
     SetFieldValue {
         document: Id,
         record: Id,
@@ -472,6 +493,41 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn axis_edit(
+        document: Id,
+        sheet: Id,
+        axis: u8,
+        edit: &wenlan_model::sheet::AxisEdit,
+        undo: bool,
+    ) -> Result<Self> {
+        Ok(Self::EditAxis {
+            document,
+            sheet,
+            axis,
+            undo,
+            frame: content::packed(edit)?,
+        })
+    }
+    pub fn projection(document: Id, p: &axis::StoredProjection) -> Result<Self> {
+        Ok(Self::PutProjection {
+            document,
+            row: projections::pack(p)?,
+        })
+    }
+    /// Commit the editing-bar formula and its stable parsed bindings together.
+    pub fn bound_formula(
+        document: Id,
+        sheet: Id,
+        owner: Id,
+        row: wenlan_model::sheet::RowId,
+        column: wenlan_model::sheet::ColId,
+        p: &wenlan_model::sheet::FormulaProjection,
+    ) -> Result<Self> {
+        Ok(Self::PutProjection {
+            document,
+            row: projections::bound(sheet, owner, row, column, p)?,
+        })
+    }
     pub fn content(document: Id, value: &PageContent) -> Result<Self> {
         let mut frame = Vec::new();
         match value {
@@ -534,6 +590,9 @@ impl Change {
             | Splice { document, .. }
             | SetCell { document, .. }
             | ReplaceAxisSegment { document, .. }
+            | EditAxis { document, .. }
+            | PutProjection { document, .. }
+            | RemoveProjection { document, .. }
             | RestoreAxisSegment { document, .. }
             | SetFieldValue { document, .. }
             | SetSlideObject { document, .. }
@@ -757,6 +816,15 @@ impl Change {
                 y,
                 label,
             } => presentations::position_node(tx, document, node, *x, *y, label)?,
+            EditAxis {
+                document,
+                sheet,
+                axis,
+                undo,
+                frame,
+            } => axis::apply(tx, document, sheet, *axis, *undo, frame, revision)?,
+            PutProjection { document, row } => projections::put(tx, document, row)?,
+            RemoveProjection { document, id } => projections::remove(tx, document, *id)?,
             PutLink { frame } => {
                 links::put(tx, ws, &wenlan_model::parts::decode(frame.as_slice())?)?
             }
@@ -769,6 +837,9 @@ impl Change {
                 | Splice { .. }
                 | SetCell { .. }
                 | ReplaceAxisSegment { .. }
+                | EditAxis { .. }
+                | PutProjection { .. }
+                | RemoveProjection { .. }
                 | RestoreAxisSegment { .. }
                 | SetFieldValue { .. }
                 | SetSlideObject { .. }

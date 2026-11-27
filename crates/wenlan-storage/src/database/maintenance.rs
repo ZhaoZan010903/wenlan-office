@@ -265,6 +265,20 @@ impl Database {
             .optional()?
             .unwrap_or(0);
         let dropped=tx.execute("DELETE FROM operation_parts WHERE op_id IN (SELECT op_id FROM operations WHERE ws_id=? AND commit_rev<=?)",params![ws,floor.min(cp.revision)])?;
+        let retired = "SELECT h.entry FROM axis_history h JOIN sheets s ON s.sheet_id=h.sheet_id JOIN documents d ON d.doc_id=s.doc_id WHERE d.ws_id=?1 AND h.revision<=?2";
+        let boundary = floor.min(cp.revision);
+        tx.execute(
+            &format!("UPDATE axis_heads SET head=NULL WHERE head IN ({retired})"),
+            params![ws, boundary],
+        )?;
+        tx.execute(
+            &format!("UPDATE axis_history SET parent=NULL WHERE parent IN ({retired})"),
+            params![ws, boundary],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM axis_history WHERE entry IN ({retired})"),
+            params![ws, boundary],
+        )?;
         // Older chunks live inside the verified snapshot; live pieces still own their chunks.
         // Never sweep orphan data from other workspaces before their own recovery watermark.
         if tx.query_row("SELECT count(*) FROM workspaces", [], |r| {
@@ -300,14 +314,20 @@ impl Database {
                 r.get(0)
             })?;
         ensure!(
-            count > 0 && end <= length && !role.is_empty(),
+            count > 0 && end <= length && !role.is_empty() && !role.starts_with("typed:"),
             "invalid axis pin"
         );
+        let retired:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM retired_axis_intervals WHERE run_id=? AND first_offset<? AND first_offset+count>?)",params![run,end,start],|r|r.get(0))?;
+        ensure!(!retired, "cannot pin a physically retired interval");
         tx.execute("INSERT INTO axis_pins VALUES(?,?,?,?,?) ON CONFLICT(owner_id,role,run_id,first_offset) DO UPDATE SET count=excluded.count",params![owner,role,run,start,count])?;
         tx.commit()?;
         Ok(())
     }
     pub fn unpin_axis(&mut self, owner: Id, role: &str) -> Result<usize> {
+        ensure!(
+            !role.starts_with("typed:"),
+            "replace retained projections transactionally"
+        );
         Ok(self.conn.execute(
             "DELETE FROM axis_pins WHERE owner_id=? AND role=?",
             params![owner, role],
@@ -343,19 +363,49 @@ impl Database {
             return Ok(ReclaimOutcome::RemainsReferenced);
         }
         tx.execute("INSERT INTO retired_documents VALUES(?)", [doc])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO retired_runs SELECT run_id FROM axis_runs WHERE doc_id=?",
+            [doc],
+        )?;
         tx.execute("DELETE FROM documents WHERE doc_id=?", [doc])?;
         tx.commit()?;
         Ok(ReclaimOutcome::Reclaimed)
     }
 
     pub fn reclaim_axis(&mut self, ws: Id, run: Id, first: u32) -> Result<ReclaimOutcome> {
+        self.reclaim_interval(ws, run, first, None)
+    }
+
+    /// Release only a subinterval of a large deletion, retaining pins in adjacent offsets.
+    pub fn reclaim_axis_slice(
+        &mut self,
+        ws: Id,
+        run: Id,
+        first: u32,
+        count: u32,
+    ) -> Result<ReclaimOutcome> {
+        ensure!(count > 0, "empty reclaim interval");
+        self.reclaim_interval(ws, run, first, Some(count))
+    }
+    fn reclaim_interval(
+        &mut self,
+        ws: Id,
+        run: Id,
+        first: u32,
+        requested: Option<u32>,
+    ) -> Result<ReclaimOutcome> {
         let Some(cp) = verified(&self.conn, ws)? else {
             return Ok(ReclaimOutcome::OutsideRecoveryBoundary);
         };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (rev,count,sheet,doc):(i64,u32,Id,Id)=tx.query_row("SELECT t.deleted_rev,t.count,a.sheet_id,t.doc_id FROM axis_tombstones t JOIN axis_runs a ON a.run_id=t.run_id JOIN documents d ON d.doc_id=t.doc_id WHERE t.run_id=? AND t.first_offset=? AND d.ws_id=?",params![run,first,ws],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (rev,original,total,sheet,doc,axis,replacement):(i64,u32,u32,Id,Id,u8,Id)=tx.query_row("SELECT t.deleted_rev,t.first_offset,t.count,a.sheet_id,t.doc_id,a.axis,t.replacement_run FROM axis_tombstones t JOIN axis_runs a ON a.run_id=t.run_id JOIN documents d ON d.doc_id=t.doc_id WHERE t.run_id=?1 AND t.first_offset<=?2 AND ?2<t.first_offset+t.count AND d.ws_id=?3",params![run,first,ws],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+        ensure!(
+            requested.is_some() || original == first,
+            "unknown tombstone start"
+        );
+        let count = requested.unwrap_or(total);
         let floor: i64 = tx
             .query_row(
                 "SELECT undo_floor FROM undo_watermarks WHERE ws_id=?",
@@ -370,25 +420,53 @@ impl Database {
         let end = first
             .checked_add(count)
             .context("invalid tombstone interval")?;
+        let old_end = original
+            .checked_add(total)
+            .context("invalid persisted tombstone")?;
+        ensure!(
+            end <= old_end,
+            "reclaim interval crosses tombstone boundary"
+        );
         // A field/range format which has not yet produced precise axis pins is treated
         // conservatively. Such an object can carry a reference through an opaque binding.
         let used:bool=tx.query_row("SELECT
             EXISTS(SELECT 1 FROM axis_pins WHERE run_id=?1 AND first_offset<?3 AND ?2<first_offset+count) OR
             EXISTS(SELECT 1 FROM axis_segments WHERE run_id=?1 AND first_offset<?3 AND ?2<first_offset+count) OR
+            EXISTS(SELECT 1 FROM projection_coverage WHERE bound_input IS NOT NULL AND ((row_run=?1 AND row_off>=?2 AND row_off<?3) OR (col_run=?1 AND col_off>=?2 AND col_off<?3))) OR
             EXISTS(SELECT 1 FROM cells WHERE (row_run=?1 AND row_off>=?2 AND row_off<?3) OR (col_run=?1 AND col_off>=?2 AND col_off<?3)) OR
-            EXISTS(SELECT 1 FROM formula_defs f JOIN sheets s ON s.sheet_id=f.sheet_id WHERE s.doc_id=?5) OR
-            EXISTS(SELECT 1 FROM cells c JOIN sheets s ON s.sheet_id=c.sheet_id WHERE s.doc_id=?5 AND c.kind='formula') OR
-            EXISTS(SELECT 1 FROM sheet_ranges WHERE sheet_id=?4) OR EXISTS(SELECT 1 FROM sheet_objects WHERE sheet_id=?4) OR
-            EXISTS(SELECT 1 FROM doc_links WHERE source_doc=?5 OR target_doc=?5) OR
-            EXISTS(SELECT 1 FROM axis_undo_cells WHERE (run_id!=?1 OR first_offset!=?2) AND ((row_run=?1 AND row_off>=?2 AND row_off<?3) OR (col_run=?1 AND col_off>=?2 AND col_off<?3)))",
-            params![run,first,end,sheet,doc],|r|r.get(0))?;
-        if used {
+            EXISTS(SELECT 1 FROM axis_undo_cells WHERE (run_id!=?1 OR first_offset!=?4) AND ((row_run=?1 AND row_off>=?2 AND row_off<?3) OR (col_run=?1 AND col_off>=?2 AND col_off<?3)))",
+            params![run,first,end,original],|r|r.get(0))?;
+        if used
+            || super::axis::unclassified(&tx, &doc, &sheet)?
+            || super::axis::linked(&tx, &doc, run, first, end)?
+        {
             return Ok(ReclaimOutcome::RemainsReferenced);
         }
-        tx.execute(
-            "DELETE FROM axis_tombstones WHERE run_id=? AND first_offset=?",
-            params![run, first],
-        )?;
+        let offset = if axis == 0 { "row_off" } else { "col_off" };
+        if end < old_end {
+            tx.execute(
+                "INSERT INTO axis_tombstones VALUES(?,?,?,?,?,?)",
+                params![run, end, old_end - end, doc, rev, replacement],
+            )?;
+            tx.execute(&format!("UPDATE axis_undo_cells SET first_offset=?3 WHERE run_id=?1 AND first_offset=?2 AND {offset}>=?3"),params![run,original,end])?;
+        }
+        if first == original {
+            tx.execute(
+                "DELETE FROM axis_tombstones WHERE run_id=? AND first_offset=?",
+                params![run, first],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE axis_tombstones SET count=? WHERE run_id=? AND first_offset=?",
+                params![first - original, run, original],
+            )?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM axis_undo_cells WHERE run_id=? AND first_offset=? AND {offset}>=?"
+                ),
+                params![run, original, first],
+            )?;
+        }
         tx.execute(
             "INSERT INTO retired_axis_intervals VALUES(?,?,?)",
             params![run, first, count],
@@ -414,7 +492,7 @@ pub(super) fn replace_axis_segment(
     revision: i64,
 ) -> Result<()> {
     ensure!(*new_run != [0; 16], "zero replacement run ID");
-    let (old,first,count,visible):(Id,u32,u32,bool)=tx.query_row("SELECT run_id,first_offset,count,visible FROM axis_segments WHERE sheet_id=? AND axis=? AND order_key=?",params![sheet,axis,order],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (old,first,count,visible,geometry):(Id,u32,u32,bool,Option<Vec<u8>>)=tx.query_row("SELECT run_id,first_offset,count,visible,geometry_ref FROM axis_segments WHERE sheet_id=? AND axis=? AND order_key=?",params![sheet,axis,order],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     entity(tx, doc, new_run, "axis")?;
     tx.execute("INSERT INTO axis_runs(run_id,sheet_id,doc_id,axis,length,order_key) SELECT ?1,?2,?3,?4,?5,coalesce(max(order_key)+1,0) FROM axis_runs WHERE sheet_id=?2 AND axis=?4",params![new_run,sheet,doc,axis,count])?;
     archive_segment(tx, doc, sheet, axis, &old, first, count, new_run, revision)?;
@@ -422,12 +500,12 @@ pub(super) fn replace_axis_segment(
         "DELETE FROM axis_segments WHERE sheet_id=? AND axis=? AND order_key=?",
         params![sheet, axis, order],
     )?;
-    tx.execute("INSERT INTO axis_segments(sheet_id,axis,order_key,run_id,first_offset,count,visible) VALUES(?,?,?,?,0,?,?)",params![sheet,axis,order,new_run,count,visible])?;
+    tx.execute("INSERT INTO axis_segments(sheet_id,axis,order_key,run_id,first_offset,count,visible,geometry_ref) VALUES(?,?,?,?,0,?,?,?)",params![sheet,axis,order,new_run,count,visible,geometry])?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn archive_segment(
+pub(super) fn archive_segment(
     tx: &Transaction<'_>,
     doc: &Id,
     sheet: &Id,
@@ -466,6 +544,14 @@ pub(super) fn restore_axis_segment(
 ) -> Result<()> {
     let (rev,count,replacement,floor):(i64,u32,Id,i64)=tx.query_row("SELECT t.deleted_rev,t.count,t.replacement_run,coalesce(w.undo_floor,0) FROM axis_tombstones t JOIN documents d ON d.doc_id=t.doc_id LEFT JOIN undo_watermarks w ON w.ws_id=d.ws_id WHERE t.run_id=? AND t.first_offset=? AND t.doc_id=?",params![old,first,doc],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     ensure!(rev > floor, "axis undo history already retired");
+    // A legacy restore addresses an entire segment by its order key. A later
+    // structural edit can still have the same key and length but different
+    // dimensions or visibility. Undo that edit before restoring its predecessor.
+    let newer:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM axis_heads h JOIN axis_history v ON v.entry=h.head WHERE h.sheet_id=? AND h.axis=? AND v.revision>?)",params![sheet,axis,rev],|r|r.get(0))?;
+    ensure!(
+        !newer,
+        "undo later axis edits before restoring this segment"
+    );
     let (live,live_start,live_count):(Id,u32,u32)=tx.query_row("SELECT run_id,first_offset,count FROM axis_segments WHERE sheet_id=? AND axis=? AND order_key=?",params![sheet,axis,order],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     ensure!(
         live == replacement && live_count == count,

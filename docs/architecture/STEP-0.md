@@ -73,7 +73,7 @@ wenlan-office/
 1. 文档、公式栏、单元格编辑框、幻灯片文本框和白板标签共用文本输入会话。`Opened → Preedit* → Commit → Closed` 描述主要事件；每个会话可多次组合提交，也可取消。预编辑只占临时标记区，支持改选候选和覆盖选区。Commit 替换原选区并产生一次可撤销操作。普通键入与 IME 提交只选一个文本来源，Esc、切标签、撤销、失焦均有明确的组合态结束规则。
 2. 命中直接查询排版结果的字形簇和行框，区分字素边界、双向文本的前后亲和性、UTF-8 字节与 Windows UTF-16 位置。冻结窗格、滚动、页间距、视图缩放最终映射为**窗口逻辑光标矩形**，重绘时向 iced 更新。跨屏 DPI 切换重新计算。仅当真机测试证明上游接口不足时，同一输入会话改接 Windows TSF；实现读写锁、选区映射、布局通知与 `GetTextExt` 屏幕物理矩形，同一窗口同一时刻只有一个组合输入宿主。[iced Shell](https://github.com/iced-rs/iced/blob/0.14.0/core/src/shell.rs) · [iced 的 winit 适配](https://github.com/iced-rs/iced/blob/0.14.0/winit/src/window.rs) · [TSF GetTextExt](https://learn.microsoft.com/en-us/windows/win32/api/textstor/nf-textstor-itextstoreacp-gettextext)
 3. 验收用微软拼音及可用的第三方中文输入法，在 100%、125%、150%、200% 缩放、左侧副屏负坐标、跨屏拖动、分页滚动和冻结格 F2 中选词。记录候选框贴近当前行、一次提交一次撤销、焦点归还和文件重开后的字符。辅助功能通过 Windows UI Automation 暴露 Ribbon 的角色与选中状态、活动编辑区文本范围、虚拟网格的坐标和值；键盘定位可请求一个屏外单元格进入可见区。
-4. 提前在 Step 2/3，或最迟在 Step 6 首项，于同一 Windows 窗口验证 iced_wgpu 0.14 与 vello_hybrid 的同帧合成、微软拼音候选窗随滚动/缩放/跨屏跟随及单次撤销。通过后才能全面铺开 UI。IME 跟随失败即启用 Windows TSF 路径复测；GPU 合成失败单独修正设备、纹理和队列适配。 保留 F10、方向键、Home/End、Esc 回焦、Ctrl+F1、Ctrl+S/Shift+S 和窄窗口键盘验收。文档字号和纸张取自原文件。[Ribbon 操作规范](https://github.com/ZhaoZan010903/yanye-office/blob/18992374c93e112b5106a53002bc267c2ca5d338/docs/OFFICE_RIBBON.md)
+4. 在独立的 Step 3.5 探针中，于同一 Windows 窗口验证 iced_wgpu 0.14 与 vello_hybrid 的同帧合成、微软拼音候选窗随滚动/缩放/跨屏跟随及单次撤销。通过后才能全面铺开 UI。IME 跟随失败即启用 Windows TSF 路径复测；GPU 合成失败单独修正设备、纹理和队列适配。 保留 F10、方向键、Home/End、Esc 回焦、Ctrl+F1、Ctrl+S/Shift+S 和窄窗口键盘验收。文档字号和纸张取自原文件。[Ribbon 操作规范](https://github.com/ZhaoZan010903/yanye-office/blob/18992374c93e112b5106a53002bc267c2ca5d338/docs/OFFICE_RIBBON.md)
 
 ### Corporate Clean 主题映射
 
@@ -146,5 +146,18 @@ wenlan-office/
 **性能计量。** 沿用 Windows 11 x64、4 核、8 GiB、集显、SSD、60 Hz、125% 缩放的基础机。冷/暖启动 P95 分别 ≤ 3 s/1.5 s，按键到正确字符实际呈现计时，滚动 P95 ≤ 20 ms、超过 33.3 ms 占比 ≤ 2%，典型 Office 写回含哈希及备份 ≤ 2 s，工作区事务 ≤ 1 s。空闲文件中心、典型单编辑器、五类并存分别 ≤ 350 MiB、650 MiB、1.2 GiB 私有字节。记录硬件、驱动、字体、快照及输入哈希，用 Windows 呈现追踪核对；启动 20 轮、打开/重算 30 轮、输入等 ≥ 200 次。超时计失败。同机回归超过 15% 时做交错复测。历史 Tauri/WebView2 或 Electron 数值只作参考；这些数字在文澜发布前均为目标。[基准协议与各模块预算](https://github.com/ZhaoZan010903/yanye-office/blob/18992374c93e112b5106a53002bc267c2ca5d338/docs/PERFORMANCE.md)
 
 ## 8. 确认点
+
+### 后续实施与验收顺序
+
+| 步骤 | 本地交付与验收边界 |
+| --- | --- |
+| 3 | 稀疏轴、公式增量重算、透视与打印、多维表三视图查询、精确轴引用与存储回收闭环。 |
+| 3.5 | 极简原生窗口先验证 iced_wgpu 0.14、vello_hybrid、vello_cpu 与 Parley 的依赖对齐、同帧合成、Corporate Clean 底色和微软拼音候选窗跟随；IME 探针失败即切换 Windows TSF。 |
+| 4A / 4B | 先完成 OPC、XLSX/XLSM/CSV、只读 VBA 和原包补丁，再完成 DOCX/PPTX、批注修订、OMath、母版动画与保留版式替换。 |
+| 5A / 5B / 5C | 依次完成 Hayro/lopdf 阅读批注与页面重组；流程图/BPMN、端口、正交绕障、泳道及 SVG/PNG/JSON/Mermaid；100 MiB TXT、Markdown/Mermaid、Word 分页、OMath 和 Krilla 流式 PDF 输出。 |
+| 6 / 7 | 先做主壳、文件中心、工作区树及 PDF/Markdown/TXT 界面，再做电子表格、多维表、块式电子文档界面。 |
+| 8A / 8B | 先做 Word、含动画放映的 PPT、流程图白板界面及 Windows XPS 物理打印，再独立验收 Word/WPS/Excel/PPT/Typora/Poppler 互操作、性能、Windows 安装包与便携离线 ZIP。 |
+
+每个子步骤独立验收；原章节中的整步编号指其下全部子步骤。已冻结的技术栈、单机范围、视觉令牌和性能门槛继续适用。
 
 已批准八个 crate 的责任划分、iced/Vello/Parley/Hayro 选型、稳定 ID 与单机事务协议，以及按原应用实际回读验收的办法。Step 1 的范围是 Cargo Workspace、领域类型、五类创作模型、六类文件元数据、序列化边界和校验测试。从首个存在 Cargo 清单的步骤起，每步运行 `cargo check` 与 `cargo test --workspace`，本步骤通过后再进入下一步。Step 0 没有原型或性能结果，框架真机集成和格式保真分别在对应步骤取证。

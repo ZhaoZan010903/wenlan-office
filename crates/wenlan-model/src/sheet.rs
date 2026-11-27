@@ -11,6 +11,126 @@ use crate::{ModelError, Validate};
 pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLUMNS: u32 = 16_384;
 
+/// Half-open interval of stable identities, independent of sheet order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AxisSlice {
+    pub run: AxisRunId,
+    pub first_offset: u32,
+    pub count: u32,
+}
+wire_struct!(AxisSlice {
+    run,
+    first_offset,
+    count
+});
+impl AxisSlice {
+    pub fn end(self) -> Option<u32> {
+        self.first_offset
+            .checked_add(self.count)
+            .filter(|_| self.count > 0)
+    }
+    pub fn overlaps(self, other: Self) -> bool {
+        self.run == other.run
+            && self.end().is_some_and(|e| other.first_offset < e)
+            && other.end().is_some_and(|e| self.first_offset < e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum PinRole {
+    Formula,
+    Range,
+    LocalStyle,
+    Merge,
+    Comment,
+    Anchor,
+    Chart,
+    Pivot,
+    Validation,
+    ConditionalFormat,
+    Print,
+    Filter,
+    Slicer,
+    Navigation,
+    DefaultStyle,
+}
+wire_enum!(PinRole { Formula=0, Range=1, LocalStyle=2, Merge=3, Comment=4, Anchor=5, Chart=6, Pivot=7, Validation=8, ConditionalFormat=9, Print=10, Filter=11, Slicer=12, Navigation=13, DefaultStyle=14 });
+impl PinRole {
+    /// Only explicit occupied objects can veto an insertion. Source/rule
+    /// ranges can be clipped or rebound while their old identity stays pinned.
+    pub fn protects_tail(self) -> bool {
+        matches!(
+            self,
+            Self::LocalStyle | Self::Merge | Self::Comment | Self::Anchor
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AxisPin {
+    pub role: PinRole,
+    pub slice: AxisSlice,
+}
+wire_struct!(AxisPin { role, slice });
+
+/// Physical dimensions are optional so a default metric remains theme-independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct AxisSpan {
+    pub slice: AxisSlice,
+    pub hidden: bool,
+    pub pixels: Option<u32>,
+}
+wire_struct!(AxisSpan {
+    slice,
+    hidden,
+    pixels
+});
+impl AxisSpan {
+    pub fn part(self, offset: u32, count: u32) -> Self {
+        Self {
+            slice: AxisSlice {
+                first_offset: self.slice.first_offset + offset,
+                count,
+                ..self.slice
+            },
+            ..self
+        }
+    }
+}
+
+/// Coordinates in each splice refer to the order after all preceding splices.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxisSplice {
+    pub at: u32,
+    pub before: Vec<AxisSpan>,
+    pub after: Vec<AxisSpan>,
+}
+wire_struct!(AxisSplice { at, before, after });
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisEdit {
+    pub splices: Vec<AxisSplice>,
+    pub allocated: Option<AxisRun>,
+    pub protect_tail: bool,
+}
+wire_struct!(AxisEdit {
+    splices,
+    allocated,
+    protect_tail
+});
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxisPins(pub Vec<AxisPin>);
+
+mod formula_projection;
+pub use formula_projection::FormulaProjection;
+impl Wire for AxisPins {
+    fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+        self.0.write_to(w)
+    }
+    fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
+        Ok(Self(Vec::read_from(r)?))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct RowId {
     pub run: AxisRunId,
@@ -132,6 +252,9 @@ impl ActiveIntervals {
 }
 
 impl Axis {
+    pub fn validate_length(&self, expected: u32) -> Result<(), ModelError> {
+        self.validated_intervals(expected).map(|_| ())
+    }
     fn new(id: AxisRunId, length: u32) -> Self {
         Self {
             runs: vec![AxisRun { id, length }],

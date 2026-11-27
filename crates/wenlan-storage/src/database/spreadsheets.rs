@@ -199,6 +199,13 @@ pub(super) fn put_cell(
             "cell uses a deleted coordinate or another sheet's run"
         );
     }
+    let formula = if let Some(CellInput::Formula(source)) = input {
+        Some(source.as_str())
+    } else {
+        None
+    };
+    tx.execute("DELETE FROM axis_pins WHERE owner_id IN (SELECT owner_id FROM projection_coverage WHERE row_run=? AND row_off=? AND col_run=? AND col_off=? AND bound_input IS NOT NULL AND bound_input IS NOT ?)",params![row_run,row.offset,col_run,col.offset,formula])?;
+    tx.execute("UPDATE projection_coverage SET bound_input=NULL WHERE row_run=? AND row_off=? AND col_run=? AND col_off=? AND bound_input IS NOT NULL AND bound_input IS NOT ?",params![row_run,row.offset,col_run,col.offset,formula])?;
     if let Some(input) = input {
         input.validate()?;
         let (kind, text) = match input {
@@ -214,7 +221,7 @@ pub(super) fn put_cell(
     Ok(())
 }
 
-fn read_axis(conn: &Connection, id: &Id, axis: i64) -> Result<Axis> {
+pub(super) fn read_axis(conn: &Connection, id: &Id, axis: i64) -> Result<Axis> {
     let mut q = conn.prepare(
         "SELECT run_id,length FROM axis_runs WHERE sheet_id=? AND axis=? ORDER BY order_key,run_id",
     )?;

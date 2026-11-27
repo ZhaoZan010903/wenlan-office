@@ -46,7 +46,7 @@
 | 旧工作区与本地资源 | 兼容 `%APPDATA%/YanYe/workspace.sqlite`，旧版表及 text/TXT 增量、字段、历史 JSON 导入。测试含事务回滚、重复投递、迁移中断、退出前排空、写进程强杀后保留已确认修订；补充新库的稳定 ID、分块、中文短词检索和 WAL 回放。Markdown 相对图片、文件链接按源文稿位置与已授权根解析。 | model 1，storage 2，app 6 |
 | 项目与交付 | 断网空配置创建五类文稿；页面移动和恢复后子页、关联、附件可找回。将磁盘文件转换成独立工作区文稿时确认导入范围，导出副本可由原生程序继续编辑。原 PRD 的项目备份携带依赖、缺件占位、复制导入时重映射包内引用，与数据迁移和文件中心单文件备份分别验收。 | model 1，storage 2，calc/ooxml/doc/canvas 3–5，app 6–8 |
 | 双入口与键盘 | 文件中心/工作区树、多标签、状态栏、按格式显示图标与名称、窄窗、原生对话框。Ctrl+S 保存、Ctrl+Shift+S 另存、Ctrl+K 检索、Ctrl+F1 折叠 Ribbon，F10 后支持左右/Home/End/Esc，Ctrl+/ 切换 Markdown，F5/Shift+F5 从头/当前页放映。读屏可分辨同名文稿与磁盘文件。 | app 6–8 |
-| 原生视觉与输入 | 全部界面经 Corporate Clean 语义主题映射。壳层 `#f8fafc`，内容面 `#ffffff`，悬停 `#f1f5f9`，激活底 `#eff6ff`，边框 `#e5e7eb`/`#d1d5db`，主/次/小字 `#0f172a`/`#64748b`/`#475569`，强调与交互 `#1e40af`/`#3b82f6`，状态 `#10b981`/`#f59e0b`/`#dc2626`。卡片与弹层 1 px 描边与轻阴影，模块色、焦点环、文字 AA ≥ 4.5∶1 以及整套主题替换分别测试。提前在 Step 2/3，或最迟在 Step 6 首项，于同一 Windows 窗口验证 iced_wgpu 0.14 与 vello_hybrid 的同帧合成、微软拼音候选窗随滚动/缩放/跨屏跟随及单次撤销。通过后才能全面铺开 UI。IME 跟随失败即启用 Windows TSF 路径复测；GPU 合成失败单独修正设备、纹理和队列适配。 | model 1，doc 5，app 6–8 |
+| 原生视觉与输入 | 全部界面经 Corporate Clean 语义主题映射。壳层 `#f8fafc`，内容面 `#ffffff`，悬停 `#f1f5f9`，激活底 `#eff6ff`，边框 `#e5e7eb`/`#d1d5db`，主/次/小字 `#0f172a`/`#64748b`/`#475569`，强调与交互 `#1e40af`/`#3b82f6`，状态 `#10b981`/`#f59e0b`/`#dc2626`。卡片与弹层 1 px 描边与轻阴影，模块色、焦点环、文字 AA ≥ 4.5∶1 以及整套主题替换分别测试。在独立的 Step 3.5 探针中，于同一 Windows 窗口验证 iced_wgpu 0.14 与 vello_hybrid 的同帧合成、微软拼音候选窗随滚动/缩放/跨屏跟随及单次撤销。通过后才能全面铺开 UI。IME 跟随失败即启用 Windows TSF 路径复测；GPU 合成失败单独修正设备、纹理和队列适配。 | model 1，doc 5，app 6–8 |
 | 发布 | 在干净的 Windows x64 离线机器上，用安装版/便携 ZIP 分别运行；原生构建、启动、编辑、打印与 PDF 导出脱离 Node、HTML/DOM 及 WebView2。格式转换器的检测与缺失单列，安装/升级/卸载保留用户资料。 | app 6，8 |
 | 压力和性能 | 参考基础机 4 核、8 GiB、集显、SSD、60 Hz、125% 缩放。冷/暖启动 P95 ≤3/1.5 s；普通与拼音输入 ≤50 ms，并发重任务 ≤80 ms；滚动帧间隔 P95 ≤20 ms，超过 33.3 ms 的比例 ≤2%。2 万非空格含 2,000 个公式的 XLSX 首屏 ≤2 s，局部重算 2,000 个受影响公式 ≤250 ms。1 万篇/10 万块搜索首批 ≤300 ms，可搜延迟 ≤2 s。1 万条 × 12 字段多维表首屏 ≤1 s、切视图 ≤300 ms；1,000 节点/1,500 边画布拖动 ≤50 ms。 | 各内核 2–5，app 6–8，8 总验收 |
 
@@ -75,6 +75,12 @@
 | 跨模块布局与页面（2） | `office-layout-animation.ps1`、`office-page-native.ps1` | 分节及动画、页面边框与底色 |
 | 工作簿（3） | `pivot-roundtrip.ps1`、`sheet-large-native.ps1`、`workbook-native-rules.ps1` | 透视与切片器、远端单元格与打印设置、图表/验证/筛选/公式 |
 | 演示与 PDF（4） | `presentation-native.ps1`、`slides-build-motion.ps1`、`slides-ribbon-native.ps1`、`slides-rich-master-native.ps1` | 形状和过渡、Poppler PDF 渲染、逐段放映、运动曲线、局部字符与母版 |
+
+### 分步验收与对照记录
+
+Step 3 的五份固定测试、20 个顶层场景、本地重算及三视图测量详见[计算内核验收对照](STEP-3-ACCEPTANCE.md)。
+
+**细化后的夹具归属。** Step 3 核验稀疏表、公式、透视、分页、三视图和轴回收。Step 3.5 单独核验 GPU/CPU、字形同帧、Corporate Clean 和微软拼音/TSF。Step 4A 接收表格 OPC/CSV/VBA 夹具，4B 接收 Word/PPT 与保留版式夹具。Step 5A、5B、5C 分别接收 PDF、流程图、TXT/Markdown/Word 排版与导出夹具。Step 6、7 核验对应编辑器桌面会话。Step 8A 核验 Word/PPT/白板和 XPS 物理打印；8B 统一执行原应用互验、基准及离线安装和便携发布。各子步骤的交付范围见[架构确认点](STEP-0.md#8-确认点)。
 
 ### 40 个顶层驱动及 4 个夹具
 

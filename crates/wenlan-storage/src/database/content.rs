@@ -179,6 +179,34 @@ pub fn put_page_content(
         |r| r.get(0),
     )?;
     ensure!(revision >= old, "stale document content");
+    // A bulk import can update intact sheets. Changing an existing sequence
+    // requires an axis operation so evicted offsets retain their history.
+    let mut sheets = tx.prepare("SELECT sheet_id FROM sheets WHERE doc_id=?")?;
+    for row in sheets.query_map([doc_id], |r| r.get::<_, Id>(0))? {
+        let sheet = row?;
+        let keep = if let PageContent::Spreadsheet(book) = content {
+            book.sheets.iter().find(|s| s.id.to_bytes() == sheet)
+        } else {
+            None
+        };
+        if let Some(s) = keep {
+            ensure!(
+                spreadsheets::read_axis(tx, &sheet, 0)? == s.rows
+                    && spreadsheets::read_axis(tx, &sheet, 1)? == s.columns,
+                "change an existing axis with incremental operations"
+            );
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO retired_runs SELECT run_id FROM axis_runs WHERE sheet_id=?",
+                [sheet],
+            )?;
+        }
+    }
+    let history:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM axis_heads h JOIN sheets s ON s.sheet_id=h.sheet_id WHERE s.doc_id=?1) OR EXISTS(SELECT 1 FROM axis_pins p JOIN axis_runs a ON a.run_id=p.run_id WHERE a.doc_id=?1)",[doc_id],|r|r.get(0))?;
+    ensure!(
+        !history,
+        "whole content replacement would detach axis geometry, pins or history"
+    );
     let protected:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sheets s WHERE s.doc_id=?1 AND (EXISTS(SELECT 1 FROM sheet_ranges r WHERE r.sheet_id=s.sheet_id) OR EXISTS(SELECT 1 FROM sheet_objects o WHERE o.sheet_id=s.sheet_id) OR EXISTS(SELECT 1 FROM formula_defs f WHERE f.sheet_id=s.sheet_id))) OR EXISTS(SELECT 1 FROM axis_tombstones WHERE doc_id=?1) OR EXISTS(SELECT 1 FROM anchors WHERE doc_id=?1)",[doc_id],|r|r.get(0))?;
     ensure!(
         !protected,

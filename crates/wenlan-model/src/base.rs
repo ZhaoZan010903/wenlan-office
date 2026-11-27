@@ -76,7 +76,7 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
-    fn options(&self) -> &[Choice] {
+    pub fn options(&self) -> &[Choice] {
         match self {
             Self::SingleSelect(options) | Self::MultiSelect(options) => options,
             _ => &[],
@@ -306,11 +306,10 @@ fn validate_formulas(fields: &BTreeMap<FieldId, &FieldKind>) -> Result<(), Model
 }
 
 fn validate_value(
-    field: FieldId,
     kind: &FieldKind,
     value: &Value,
-    option_owners: &BTreeMap<OptionId, FieldId>,
-    records: &BTreeSet<RecordId>,
+    owns_option: impl Fn(&OptionId) -> bool,
+    has_record: impl Fn(&RecordId) -> bool,
 ) -> Result<(), ModelError> {
     let compatible = match (kind, value) {
         (FieldKind::Text, Value::Text(_))
@@ -318,18 +317,14 @@ fn validate_value(
         | (FieldKind::Checkbox, Value::Checkbox(_)) => true,
         (FieldKind::Number, Value::Number(n)) => n.is_finite(),
         (FieldKind::Date, Value::Date(date)) => return date.validate(),
-        (FieldKind::SingleSelect(_), Value::SingleSelect(id)) => {
-            option_owners.get(id) == Some(&field)
-        }
+        (FieldKind::SingleSelect(_), Value::SingleSelect(id)) => owns_option(id),
         (FieldKind::MultiSelect(_), Value::MultiSelect(ids)) => {
             let mut seen = BTreeSet::new();
-            ids.iter()
-                .all(|id| seen.insert(*id) && option_owners.get(id) == Some(&field))
+            ids.iter().all(|id| seen.insert(*id) && owns_option(id))
         }
         (FieldKind::Relation, Value::Relation(ids)) => {
             let mut seen = BTreeSet::new();
-            ids.iter()
-                .all(|id| seen.insert(*id) && records.contains(id))
+            ids.iter().all(|id| seen.insert(*id) && has_record(id))
         }
         _ => false,
     };
@@ -339,6 +334,22 @@ fn validate_value(
         Err(ModelError::new(
             "invalid value or reference for the record field",
         ))
+    }
+}
+
+impl FieldKind {
+    /// Validate one pending edit against a previously validated schema and its live record index.
+    pub fn validate_edit(
+        &self,
+        value: &Value,
+        has_record: impl Fn(&RecordId) -> bool,
+    ) -> Result<(), ModelError> {
+        validate_value(
+            self,
+            value,
+            |id| self.options().iter().any(|choice| choice.id == *id),
+            has_record,
+        )
     }
 }
 
@@ -368,7 +379,7 @@ impl Validate for Base {
             }
         }
         validate_formulas(&fields)?;
-        let record_ids = self.records.iter().map(|r| r.id).collect();
+        let record_ids: BTreeSet<_> = self.records.iter().map(|r| r.id).collect();
         for record in &self.records {
             let mut used = BTreeSet::new();
             for entry in &record.values {
@@ -378,7 +389,12 @@ impl Validate for Base {
                 if !used.insert(entry.field) {
                     return Err(ModelError::new("duplicate value for one record field"));
                 }
-                validate_value(entry.field, kind, &entry.value, &option_owners, &record_ids)?;
+                validate_value(
+                    kind,
+                    &entry.value,
+                    |id| option_owners.get(id) == Some(&entry.field),
+                    |id| record_ids.contains(id),
+                )?;
             }
         }
         if !self.views.iter().any(|v| v.id == self.active_view) {
@@ -387,7 +403,10 @@ impl Validate for Base {
         for view in &self.views {
             let valid = match &view.kind {
                 ViewKind::Board { group_by: Some(id) } => {
-                    matches!(fields.get(id), Some(FieldKind::SingleSelect(_)))
+                    matches!(
+                        fields.get(id),
+                        Some(FieldKind::SingleSelect(_) | FieldKind::MultiSelect(_))
+                    )
                 }
                 ViewKind::Calendar {
                     date_field: Some(id),
@@ -514,6 +533,21 @@ mod tests {
             assert_eq!(restored, base);
             assert_eq!(restored.records[0].id, rid(13));
         }
+    }
+
+    #[test]
+    fn board_group_can_bind_a_multi_select_field_across_codec_roundtrip() {
+        let mut base = fixture();
+        base.views[1].kind = ViewKind::Board {
+            group_by: Some(fid(4)),
+        };
+        let mut frame = Vec::new();
+        crate::encode(&base, &mut frame).unwrap();
+        assert_eq!(crate::decode::<Base>(&frame[..]).unwrap(), base);
+        base.views[1].kind = ViewKind::Board {
+            group_by: Some(fid(2)),
+        };
+        assert!(base.validate().is_err());
     }
 
     #[test]

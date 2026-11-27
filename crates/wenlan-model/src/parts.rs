@@ -27,7 +27,9 @@ parts!(
     board::Edge = 213,
     board::Stroke = 214,
     sheet::CellInput = 215,
-    links::LocalLink = 216
+    links::LocalLink = 216,
+    sheet::AxisEdit = 217,
+    sheet::AxisPins = 218
 );
 
 pub fn encode<T: Part>(value: &T, writer: impl Write) -> io::Result<()> {
@@ -47,6 +49,75 @@ pub fn decode<T: Part>(mut reader: impl Read) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn axis_edits_and_precise_pins_roundtrip_only_as_complete_checked_frames() {
+        use crate::{id::AxisRunId, sheet::*};
+        let run = AxisRunId::from_u128(0xff55).unwrap();
+        let fresh = AxisRunId::from_u128(0x7722).unwrap();
+        let slice = AxisSlice {
+            run,
+            first_offset: 923_000,
+            count: 13,
+        };
+        let before = AxisSpan {
+            slice,
+            hidden: true,
+            pixels: Some(79),
+        };
+        let fresh_slice = AxisSlice {
+            run: fresh,
+            first_offset: 0,
+            count: 13,
+        };
+        let edit = AxisEdit {
+            splices: vec![
+                AxisSplice {
+                    at: 310,
+                    before: vec![before],
+                    after: vec![],
+                },
+                AxisSplice {
+                    at: MAX_ROWS - 13,
+                    before: vec![],
+                    after: vec![AxisSpan {
+                        slice: fresh_slice,
+                        hidden: false,
+                        pixels: None,
+                    }],
+                },
+            ],
+            allocated: Some(AxisRun {
+                id: fresh,
+                length: 13,
+            }),
+            protect_tail: false,
+        };
+        let pins = AxisPins(vec![
+            AxisPin {
+                role: PinRole::Formula,
+                slice,
+            },
+            AxisPin {
+                role: PinRole::Comment,
+                slice: fresh_slice,
+            },
+        ]);
+        fn check<T: Part + PartialEq + std::fmt::Debug>(value: &T) -> Vec<u8> {
+            let mut bytes = vec![];
+            encode(value, &mut bytes).unwrap();
+            assert_eq!(&decode::<T>(&bytes[..]).unwrap(), value);
+            for cut in 0..bytes.len() {
+                assert!(decode::<T>(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+            let mut flipped = bytes.clone();
+            let last = flipped.len() - 1;
+            flipped[last] ^= 0x40;
+            assert!(decode::<T>(&flipped[..]).is_err());
+            bytes
+        }
+        assert!(decode::<AxisPins>(&check(&edit)[..]).is_err());
+        assert!(decode::<AxisEdit>(&check(&pins)[..]).is_err());
+    }
     #[test]
     fn normalized_rows_reject_wrong_type_corruption_and_trailing_data() {
         let cell = sheet::CellInput::Text("账簿".into());

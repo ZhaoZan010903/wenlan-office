@@ -1,0 +1,12 @@
+[package]
+name = "wenlan-calc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Sparse worksheet calculation and local multidimensional table queries"
+
+[dependencies]
+wenlan-model = { path = "../wenlan-model" }
+
+[lints]
+workspace = true
