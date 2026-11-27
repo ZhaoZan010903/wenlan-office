@@ -16,9 +16,13 @@ pub enum Shape {
     BpmnTask,
     BpmnEvent,
     BpmnGateway,
+    BpmnIntermediateEvent,
+    BpmnEndEvent,
+    BpmnDataObject,
 }
 wire_enum!(Shape { Process=0, Decision=1, Terminator=2, Database=3, Note=4, Text=5, Lane=6,
-    BpmnTask=7, BpmnEvent=8, BpmnGateway=9 });
+    BpmnTask=7, BpmnEvent=8, BpmnGateway=9, BpmnIntermediateEvent=10, BpmnEndEvent=11,
+    BpmnDataObject=12 });
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Port {
@@ -230,6 +234,27 @@ mod tests {
             group: None,
             locked: false,
             fill: None,
+        }
+    }
+    #[test]
+    fn bpmn_event_and_data_tags_append_to_the_original_wire_format() {
+        for (index, shape) in [
+            Shape::BpmnEvent,
+            Shape::BpmnGateway,
+            Shape::BpmnIntermediateEvent,
+            Shape::BpmnEndEvent,
+            Shape::BpmnDataObject,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = Board {
+                nodes: vec![node(index as u128 + 1, shape)],
+                ..Default::default()
+            };
+            let mut data = vec![];
+            encode(&before, &mut data).unwrap();
+            assert_eq!(decode::<Board>(&data[..]).unwrap(), before);
         }
     }
     #[test]

@@ -1,0 +1,21 @@
+[package]
+name = "wenlan-canvas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Local diagram geometry, routing, editing and vector exchange"
+
+[dependencies]
+wenlan-model = { path = "../wenlan-model" }
+rstar = "0.12.2"
+kurbo = "=0.12.0"
+svgtypes = "0.16.1"
+png = "0.18"
+vello_cpu = { version = "=0.0.5", default-features = false, features = ["std", "u8_pipeline"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+unifont = "1.1"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[lints]
+workspace = true
