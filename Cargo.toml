@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/wenlan-model", "crates/wenlan-storage", "crates/wenlan-calc", "crates/wenlan-app", "crates/wenlan-ooxml"]
+members = ["crates/wenlan-model", "crates/wenlan-storage", "crates/wenlan-calc", "crates/wenlan-app", "crates/wenlan-ooxml", "crates/wenlan-pdf"]
 resolver = "3"
 exclude = ["vendor/iced_wgpu"]
 
