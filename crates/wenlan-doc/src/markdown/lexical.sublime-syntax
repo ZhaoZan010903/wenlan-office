@@ -1,0 +1,30 @@
+%YAML 1.2
+---
+name: WenLan lexical tokens
+scope: source.wenlan-lexical
+contexts:
+  main:
+    - match: '"'
+      scope: punctuation.definition.string.begin
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin
+      push: single-string
+    - match: '\b(?:0[xX][0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?)\b'
+      scope: constant.numeric
+    - match: '\b(?:true|false|null|nil|TRUE|FALSE|NULL)\b'
+      scope: constant.language
+    - match: '\b(?:if|else|end|for|while|function|return|class|let|const|var|begin|select|SELECT|FROM|WHERE)\b'
+      scope: keyword.control
+  double-string:
+    - meta_scope: string.quoted.double
+    - match: '\\.'
+      scope: constant.character.escape
+    - match: '"'
+      pop: true
+  single-string:
+    - meta_scope: string.quoted.single
+    - match: '\\.'
+      scope: constant.character.escape
+    - match: "'"
+      pop: true

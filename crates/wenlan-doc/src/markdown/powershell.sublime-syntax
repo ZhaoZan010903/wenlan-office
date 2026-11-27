@@ -1,0 +1,66 @@
+%YAML 1.2
+---
+name: PowerShell
+scope: source.powershell
+file_extensions: [ps1, psm1, psd1]
+contexts:
+  main:
+    - match: '<#'
+      scope: punctuation.definition.comment.begin
+      push: block-comment
+    - match: '#.*$'
+      scope: comment.line.number-sign
+    - match: '@"(?=\s*$)'
+      scope: string.quoted.double
+      push: double-here
+    - match: "@'(?=\\s*$)"
+      scope: string.quoted.single
+      push: single-here
+    - match: '"'
+      scope: string.quoted.double
+      push: double
+    - match: "'"
+      scope: string.quoted.single
+      push: single
+    - include: variables
+    - match: '(?i)\b(?:begin|break|catch|class|continue|data|do|dynamicparam|else|elseif|end|enum|exit|filter|finally|for|foreach|from|function|if|in|param|process|return|switch|throw|trap|try|until|using|while|workflow)\b'
+      scope: keyword.control
+    - match: '(?i)-(?:not|and|or|xor|notin|in|contains|notcontains|eq|ne|lt|le|gt|ge|match|notmatch|like|notlike|replace|join|split|as|is|isnot|f)\b'
+      scope: keyword.operator
+    - match: '\b[A-Za-z]+-[A-Za-z][\w-]*\b'
+      scope: support.function.cmdlet
+    - match: '-[A-Za-z][\w-]*\b'
+      scope: entity.name.parameter
+    - match: '\b(?:0[xX][0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?)\b'
+      scope: constant.numeric
+  variables:
+    - match: '(?i)\$(?:true|false|null)\b'
+      scope: constant.language
+    - match: '\$(?:\{[^}]+\}|[A-Za-z_][\w:]*)'
+      scope: entity.name.variable
+  block-comment:
+    - meta_scope: comment.block
+    - match: '#>'
+      pop: true
+  single:
+    - meta_scope: string.quoted.single
+    - match: "''"
+      scope: constant.character.escape
+    - match: "'"
+      pop: true
+  double:
+    - meta_scope: string.quoted.double
+    - match: '`.'
+      scope: constant.character.escape
+    - include: variables
+    - match: '"'
+      pop: true
+  single-here:
+    - meta_scope: string.quoted.single
+    - match: "^'@"
+      pop: true
+  double-here:
+    - meta_scope: string.quoted.double
+    - match: '^"@'
+      pop: true
+    - include: variables

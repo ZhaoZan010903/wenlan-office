@@ -1,0 +1,31 @@
+[package]
+name = "wenlan-doc"
+description = "Offline text editing, typography, pagination and searchable document output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wenlan-model = { path = "../wenlan-model" }
+wenlan-canvas = { path = "../wenlan-canvas" }
+parley = "=0.7.0"
+fontique = "=0.7.0"
+skrifa = "=0.37.0"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+quick-xml = { version = "0.42", default-features = false }
+krilla = { version = "=0.8.2", default-features = false, features = ["raster-images"] }
+lopdf = { version = "0.47", default-features = false }
+tempfile = "3"
+sha2 = "0.10"
+
+[dev-dependencies]
+wenlan-pdf = { path = "../wenlan-pdf" }
+wenlan-ooxml = { path = "../wenlan-ooxml" }
+wenlan-calc = { path = "../wenlan-calc" }
+
+[lints]
+workspace = true
