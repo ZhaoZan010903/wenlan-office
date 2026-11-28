@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use paths::valid_name;
 pub(crate) use paths::{DirectoryGuard, move_exclusive, read_file, within};
 use paths::{child, identity, key, normalized, protect, text};
-pub use publish::{Intent, IntentState, OriginalChanged};
+pub use publish::{Intent, IntentState, OriginalChanged, SaveTarget};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 pub use snapshots::{snapshot_assets, verify_snapshot_assets};
@@ -52,6 +52,7 @@ pub struct DirectoryEntry {
     pub path: PathBuf,
     pub directory: bool,
     pub bytes: u64,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,29 @@ fn revision(reader: &mut File) -> Result<(Sha256Digest, u64)> {
     Ok(result)
 }
 
+/// Freeze the exact bytes that the editor will parse, even if a shared writer
+/// keeps the original open. Bound each pass so a growing file cannot block EOF.
+fn snapshot_source(source: &mut File) -> Result<(File, Sha256Digest, u64)> {
+    let mut snapshot = tempfile::tempfile()?;
+    for _ in 0..2 {
+        let length = source.metadata()?.len();
+        source.rewind()?;
+        snapshot.rewind()?;
+        snapshot.set_len(0)?;
+        let observed = stream_hash((&mut *source).take(length), &mut snapshot)?;
+        if observed.1 != length || source.metadata()?.len() != length {
+            continue;
+        }
+        source.rewind()?;
+        let checked = stream_hash((&mut *source).take(length), io::sink())?;
+        if checked == observed && source.metadata()?.len() == length {
+            snapshot.rewind()?;
+            return Ok((snapshot, observed.0, length));
+        }
+    }
+    Err(OriginalChanged.into())
+}
+
 impl<'a> FileCenter<'a> {
     pub(crate) fn check_external(&self, path: &Path) -> Result<()> {
         protect(&self.protected_home, path)
@@ -155,6 +179,9 @@ impl<'a> FileCenter<'a> {
         Ok(dir)
     }
     pub fn select_root(&self, path: &Path) -> Result<()> {
+        self.import_root(&self.validated_root(path)?)
+    }
+    pub fn validated_root(&self, path: &Path) -> Result<PathBuf> {
         let _pin = DirectoryGuard::acquire(path)?;
         let root = dunce::canonicalize(path)?;
         ensure!(
@@ -165,7 +192,7 @@ impl<'a> FileCenter<'a> {
             !within(&self.protected_home, &root)?,
             "profile cannot be the file center root"
         );
-        self.import_root(&root)
+        Ok(root)
     }
     pub fn import_root(&self, path: &Path) -> Result<()> {
         paths::lexical(path)?;
@@ -216,33 +243,37 @@ impl<'a> FileCenter<'a> {
         let _pin = DirectoryGuard::acquire(path)?;
         ensure!(!within(&self.protected_home, path)?, "profile is protected");
         ensure!(!self.parked(path)?, "restore recycled item before opening");
+        Ok(self.directory_rows(fs::read_dir(path)?))
+    }
+    fn directory_rows(
+        &self,
+        entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+    ) -> Vec<DirectoryEntry> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(path)? {
-            let item = entry?;
+        for item in entries.into_iter().flatten() {
             let p = item.path();
-            let ft = item.file_type()?;
-            if !ft.is_file() && !ft.is_dir() || within(&self.protected_home, &p)? {
+            let Ok(metadata) = item.metadata() else {
                 continue;
-            }
-            if ft.is_dir() {
-                if DirectoryGuard::acquire(&p).is_err() {
-                    continue;
-                }
-            } else if read_file(&p, true).is_err() {
+            };
+            let Some(directory) = paths::entry_directory(&metadata) else {
+                continue;
+            };
+            // A single child can disappear or deny attributes while enumerating.
+            // Only show entries we can verify independently of their siblings.
+            if !matches!(within(&self.protected_home, &p), Ok(false))
+                || !matches!(paths::allowed_entry(&p, &metadata), Ok(true))
+            {
                 continue;
             }
             out.push(DirectoryEntry {
                 path: p,
-                directory: ft.is_dir(),
-                bytes: if ft.is_file() {
-                    item.metadata()?.len()
-                } else {
-                    0
-                },
+                directory,
+                bytes: if directory { 0 } else { metadata.len() },
+                modified: metadata.modified().ok(),
             });
         }
         out.sort_by_cached_key(|e| (!e.directory, e.path.to_string_lossy().to_lowercase()));
-        Ok(out)
+        out
     }
     pub fn create_directory(&self, relative: &str, name: &str) -> Result<PathBuf> {
         let parent = self.relative(relative)?;
@@ -259,13 +290,23 @@ impl<'a> FileCenter<'a> {
         self.open_path(&self.bound_path(id)?)
     }
     pub fn open_path(&self, path: &Path) -> Result<OpenFile> {
+        self.open_matching(path, None)
+    }
+    fn open_matching(
+        &self,
+        path: &Path,
+        expected: Option<(&[u8], Sha256Digest)>,
+    ) -> Result<OpenFile> {
         let path = normalized(path)?;
         ensure!(!self.parked(&path)?, "restore recycled item before opening");
         protect(&self.protected_home, &path)?;
         let format = format(&path)?;
-        let mut reader = read_file(&path, true)?;
-        let (sha256, bytes) = revision(&mut reader)?;
-        let ident = identity(&reader)?;
+        let mut source = read_file(&path, true)?;
+        let ident = identity(&source)?;
+        let (reader, sha256, bytes) = snapshot_source(&mut source)?;
+        if expected.is_some_and(|(known_id, sha)| known_id != ident || sha != sha256) {
+            return Err(OriginalChanged.into());
+        }
         let _locations = self.location_lock()?;
         self.recover_locations_locked()?;
         ensure!(
@@ -301,10 +342,17 @@ impl<'a> FileCenter<'a> {
             reader,
         })
     }
+    /// Read a user-visible source without changing its revision, bindings or recent order.
+    pub fn preview_source(&self, path: &Path) -> Result<File> {
+        let path = normalized(path)?;
+        self.check_external(&path)?;
+        ensure!(!self.parked(&path)?, "文件在回收站中");
+        read_file(&path, true)
+    }
     pub fn checked_original(&self, id: FileId, expected: Sha256Digest) -> Result<File> {
         let path = self.bound_path(id)?;
         protect(&self.protected_home, &path)?;
-        let mut file = read_file(&path, false)?;
+        let mut file = paths::stable_read(&path, false)?;
         ensure!(revision(&mut file)?.0 == expected, "disk original changed");
         Ok(file)
     }

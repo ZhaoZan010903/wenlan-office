@@ -151,7 +151,7 @@ pub(super) fn paragraphs(
     let mut parents = Vec::new();
     let mut group = Group::default();
     scan::walk(source, |open, path| {
-        let n = path.last().unwrap();
+        let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
         if open && path.len() == 1 {
             let valid = if word {
                 n.ns == Ns::Word

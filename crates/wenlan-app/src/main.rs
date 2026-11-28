@@ -1,11 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod crash;
 mod probe;
 mod shell;
 mod supervisor;
 mod viewport;
 
 fn main() -> anyhow::Result<()> {
+    crash::install();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     if [

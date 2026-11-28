@@ -35,6 +35,8 @@ pub struct Tile {
     pub rect: PixelRect,
     /// sRGB8, RGBA byte order, tightly packed with an opaque paper background.
     pub rgba: Arc<[u8]>,
+    /// The PDF references an unembedded East Asian font without a local substitute.
+    pub missing_cid_font: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,7 +144,7 @@ impl TileRenderer {
         }
         let _decode = doc.acquire_decode(token)?;
         cancelled(token)?;
-        let rgba = catch_unwind(AssertUnwindSafe(|| {
+        let (rgba, missing_cid_font) = catch_unwind(AssertUnwindSafe(|| {
             raster(doc, page, scale, rotation, rect, token)
         }))
         .map_err(|_| invalid("upstream PDF rasterizer rejected page content"))??;
@@ -150,6 +152,7 @@ impl TileRenderer {
         let tile = Tile {
             rect,
             rgba: rgba.into(),
+            missing_cid_font,
         };
         if tile.rgba.len() <= doc.limits.max_cache_bytes {
             self.trim(
@@ -269,7 +272,7 @@ fn raster(
     rotation: u16,
     rect: PixelRect,
     token: &AtomicBool,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, bool)> {
     let geometry = doc.page(page)?.geometry;
     guard_content(
         doc,
@@ -284,7 +287,8 @@ fn raster(
         .get(page)
         .ok_or_else(|| invalid("Hayro page index unavailable"))?;
     let cache = RenderCache::new();
-    let interp = hayro_interpret::InterpreterSettings::default();
+    let mut interp = hayro_interpret::InterpreterSettings::default();
+    let missing_font = crate::fonts::install_fallback(&mut interp);
     let render = RenderSettings::default();
     let stride = rect.width as usize * 4;
     let mut pixels = Vec::new();
@@ -318,5 +322,8 @@ fn raster(
         pixels.extend_from_slice(output.data_as_u8_slice());
         row += band;
     }
-    Ok(pixels)
+    Ok((
+        pixels,
+        missing_font.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }

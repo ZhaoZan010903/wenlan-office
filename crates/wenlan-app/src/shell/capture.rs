@@ -16,9 +16,26 @@ enum Screen {
     Markdown,
     Txt,
     Pdf,
+    Settings,
+    Backups,
+    Theme,
+    Menu,
+    Close,
 }
 impl Screen {
     const ALL: [Self; 4] = [Self::Home, Self::Markdown, Self::Txt, Self::Pdf];
+    const STEP7: [Self; 10] = [
+        Self::Home,
+        Self::Markdown,
+        Self::Txt,
+        Self::Pdf,
+        Self::Files,
+        Self::Settings,
+        Self::Backups,
+        Self::Theme,
+        Self::Menu,
+        Self::Close,
+    ];
     fn parse(name: &str) -> Result<Self> {
         match name {
             "home" => Ok(Self::Home),
@@ -27,6 +44,11 @@ impl Screen {
             "markdown" => Ok(Self::Markdown),
             "txt" => Ok(Self::Txt),
             "pdf" => Ok(Self::Pdf),
+            "settings" => Ok(Self::Settings),
+            "backups" => Ok(Self::Backups),
+            "theme" => Ok(Self::Theme),
+            "menu" => Ok(Self::Menu),
+            "close" => Ok(Self::Close),
             _ => bail!("未知验收视图 {name}"),
         }
     }
@@ -38,12 +60,17 @@ impl Screen {
             Self::Markdown => "02-markdown",
             Self::Txt => "03-text",
             Self::Pdf => "04-pdf",
+            Self::Settings => "06-settings",
+            Self::Backups => "07-backups",
+            Self::Theme => "08-theme",
+            Self::Menu => "09-markdown-menu",
+            Self::Close => "10-close",
         }
     }
     fn sample(self) -> Option<&'static str> {
         match self {
-            Self::Home | Self::Files | Self::Library => None,
-            Self::Markdown => Some("项目交付手记.md"),
+            Self::Home | Self::Files | Self::Library | Self::Settings | Self::Backups => None,
+            Self::Markdown | Self::Theme | Self::Menu | Self::Close => Some("项目交付手记.md"),
             Self::Txt => Some("发布验证记录.txt"),
             Self::Pdf => Some("本地文档阅读报告.pdf"),
         }
@@ -101,6 +128,7 @@ impl Launch {
         let mut hold_ms = 0;
         let mut measure = false;
         let mut capturing = false;
+        let mut step7 = false;
         while let Some(arg) = args.next() {
             let word = arg.to_string_lossy();
             match word.as_ref() {
@@ -125,7 +153,8 @@ impl Launch {
                         .to_string_lossy()
                         .parse()?
                 }
-                "--capture-step6" => {
+                "--capture-step6" | "--capture-step7" => {
+                    step7 = word == "--capture-step7";
                     capturing = true;
                     if args
                         .peek()
@@ -157,11 +186,23 @@ impl Launch {
             });
         }
         let folder = dir.unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/acceptance/step6")
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(if step7 {
+                "../../target/acceptance/step7"
+            } else {
+                "../../target/acceptance/step6"
+            })
         });
         fs::create_dir_all(&folder)?;
         let folder = folder.canonicalize()?;
-        let sandbox = Arc::new(tempfile::Builder::new().prefix("wenlan-step6-").tempdir()?);
+        let sandbox = Arc::new(
+            tempfile::Builder::new()
+                .prefix(if step7 {
+                    "wenlan-step7-"
+                } else {
+                    "wenlan-step6-"
+                })
+                .tempdir()?,
+        );
         let (profile, screens) = if measure {
             let extension = open
                 .as_ref()
@@ -175,7 +216,7 @@ impl Launch {
                 "md" | "markdown" => Screen::Markdown,
                 "txt" => Screen::Txt,
                 "pdf" => Screen::Pdf,
-                _ => bail!("性能采样支持首页、文件、澜阁、Markdown、TXT 或 PDF"),
+                _ => bail!("性能采样支持首页、文件、文稿目录、Markdown、TXT 或 PDF"),
             };
             let screen = screen.unwrap_or(inferred);
             anyhow::ensure!(
@@ -194,7 +235,16 @@ impl Launch {
             );
             (
                 sandbox.path().join("profile"),
-                screen.map_or_else(|| Screen::ALL.to_vec(), |s| vec![s]),
+                screen.map_or_else(
+                    || {
+                        if step7 {
+                            Screen::STEP7.to_vec()
+                        } else {
+                            Screen::ALL.to_vec()
+                        }
+                    },
+                    |s| vec![s],
+                ),
             )
         };
         let cap = Capture {
@@ -315,13 +365,17 @@ impl Shell {
                         Screen::Txt => RECORD.as_bytes().to_vec(),
                         Screen::Pdf => wenlan_app::pdf_view::demo_pdf()?,
                         Screen::Markdown => JOURNAL.as_bytes().to_vec(),
-                        Screen::Home | Screen::Files | Screen::Library => {
-                            unreachable!("documents only")
-                        }
+                        _ => bail!("该视图没有文件样本"),
                     };
                     local.save_as(&target, data.as_slice())?
                 };
-                local.bind(&file.metadata)?;
+                let mut binding = local.bind(&file.metadata)?;
+                if cap.screens.contains(&Screen::Backups)
+                    && kind == Screen::Txt
+                    && local.backups()?.is_empty()
+                {
+                    local.save(&mut binding, format!("{RECORD}\r\n归档完成。").as_bytes())?;
+                }
             }
             self.refresh()?;
         }
@@ -333,6 +387,8 @@ impl Shell {
         Ok(Task::batch([self.capture_open()?, Self::capture_timer()]))
     }
     fn capture_open(&mut self) -> Result<Task<Msg>> {
+        self.interactions.menu = None;
+        self.modal = None;
         let c = self.capture.as_ref().context("验收上下文已关闭")?;
         let path = if c.measure {
             c.open.clone()
@@ -346,6 +402,8 @@ impl Shell {
             (Screen::Files, Some(directory)) => self.action(Act::SelectRoot(directory)),
             (_, Some(path)) => self.open_file(path, None),
             (Screen::Files, None) => self.action(Act::Nav(Nav::Folder)),
+            (Screen::Settings, None) => self.action(Act::Nav(Nav::Settings)),
+            (Screen::Backups, None) => self.action(Act::Nav(Nav::Backups)),
             (Screen::Library, None) => self.action(Act::Nav(Nav::Tree)),
             _ => self.select(0),
         }
@@ -365,7 +423,7 @@ impl Shell {
             Body::Pdf(_) => "pdf",
             Body::Writing(w) if w.is_markdown() => "markdown",
             Body::Writing(_) => "txt",
-            Body::Office => "office",
+            Body::Office(_) => "office",
         };
         let details = format!(
             "target={:?} window={:?} active={} body={} storage={} recent={} pages={} frame={} bitmap={} PDF={} region={:?} notice={}",
@@ -405,7 +463,11 @@ impl Shell {
                 self.local.is_some()
                     && (cap.measure || (self.recent.len() >= 3 && self.pages.len() >= 2))
             }
-            (Body::Writing(w), Screen::Markdown) => w.is_markdown() && self.frame.is_some(),
+            (Body::Home, Screen::Backups) => self.nav == Nav::Backups && !self.backups.is_empty(),
+            (Body::Home, Screen::Settings) => self.nav == Nav::Settings,
+            (Body::Writing(w), Screen::Markdown | Screen::Theme | Screen::Menu | Screen::Close) => {
+                w.is_markdown() && self.frame.is_some()
+            }
             (Body::Writing(w), Screen::Txt) => !w.is_markdown() && self.frame.is_some(),
             (Body::Pdf(p), Screen::Pdf) => p.loaded(),
             _ => false,
@@ -430,9 +492,38 @@ impl Shell {
                 w.scroll(-100);
                 self.reframe()?;
             }
+            let action = match screen {
+                Screen::Theme => self.action(Act::EditorTab(2))?,
+                Screen::Menu => {
+                    let _ = self.action(Act::EditorTab(0))?;
+                    self.mouse = Some(Point::new(self.width * 0.42, self.height * 0.31));
+                    let _ = self.context_event(context::Event::Open(context::Target::Editor(
+                        self.active,
+                    )))?;
+                    self.context_event(context::Event::Branch(Some(context::Group::Insert)))?
+                }
+                Screen::Close => {
+                    if let Some(w) = self.writer() {
+                        let _ = w.update(WritingMsg::Paste("（待复核）".into()))?;
+                    }
+                    self.request_close(self.active)?
+                }
+                _ => Task::none(),
+            };
             if let Some(c) = &mut self.capture {
                 c.prepared = true;
             }
+            return Ok(Task::batch([action, Self::capture_timer()]));
+        }
+        if !cap.measure
+            && (Instant::now() < self.desktop.until
+                || screen == Screen::Backups
+                    && self
+                        .backups
+                        .iter()
+                        .any(|b| !self.center_state.integrity.contains_key(&(b.id, b.digest)))
+                    && cap.stage.elapsed() < Duration::from_secs(5))
+        {
             return Ok(Self::capture_timer());
         }
         self.capture.as_mut().expect("active capture").waiting = true;

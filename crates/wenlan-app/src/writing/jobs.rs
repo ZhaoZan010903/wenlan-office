@@ -121,20 +121,22 @@ impl Writing {
     fn worker(
         &mut self,
         label: &str,
-        run: impl FnOnce(&AtomicBool) -> io::Result<Outcome> + Send + 'static,
+        run: impl FnOnce(&AtomicBool, &AtomicU64) -> io::Result<Outcome> + Send + 'static,
     ) -> Effect {
         self.cancel_job();
         let c = Arc::new(AtomicBool::new(false));
         self.job = Some(c.clone());
+        self.progress = Default::default();
+        let progress = self.progress.clone();
         let generation = self.generation;
         let rev = self.version.clone();
         let pinned = self.revision();
         self.message = label.into();
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let mut value = run(&c).unwrap_or_else(|e| Outcome::Failed(e.to_string()));
+            let mut value = run(&c, &progress).unwrap_or_else(|e| Outcome::Failed(e.to_string()));
             if c.load(Ordering::Acquire) || rev.load(Ordering::Acquire) != pinned {
-                value = Outcome::Failed("任务已取消或文稿已修改".into());
+                value = Outcome::Cancelled;
             }
             let _ = tx.send(value);
         });
@@ -157,6 +159,8 @@ impl Writing {
             return Err(invalid("请输入查找文本"));
         }
         let value = self.panel.replacement.clone();
+        let case_sensitive = self.panel.case_sensitive;
+        let regex = self.panel.regex;
         match &mut self.body {
             Body::Text { doc, .. } => {
                 let mut copy = doc.snapshot();
@@ -166,14 +170,23 @@ impl Writing {
                     } else {
                         "正在查找…"
                     },
-                    move |cancel| {
+                    move |cancel, progress| {
+                        let total = copy.len_utf16().max(1);
+                        let report = |units: usize| {
+                            progress.store(
+                                (units as u64).saturating_mul(100) / total as u64,
+                                Ordering::Relaxed,
+                            )
+                        };
                         if replace {
-                            let n = copy.replace_all(&q, &value, cancel).map_err(invalid)?;
+                            let n = copy
+                                .replace_options(&q, &value, case_sensitive, regex, cancel, report)
+                                .map_err(invalid)?;
                             Ok(Outcome::Replaced(copy, n))
                         } else {
                             let mut hits = vec![];
                             let mut limited = false;
-                            copy.search(&q, cancel, |r| {
+                            copy.search_options(&q, case_sensitive, regex, cancel, report, |r| {
                                 if hits.len() == 1000 {
                                     limited = true;
                                     return Ok(false);
@@ -188,7 +201,7 @@ impl Writing {
                 ))
             }
             Body::Markdown { doc, .. } => {
-                let hits = doc.search(&q, true);
+                let hits = doc.search(&q, case_sensitive);
                 if replace {
                     let count = hits.len();
                     let first = hits.first().map(|r| r.start).unwrap_or(doc.view.head);
@@ -284,12 +297,69 @@ impl Writing {
                 if let Body::Markdown { doc, .. } = &mut self.body {
                     doc.jump_heading(i)?;
                     self.top = doc.line_at(doc.view.head);
+                    self.flash = Some((self.top, std::time::Instant::now()));
                 }
             }
             WritingMsg::JumpRef(l, r) => {
                 if let Body::Markdown { doc, .. } = &mut self.body {
                     doc.jump_reference(&l, r)?;
                     self.top = doc.line_at(doc.view.head);
+                    self.flash = Some((self.top, std::time::Instant::now()));
+                }
+            }
+            WritingMsg::SetTheme(t) => self.theme = t,
+            WritingMsg::PageWidth(wide) => self.wide = wide,
+            WritingMsg::ToggleEndings => self.show_endings = !self.show_endings,
+            WritingMsg::CopyPlain => {
+                return Ok(Effect::Copy(
+                    commands::clipboard_projection(self.slice(self.selected())?, false)?.0,
+                ));
+            }
+            WritingMsg::CopyHtml => {
+                let mut range = self.selected();
+                if range.is_empty() {
+                    range = 0..self.len();
+                }
+                let source = self.slice(range)?;
+                let (plain, html) = commands::clipboard_projection(source.clone(), true)?;
+                return Ok(Effect::CopyRich {
+                    source,
+                    plain,
+                    html,
+                });
+            }
+            WritingMsg::PastePlain(s) => {
+                let plain = if self.is_markdown() {
+                    commands::clipboard_projection(s, false)?.0
+                } else {
+                    s
+                };
+                self.insert(&plain)?;
+            }
+            WritingMsg::ClearFormat => self.clear_format()?,
+            WritingMsg::Link => {
+                let r = self.selected();
+                let title = self.slice(r.clone())?;
+                let at = r.start + title.len() + 3;
+                self.replace(r, &format!("[{title}](https://)"))?;
+                self.select(at, at + 8)?;
+            }
+            WritingMsg::Footnote => self.add_footnote()?,
+            WritingMsg::Toc => self.insert("\n[TOC]\n")?,
+            WritingMsg::List(ordered) => {
+                self.style_paragraph(if ordered { "1. " } else { "- " })?
+            }
+            WritingMsg::ExportWord => return Ok(Effect::ExportWord),
+            WritingMsg::ToggleCase => {
+                self.panel.case_sensitive = !self.panel.case_sensitive;
+                if !self.panel.query.is_empty() {
+                    return self.find(false);
+                }
+            }
+            WritingMsg::ToggleRegex => {
+                self.panel.regex = !self.panel.regex;
+                if !self.panel.query.is_empty() {
+                    return self.find(false);
                 }
             }
             WritingMsg::Copy => return Ok(Effect::Copy(self.slice(self.selected())?)),
@@ -301,20 +371,31 @@ impl Writing {
                     self.insert(&t)?
                 }
             }
+            WritingMsg::CopyExpired(at) => {
+                if self.copy_feedback() == Some(at) {
+                    self.copied_fence = None;
+                }
+            }
             WritingMsg::CopyCode => {
                 if let (Body::Markdown { doc, .. }, Some(i)) = (&self.body, fence) {
+                    self.copied_fence = Some((i, std::time::Instant::now()));
                     return Ok(Effect::Copy(doc.extract_code(i)?.into()));
                 }
             }
             WritingMsg::ToggleFold => {
                 if let (Body::Markdown { doc, .. }, Some(i)) = (&mut self.body, fence) {
-                    doc.toggle_fold(i)?
+                    doc.toggle_fold(i)?;
+                    self.fold_tween = Some((i, std::time::Instant::now(), doc.is_folded(i)));
                 }
             }
             WritingMsg::ToggleWrap => {
                 if let Body::Markdown { doc, .. } = &mut self.body {
                     doc.view.soft_wrap = !doc.view.soft_wrap;
                     self.left = 0
+                } else {
+                    self.text_wrap = !self.text_wrap;
+                    self.wrap_start = 0;
+                    self.left = 0;
                 }
             }
             WritingMsg::Focus => {
@@ -325,6 +406,7 @@ impl Writing {
             WritingMsg::Typewriter => {
                 if let Body::Markdown { doc, .. } = &mut self.body {
                     doc.view.typewriter = !doc.view.typewriter;
+                    self.typewriter_tween = Some((std::time::Instant::now(), self.caret.y));
                     self.reveal();
                 }
             }
@@ -342,14 +424,9 @@ impl Writing {
             }
             WritingMsg::Align(a) => {
                 if let Body::Markdown { doc, .. } = &mut self.body {
-                    let row = doc
-                        .line_range(doc.line_at(doc.view.head))
-                        .ok_or_else(|| invalid("未找到表格行"))?;
-                    let col = doc.source()[row.start..doc.view.head.min(row.end)]
-                        .chars()
-                        .filter(|c| *c == '|')
-                        .count()
-                        .saturating_sub(1);
+                    let col = doc
+                        .current_column()
+                        .ok_or_else(|| invalid("未找到表格列"))?;
                     doc.set_alignment(col, a)?;
                     self.changed();
                 }
@@ -360,30 +437,8 @@ impl Writing {
                     self.changed()
                 }
             }
-            WritingMsg::InsertBlock(kind) => {
-                let r = self.selected();
-                if let Body::Markdown { doc, .. } = &mut self.body {
-                    doc.insert_block(r, kind)?;
-                    self.changed();
-                }
-            }
-            WritingMsg::Mark(mark) => {
-                let r = self.selected();
-                let chosen = self.slice(r.clone())?;
-                if let Body::Markdown { doc, .. } = &mut self.body {
-                    let a = r.start + mark.len();
-                    let b = a + chosen.len();
-                    doc.transaction(
-                        vec![markdown::Patch {
-                            range: r,
-                            text: format!("{mark}{chosen}{mark}"),
-                        }],
-                        a,
-                        b,
-                    )?;
-                    self.changed();
-                }
-            }
+            WritingMsg::InsertBlock(kind) => self.insert_structure(kind)?,
+            WritingMsg::Mark(mark) => self.toggle_mark(mark)?,
             WritingMsg::ToggleTask(l) => {
                 if let Body::Markdown { doc, .. } = &mut self.body {
                     doc.toggle_task(l)?;
@@ -462,6 +517,9 @@ impl Writing {
                 self.panel.query = q;
                 self.panel.hits.clear();
                 self.cancel_job();
+                if !self.panel.query.is_empty() {
+                    return self.find(false);
+                }
             }
             WritingMsg::Replacement(t) => self.panel.replacement = t,
             WritingMsg::Goto(t) => self.panel.number = t,
@@ -477,6 +535,7 @@ impl Writing {
                 let at = self.line(line)?.start;
                 self.select(at, at)?;
                 self.top = line;
+                self.flash = Some((line, std::time::Instant::now()));
                 self.sync_scroll();
                 self.panel.goto = false;
             }
@@ -528,9 +587,21 @@ impl Writing {
                         }
                         Some(Outcome::Printed) => self.message = "已交给系统打印程序".into(),
                         Some(Outcome::Exported(path)) => {
-                            self.message = format!("PDF 已导出 · {}", path.display())
+                            self.message = format!(
+                                "{} 已导出 · {}",
+                                if path
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                                {
+                                    "PDF"
+                                } else {
+                                    "Word"
+                                },
+                                path.display()
+                            )
                         }
-                        Some(Outcome::Failed(e)) => self.message = e,
+                        Some(Outcome::Cancelled) => self.message = "任务已取消或文稿已修改".into(),
+                        Some(Outcome::Failed(e)) => return Err(invalid(e)),
                         None => {}
                     }
                 }
@@ -538,15 +609,146 @@ impl Writing {
         }
         Ok(Effect::None)
     }
-    pub fn start_export(&mut self, destination: PathBuf, theme: Theme) -> io::Result<Effect> {
-        self.output_pdf(destination, theme, false)
+    pub fn insert_picture(&mut self, selected: &Path) -> io::Result<()> {
+        let (document, roots) = self
+            .resource_location
+            .as_ref()
+            .ok_or_else(|| invalid("请先将文稿保存到电脑，再插入图片"))?;
+        let parent = document
+            .parent()
+            .ok_or_else(|| invalid("未找到文稿的文件夹"))?;
+        let source = std::fs::File::open(selected)?;
+        let mut data = Vec::new();
+        source.take((16 << 20) + 1).read_to_end(&mut data)?;
+        if data.len() > 16 << 20 {
+            return Err(invalid("图片须小于 16 MiB"));
+        }
+        let reader = image::ImageReader::new(Cursor::new(&data)).with_guessed_format()?;
+        let ext = match reader.format() {
+            Some(image::ImageFormat::Png) => "png",
+            Some(image::ImageFormat::Jpeg) => "jpg",
+            Some(image::ImageFormat::WebP) => "webp",
+            Some(image::ImageFormat::Gif) => "gif",
+            _ => return Err(invalid("请选择 PNG、JPEG、GIF 或 WebP 图片")),
+        };
+        let (w, h) = reader.into_dimensions().map_err(invalid)?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) * 4 > 32 << 20 {
+            return Err(invalid("图片尺寸过大"));
+        }
+        let digest = Sha256::digest(&data);
+        let rel = selected
+            .strip_prefix(parent)
+            .ok()
+            .filter(|r| markdown::resolve_resource(document, r, roots).is_ok())
+            .map(PathBuf::from);
+        let rel = if let Some(r) = rel {
+            r
+        } else {
+            let name = format!("wenlan-{:x}.{ext}", digest);
+            let path = parent.join(&name);
+            if !path.exists() {
+                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                temp.write_all(&data)?;
+                temp.persist_noclobber(&path).map_err(|e| e.error)?;
+            } else {
+                let mut existing = std::fs::File::open(&path)?.take((16 << 20) + 1);
+                let mut hash = Sha256::new();
+                io::copy(&mut existing, &mut hash)?;
+                if hash.finalize() != digest {
+                    return Err(invalid("同名图片内容不同"));
+                }
+            }
+            PathBuf::from(name)
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.contains(['<', '>', '\n', '\r']) {
+            return Err(invalid("请先修改图片文件名"));
+        }
+        self.insert(&format!("![图片](<{rel}>)"))
+    }
+    pub fn start_word_export(
+        &mut self,
+        destination: impl Into<crate::local::ExportDestination>,
+    ) -> io::Result<Effect> {
+        let destination = destination.into();
+        use wenlan_ooxml::docx::{self, Element as E};
+        let source = self
+            .source()
+            .ok_or_else(|| invalid("请选择 Markdown 文稿"))?
+            .to_owned();
+        Ok(self.worker("正在导出 Word…", move |cancel, progress| {
+            let mut out = docx::Document::new();
+            let mut doc = markdown::Document::open_with_disk(source, false)?;
+            for i in 0..doc.blocks().len() {
+                progress.store(
+                    (i * 100 / doc.blocks().len().max(1)) as u64,
+                    Ordering::Relaxed,
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return Err(invalid("已取消导出"));
+                }
+                let Some(projection) = doc.print_blocks(i..i + 1)?.into_iter().next() else {
+                    continue;
+                };
+                let mut p = E::word("p");
+                if let BlockKind::Heading(n) = projection.kind {
+                    p.push(
+                        E::word("pPr")
+                            .with(E::word("pStyle").with_attr("w:val", format!("Heading{n}")))
+                            .with(E::word("outlineLvl").with_attr("w:val", (n - 1).to_string())),
+                    );
+                }
+                if projection.pieces.is_empty() {
+                    p.push(docx::run(&projection.text));
+                }
+                for piece in projection.pieces {
+                    let mut props = E::word("rPr");
+                    for style in &piece.marks {
+                        match style {
+                            markdown::InlineKind::Strong => props.push(E::word("b")),
+                            markdown::InlineKind::Emphasis => props.push(E::word("i")),
+                            markdown::InlineKind::Strike => props.push(E::word("strike")),
+                            _ => {}
+                        }
+                    }
+                    p.push(
+                        E::word("r").with(props).with(
+                            E::word("t")
+                                .with_attr("xml:space", "preserve")
+                                .with_text(piece.text),
+                        ),
+                    );
+                }
+                out.insert_block(p)?;
+            }
+            destination.write(|path| {
+                let mut temp = tempfile::NamedTempFile::new_in(
+                    path.parent().ok_or_else(|| invalid("缺少输出目录"))?,
+                )?;
+                out.write_new(temp.as_file_mut())?;
+                temp.as_file().sync_all()?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(invalid("已取消导出"));
+                }
+                temp.persist_noclobber(path).map_err(|e| e.error)?;
+                Ok(())
+            })?;
+            Ok(Outcome::Exported(destination.path().into()))
+        }))
+    }
+    pub fn start_export(
+        &mut self,
+        destination: impl Into<crate::local::ExportDestination>,
+        theme: Theme,
+    ) -> io::Result<Effect> {
+        self.output_pdf(destination.into(), theme, false)
     }
     pub fn start_print(&mut self, destination: PathBuf, theme: Theme) -> io::Result<Effect> {
-        self.output_pdf(destination, theme, true)
+        self.output_pdf(destination.into(), theme, true)
     }
     fn output_pdf(
         &mut self,
-        destination: PathBuf,
+        destination: crate::local::ExportDestination,
         theme: Theme,
         print: bool,
     ) -> io::Result<Effect> {
@@ -559,7 +761,7 @@ impl Writing {
         let pinned = self.revision();
         let images = self.image_bytes.clone();
         let refs = self.image_refs.clone();
-        Ok(self.worker("正在排版并导出 PDF…", move |cancel| {
+        Ok(self.worker("正在排版并导出 PDF…", move |cancel, progress| {
             let alive = || {
                 if cancel.load(Ordering::Acquire) || revision.load(Ordering::Acquire) != pinned {
                     Err(io::Error::new(
@@ -601,6 +803,10 @@ impl Writing {
                 .map(|h| (h.block, h.title))
                 .collect::<BTreeMap<_, _>>();
             for i in 0..doc.blocks().len() {
+                progress.store(
+                    (i * 95 / doc.blocks().len().max(1)) as u64,
+                    Ordering::Relaxed,
+                );
                 alive()?;
                 let b = doc.layout_block(
                     i,
@@ -720,21 +926,24 @@ impl Writing {
             let mut options = ExportOptions::new(pinned);
             options.images = images;
             options.theme = theme;
-            output::export(
-                &pages,
-                sh.fonts(),
-                &bookmarks,
-                &options,
-                &revision,
-                cancel,
-                &destination,
-            )?;
+            destination.write(|path| {
+                output::export(
+                    &pages,
+                    sh.fonts(),
+                    &bookmarks,
+                    &options,
+                    &revision,
+                    cancel,
+                    path,
+                )
+                .map(|_| ())
+            })?;
             if print {
                 alive()?;
-                crate::platform::print_file(&destination)?;
+                crate::platform::print_file(destination.path())?;
                 Ok(Outcome::Printed)
             } else {
-                Ok(Outcome::Exported(destination))
+                Ok(Outcome::Exported(destination.path().into()))
             }
         }))
     }

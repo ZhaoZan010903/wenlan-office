@@ -1,7 +1,11 @@
 //! Local desktop workbench. Tab identities survive reordering and scope asynchronous replies.
 mod actions;
 mod capture;
+mod center;
 mod commands;
+mod context;
+mod desktop;
+mod dialogs;
 mod files;
 mod input;
 mod region;
@@ -37,6 +41,11 @@ use wenlan_model::{
 };
 
 use commands::Command;
+struct PdfExport {
+    label: &'static str,
+    cancel: Arc<AtomicBool>,
+    percent: Arc<std::sync::atomic::AtomicUsize>,
+}
 type TabId = u64;
 type JobResult<T> = Result<T, String>;
 pub struct Delivery<T>(Arc<Mutex<Option<T>>>);
@@ -62,12 +71,20 @@ enum Body {
     Home,
     Writing(Box<Writing>),
     Pdf(Box<PdfView>),
-    Office,
+    Office(Box<wenlan_app::office::Preview>),
 }
+#[derive(Clone)]
 enum Origin {
     Home,
     Disk(DiskBinding),
-    Note { id: DocumentId, db_revision: u64 },
+    Untitled {
+        format: FileFormat,
+        saving_to: Option<PathBuf>,
+    },
+    Note {
+        id: DocumentId,
+        db_revision: u64,
+    },
 }
 struct Tab {
     id: TabId,
@@ -81,6 +98,20 @@ struct Tab {
     close_after: bool,
 }
 impl Tab {
+    fn home() -> Self {
+        Self {
+            id: 0,
+            title: "首页".into(),
+            body: Body::Home,
+            origin: Origin::Home,
+            working: false,
+            publish_after: false,
+            space: None,
+            checkpoint: 0,
+            close_after: false,
+        }
+    }
+
     fn revision(&self) -> u64 {
         match &self.body {
             Body::Writing(w) => w.revision(),
@@ -91,6 +122,12 @@ impl Tab {
     fn pending(&self) -> bool {
         self.revision() != self.checkpoint
     }
+    fn needs_autosave(&self) -> bool {
+        self.pending()
+            && !self.working
+            && matches!(self.body, Body::Writing(_))
+            && !matches!(self.origin, Origin::Untitled { .. })
+    }
     fn disk_dirty(&self) -> bool {
         matches!(&self.origin,Origin::Disk(b) if b.dirty) || self.pending()
     }
@@ -100,7 +137,7 @@ impl Tab {
             Body::Writing(w) if w.is_markdown() => T::FileMarkdown,
             Body::Writing(_) => T::FileTxt,
             Body::Pdf(_) => T::FilePdf,
-            Body::Office => match &self.origin {
+            Body::Office(_) => match &self.origin {
                 Origin::Disk(b) => format_token(b.file.format),
                 _ => T::Text,
             },
@@ -109,7 +146,7 @@ impl Tab {
     fn state(&self) -> &'static str {
         if self.working {
             "正在保存"
-        } else if self.disk_dirty() {
+        } else if self.disk_dirty() || matches!(self.origin, Origin::Untitled { .. }) {
             "未保存"
         } else {
             "已保存"
@@ -156,7 +193,6 @@ enum Form {
     MoveNote(DocumentId),
     NewFolder,
     RenameFile(String),
-    MoveFile(String),
     NewInFolder(String),
 }
 #[derive(Clone, Debug)]
@@ -165,13 +201,13 @@ enum Act {
     Outline,
     MarkdownFiles(bool),
     MarkdownDirectory,
-    WritingTheme(bool),
+    InsertPicture,
+    EditorTab(usize),
     SelectRoot(PathBuf),
     RemoveRoot(PathBuf),
     AddRoot,
     KnownFolder(&'static str),
     Space([u8; 16]),
-    FileMenu(String, bool),
     PageMenu(DocumentId),
     Folder(String),
     Open(PathBuf),
@@ -186,13 +222,12 @@ enum Act {
     Restore(String),
     ExportBackup(FileId, [u8; 32]),
     RestoreBackup(FileId, [u8; 32]),
-    Import(TabId),
     ExportNote(DocumentId),
     Migrate,
     Up,
 }
 enum Modal {
-    FileMenu(String, bool),
+    Shortcuts,
     PageMenu(DocumentId),
     Search {
         query: String,
@@ -220,6 +255,8 @@ enum Modal {
 }
 #[derive(Clone, Debug)]
 enum Confirm {
+    ReplaceNew(String, wenlan_app::local::SaveTarget),
+    Purge(String),
     SaveCopy(TabId),
     Print(TabId),
     Close(TabId),
@@ -228,6 +265,13 @@ enum Confirm {
 }
 #[derive(Clone, Debug)]
 enum Msg {
+    DialogFinished(Delivery<JobResult<Option<wenlan_app::local::Selection>>>),
+    ConfirmNew(String, JobResult<wenlan_app::local::SaveTarget>),
+    Center(center::Action),
+    Desktop(desktop::Interaction),
+    Preference(desktop::Preference),
+    RestoreLoaded(Delivery<JobResult<files::Loaded>>),
+    Context(context::Event),
     Event(window::Id, Event, iced::event::Status),
     Handle(JobResult<isize>),
     Dpi(f32),
@@ -239,9 +283,12 @@ enum Msg {
     Select(TabId),
     Close(TabId),
     Writing(TabId, WritingMsg),
+    Office(TabId, wenlan_app::office::Message),
+    ExportDone(JobResult<String>),
     Pdf(TabId, PdfMessage),
     Loaded(Delivery<JobResult<files::Loaded>>),
     Saved(Delivery<files::Completion>),
+    FirstSaved(TabId, u64, Delivery<JobResult<DiskBinding>>),
     Search(String),
     SearchRows([u8; 16], String, Delivery<JobResult<Vec<SearchRow>>>),
     SearchHit(DocumentId, usize),
@@ -255,19 +302,26 @@ enum Msg {
     Exit,
     Drag,
     NewMenu,
+    NewInFolderMenu,
     SystemMenu,
     CopyFromSystem(TabId, Option<String>),
-    PdfCopied(Delivery<(TabId, u64, bool, JobResult<String>)>),
+    PdfCopied(Delivery<(TabId, u64, bool, JobResult<Option<String>>)>),
+    CancelPdfCopy(TabId),
     PrintDone(JobResult<()>),
     CaptureReady,
     Shot(window::Screenshot),
 }
 struct Shell {
+    center_state: center::CenterState,
+    desktop: desktop::Desktop,
+    interactions: context::Interactions,
     profile: PathBuf,
     local: Option<Local>,
     dialogs: Box<dyn Dialogs>,
+    on_selection: Option<dialogs::OnSelection>,
     ui: UiTheme,
     tabs: Vec<Tab>,
+    home_fallback: std::cell::OnceCell<Tab>,
     active: TabId,
     next: TabId,
     nav: Nav,
@@ -281,6 +335,7 @@ struct Shell {
     collapsed: bool,
     ribbon: Option<usize>,
     menu: bool,
+    menu_in_folder: bool,
     roots: Vec<PathBuf>,
     root: Option<PathBuf>,
     relative: String,
@@ -315,11 +370,19 @@ struct Shell {
     closing: bool,
     capture: Option<capture::Capture>,
     external_busy: usize,
+    pdf_exports: std::collections::BTreeMap<TabId, PdfExport>,
 }
 pub fn run() -> Result<()> {
     let config = capture::Launch::read()?;
     let profile = config.profile.clone();
     let args = config.clone();
+    let session =
+        if config.capture.is_none() && desktop::Preferences::read(&profile).remember_session {
+            desktop::Session::read(&profile)
+        } else {
+            desktop::Session::default()
+        };
+    let (position, size) = session.geometry();
     iced::application(
         move || Shell::boot(&profile, args.clone()),
         Shell::update,
@@ -327,19 +390,27 @@ pub fn run() -> Result<()> {
     )
     .title("文澜 WenLan · 本地办公")
     .window(window::Settings {
-        size: Size::new(1380., 832.),
+        size,
         min_size: Some(Size::new(510., 390.)),
-        position: window::Position::Centered,
+        position,
         decorations: false,
         exit_on_close_request: false,
         ..Default::default()
     })
     .default_font(iced::Font::with_name("Microsoft YaHei UI"))
     .theme(|s: &Shell| s.ui.iced())
-    .subscription(|_: &Shell| {
+    .subscription(|s: &Shell| {
         Subscription::batch([
             iced::event::listen_with(|e, status, id| Some(Msg::Event(id, e, status))),
             Subscription::run(wenlan_app::wake_events).map(|_| Msg::Wake),
+            if s.desktop.now < s.desktop.until
+                || s.pdf_exports.contains_key(&s.active)
+                || matches!(&s.tab().body, Body::Writing(w) if w.job_progress().is_some())
+            {
+                window::frames().map(|at| Msg::Desktop(desktop::Interaction::Frame(at)))
+            } else {
+                Subscription::none()
+            },
         ])
     })
     .run()?;
@@ -351,28 +422,23 @@ impl Shell {
         let notice = db
             .as_ref()
             .err()
-            .map(|e| format!("本地工作区打开失败 · {e:#}"))
+            .map(|e| format!("无法打开个人资料 · {e:#}"))
             .unwrap_or_default();
         let mut s = Self {
+            center_state: Default::default(),
+            desktop: desktop::Desktop::new(profile),
+            interactions: context::Interactions::default(),
             profile: profile.into(),
             local: db.ok(),
             dialogs: Box::new(NativeDialogs),
+            on_selection: None,
             ui: {
                 let mut ui = UiTheme::default();
                 ui.software = config.software;
                 ui
             },
-            tabs: vec![Tab {
-                id: 0,
-                title: "首页".into(),
-                body: Body::Home,
-                origin: Origin::Home,
-                working: false,
-                publish_after: false,
-                space: None,
-                checkpoint: 0,
-                close_after: false,
-            }],
+            tabs: vec![Tab::home()],
+            home_fallback: std::cell::OnceCell::new(),
             active: 0,
             next: 1,
             nav: Nav::Home,
@@ -386,6 +452,7 @@ impl Shell {
             collapsed: false,
             ribbon: None,
             menu: false,
+            menu_in_folder: false,
             roots: vec![],
             root: None,
             relative: String::new(),
@@ -420,6 +487,7 @@ impl Shell {
             closing: false,
             capture: config.capture.clone(),
             external_busy: 0,
+            pdf_exports: Default::default(),
         };
         let initial = s.start(config);
         let t = s.finish(initial);
@@ -430,20 +498,19 @@ impl Shell {
         if let Some(proof) = c.capture {
             return self.capture_start(&proof);
         }
-        if let Some(path) = c.open {
-            return self.open_file(path, None);
-        }
-        Ok(Task::none())
+        self.start_session(c.open)
     }
     fn db(&self) -> Result<&Local> {
-        self.local.as_ref().context("本地工作区不可用")
+        self.local.as_ref().context("无法读取个人资料")
     }
     fn db_mut(&mut self) -> Result<&mut Local> {
-        self.local.as_mut().context("本地工作区不可用")
+        self.local.as_mut().context("无法读取个人资料")
     }
     fn refresh(&mut self) -> Result<()> {
         let db = self.db()?;
         let roots = db.roots()?;
+        let backup_before_save = db.backup_history_enabled()?;
+        let pins = db.pinned_files()?;
         let root = db.root()?;
         let pages = db.tree()?;
         let spaces = db.spaces()?;
@@ -456,6 +523,8 @@ impl Shell {
         } else {
             vec![]
         };
+        self.desktop.prefs.backup_before_save = backup_before_save;
+        self.center_state.pins = pins;
         self.roots = roots;
         self.root = root;
         self.pages = pages;
@@ -471,7 +540,11 @@ impl Shell {
         self.tabs.iter().position(|t| t.id == id)
     }
     fn tab(&self) -> &Tab {
-        &self.tabs[self.index(self.active).expect("active tab exists")]
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == self.active)
+            .or_else(|| self.tabs.first())
+            .unwrap_or_else(|| self.home_fallback.get_or_init(Tab::home))
     }
     fn writer(&mut self) -> Option<&mut Writing> {
         let i = self.index(self.active)?;
@@ -484,18 +557,49 @@ impl Shell {
         match r {
             Ok(t) => t,
             Err(e) => {
-                self.notice = format!("{e:#}");
                 self.closing = false;
+                self.report_error(format!("{e:#}"));
                 Task::none()
             }
         }
     }
+    fn report_error(&mut self, detail: String) {
+        if matches!(&self.modal, Some(Modal::Info { detail: shown, .. }) if shown == &detail) {
+            return;
+        }
+        self.notice.clone_from(&detail);
+        let modal = Modal::Info {
+            title: "操作未完成".into(),
+            detail,
+        };
+        if let Some(previous) = self.modal.replace(modal) {
+            self.save_errors.push_front(previous);
+        }
+        self.menu = false;
+        self.editor_menu = None;
+        self.interactions.menu = None;
+        let _ = self.focus(false);
+    }
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let r = self.dispatch(msg);
+        self.sync_desktop();
         self.finish(r)
     }
     fn dispatch(&mut self, msg: Msg) -> Result<Task<Msg>> {
+        if self.index(self.active).is_none() {
+            if self.tabs.is_empty() {
+                self.tabs.push(Tab::home());
+            }
+            self.active = self.tab().id;
+        }
+        let resume = self.desktop.restore_waiting
+            && matches!(msg, Msg::Cancel)
+            && matches!(self.modal, Some(Modal::Encoding { .. }));
         let task = self.handle(msg)?;
+        if resume {
+            self.desktop.restore_waiting = false;
+            return Ok(Task::batch([task, self.next_restore()?]));
+        }
         if self.modal.is_none()
             && let Some(report) = self.save_errors.pop_front()
         {
@@ -504,6 +608,9 @@ impl Shell {
         Ok(task)
     }
     fn handle(&mut self, msg: Msg) -> Result<Task<Msg>> {
+        if self.desktop.read_system_change() {
+            self.reframe()?;
+        }
         if self.attached {
             self.drain_input()?
         }
@@ -520,6 +627,7 @@ impl Shell {
                 | Msg::Writing(_, _)
                 | Msg::Cancel
                 | Msg::NewMenu
+                | Msg::NewInFolderMenu
                 | Msg::Pdf(_, _)
         ) {
             // Background jobs keep their state even while an editor menu is open.
@@ -536,6 +644,29 @@ impl Shell {
             }
         }
         match msg {
+            Msg::DialogFinished(value) => self.dialog_finished(value),
+            Msg::ConfirmNew(ext, target) => {
+                let target = target.map_err(anyhow::Error::msg)?;
+                self.show_modal(Modal::Confirm {
+                    title: "替换同名文件？".into(),
+                    detail: format!(
+                        "「{}」已存在。确认后将用新建文档替换它的内容。",
+                        target.path().display()
+                    ),
+                    action: Confirm::ReplaceNew(ext, target),
+                })
+            }
+            Msg::Context(event) => self.context_event(event),
+            Msg::Desktop(interaction) => {
+                let frame = matches!(interaction, desktop::Interaction::Frame(_));
+                self.desktop.interaction(interaction, self.mouse);
+                if frame && matches!(&self.tab().body,Body::Writing(w) if w.animation_due()) {
+                    self.reframe()?;
+                }
+                Ok(Task::none())
+            }
+            Msg::Preference(change) => self.set_preference(change),
+            Msg::RestoreLoaded(data) => self.restore_loaded(data),
             Msg::Event(id, e, st) => self.event(id, e, st),
             Msg::Dpi(d) => {
                 self.dpi = d;
@@ -563,6 +694,11 @@ impl Shell {
                 {
                     let hwnd = result.map_err(anyhow::Error::msg)?;
                     platform::attach_caption(hwnd)?;
+                    self.desktop.hwnd = Some(hwnd);
+                    if self.capture.is_none() && self.desktop.prefs.remember_session {
+                        let saved = desktop::Session::read(&self.profile);
+                        platform::restore_placement(hwnd, saved.placement, saved.maximized)?;
+                    }
                     platform::attach(hwnd).map_err(anyhow::Error::msg)?;
                     self.attached = true;
                     self.focus(self.text_focus)?;
@@ -572,15 +708,25 @@ impl Shell {
                 Ok(Task::none())
             }
             Msg::EditorMenu(menu) => {
+                self.interactions.modal_index = None;
                 self.editor_menu = menu.filter(|menu| self.editor_menu != Some(*menu));
                 self.focus(self.editor_menu.is_none() && self.writer_present())?;
                 Ok(Task::none())
             }
             Msg::Act(a) => self.action(a),
             Msg::Command(c) => self.command(c),
-            Msg::Select(id) => self.select(id),
+            Msg::Select(id) => {
+                self.center_state.reset_search();
+                self.select(id)
+            }
             Msg::Close(id) => self.request_close(id),
             Msg::Writing(id, m) => self.write_msg(id, m),
+            Msg::Office(id, m) => self.office_action(id, m),
+            Msg::ExportDone(result) => {
+                self.external_busy = self.external_busy.saturating_sub(1);
+                self.notice = result.map_err(anyhow::Error::msg)?;
+                Ok(Task::none())
+            }
             Msg::Pdf(id, m) => self.pdf_msg(id, m),
             Msg::Loaded(data) => {
                 if let Some(r) = data.take() {
@@ -589,6 +735,10 @@ impl Shell {
                     Ok(Task::none())
                 }
             }
+            Msg::FirstSaved(id, revision, reply) => match reply.take() {
+                Some(result) => self.first_saved(id, revision, result),
+                None => Ok(Task::none()),
+            },
             Msg::Saved(data) => {
                 if let Some(c) = data.take() {
                     self.saved(c)
@@ -596,6 +746,7 @@ impl Shell {
                     Ok(Task::none())
                 }
             }
+            Msg::Center(a) => self.center_action(a),
             Msg::Search(q) => self.search(q),
             Msg::SearchRows(space, key, rows) => {
                 if self.db()?.workspace_id() != space {
@@ -621,11 +772,16 @@ impl Shell {
             }
             Msg::Confirm => self.accept_modal(),
             Msg::Cancel => {
+                self.center_state.reset_search();
+                self.interactions.reload_encoding = None;
+                self.interactions.modal_index = None;
+                self.interactions.menu = None;
+                self.interactions.close_queue.clear();
                 self.closing = false;
                 self.modal = None;
                 self.menu = false;
                 self.focus(self.writer_present())?;
-                Ok(Task::none())
+                Ok(iced::widget::operation::focus("wenlan-writing-surface"))
             }
             Msg::ChooseEncoding(enc) => {
                 if let Some(Modal::Encoding { chosen, .. }) = &mut self.modal {
@@ -645,9 +801,12 @@ impl Shell {
                 .window
                 .map(window::show_system_menu)
                 .unwrap_or_default()),
-            Msg::NewMenu => {
-                self.menu = !self.menu;
-                self.focus(false)?;
+            Msg::NewMenu | Msg::NewInFolderMenu => {
+                let in_folder = matches!(msg, Msg::NewInFolderMenu);
+                self.menu = !self.menu || self.menu_in_folder != in_folder;
+                self.menu_in_folder = in_folder;
+                self.interactions.modal_index = None;
+                self.focus(!self.menu && self.writer_present())?;
                 Ok(Task::none())
             }
             Msg::CopyFromSystem(id, text) => {
@@ -657,10 +816,28 @@ impl Shell {
                     Ok(Task::none())
                 }
             }
+            Msg::CancelPdfCopy(id) => {
+                if let Some(job) = self.pdf_exports.get(&id) {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(Task::none())
+            }
             Msg::PdfCopied(d) => {
-                self.external_busy = self.external_busy.saturating_sub(1);
                 if let Some((id, rev, close, s)) = d.take() {
-                    self.notice = s.map_err(anyhow::Error::msg)?;
+                    self.external_busy = self.external_busy.saturating_sub(1);
+                    self.pdf_exports.remove(&id);
+                    self.notice = match s {
+                        Ok(Some(message)) => message,
+                        Ok(None) => {
+                            self.closing = false;
+                            self.notice = "已取消 PDF 导出".into();
+                            return Ok(Task::none());
+                        }
+                        Err(error) => {
+                            self.closing = false;
+                            return Err(anyhow::Error::msg(error));
+                        }
+                    };
                     if close
                         && let Some(i) = self.index(id)
                         && self.tabs[i].revision() == rev

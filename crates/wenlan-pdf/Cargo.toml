@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Bounded local PDF reading, rendering, annotation and page assembly for WenLan"
 
 [dependencies]
+fontique = "=0.7.0"
 wenlan-model = { path = "../wenlan-model" }
 hayro = { version = "0.9.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 hayro-interpret = { version = "0.9.0", default-features = false }

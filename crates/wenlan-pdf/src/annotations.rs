@@ -8,8 +8,19 @@ use wenlan_model::drawing::Rgba;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Annotation {
-    Highlight { quads: Vec<Quad>, color: Rgba },
-    Note { rect: Rect, contents: String },
+    Highlight {
+        quads: Vec<Quad>,
+        color: Rgba,
+    },
+    TextLine {
+        quads: Vec<Quad>,
+        color: Rgba,
+        strike: bool,
+    },
+    Note {
+        rect: Rect,
+        contents: String,
+    },
 }
 
 fn charge(left: &mut usize, bytes: usize) -> io::Result<()> {
@@ -68,7 +79,7 @@ impl PdfDocument {
                 .and_then(|(_, o)| o.as_dict())
                 .map_err(invalid)?;
             match a.get(b"Subtype").and_then(Object::as_name) {
-                Ok(b"Highlight") => {
+                Ok(subtype @ (b"Highlight" | b"Underline" | b"StrikeOut")) => {
                     charge(&mut budget, size_of::<Annotation>())?;
                     let values = array(
                         d,
@@ -106,14 +117,20 @@ impl PdfDocument {
                         ),
                         _ => (1., 1., 0.),
                     };
-                    out.push(Annotation::Highlight {
-                        quads,
-                        color: Rgba {
-                            r: channel(r),
-                            g: channel(g),
-                            b: channel(b),
-                            a: channel(alpha.into()),
-                        },
+                    let color = Rgba {
+                        r: channel(r),
+                        g: channel(g),
+                        b: channel(b),
+                        a: channel(alpha.into()),
+                    };
+                    out.push(if subtype == b"Highlight" {
+                        Annotation::Highlight { quads, color }
+                    } else {
+                        Annotation::TextLine {
+                            quads,
+                            color,
+                            strike: subtype == b"StrikeOut",
+                        }
                     });
                 }
                 Ok(b"Text") => {
@@ -169,7 +186,7 @@ pub(crate) fn validate(a: &Annotation) -> io::Result<()> {
                 return Err(invalid("note size or position exceeds budget"));
             }
         }
-        Annotation::Highlight { quads, .. } => {
+        Annotation::Highlight { quads, .. } | Annotation::TextLine { quads, .. } => {
             if quads.is_empty() || quads.len() > 65536 {
                 return Err(invalid("invalid highlight quad count"));
             }
@@ -196,7 +213,7 @@ pub(crate) fn write(
     validate(annotation)?;
     let mut d = dictionary! {"Type"=>"Annot","P"=>page,"F"=>4};
     let (x, y, w, h, resources, content) = match annotation {
-        Annotation::Highlight { quads, color } => {
+        Annotation::Highlight { quads, color } | Annotation::TextLine { quads, color, .. } => {
             let mut x = f64::INFINITY;
             let mut y = f64::INFINITY;
             let mut right = f64::NEG_INFINITY;
@@ -211,6 +228,21 @@ pub(crate) fn write(
             let alpha = f64::from(color.a) / 255.;
             let mut content = format!("q /GS gs {:.6} {:.6} {:.6} rg\n", rgb[0], rgb[1], rgb[2]);
             for q in quads {
+                if let Annotation::TextLine { strike, .. } = annotation {
+                    let t = if *strike { 0.50 } else { 0.08 };
+                    let [a, b, c, d] = q.points;
+                    let point =
+                        |a: Point, b: Point| (a.x + (b.x - a.x) * t - x, a.y + (b.y - a.y) * t - y);
+                    let (x0, y0) = point(c, a);
+                    let (x1, y1) = point(d, b);
+                    writeln!(
+                        &mut content,
+                        "{:.6} {:.6} {:.6} RG 1 w {x0:.6} {y0:.6} m {x1:.6} {y1:.6} l S",
+                        rgb[0], rgb[1], rgb[2]
+                    )
+                    .expect("String writer");
+                    continue;
+                }
                 for (i, id) in [0, 1, 3, 2].iter().enumerate() {
                     let p = q.points[*id];
                     writeln!(
@@ -225,7 +257,14 @@ pub(crate) fn write(
                 content.push_str("h f\n");
             }
             content.push_str("Q\n");
-            d.set("Subtype", "Highlight");
+            d.set(
+                "Subtype",
+                match annotation {
+                    Annotation::TextLine { strike: true, .. } => "StrikeOut",
+                    Annotation::TextLine { strike: false, .. } => "Underline",
+                    _ => "Highlight",
+                },
+            );
             d.set("C", numbers(rgb));
             d.set("CA", alpha);
             d.set(

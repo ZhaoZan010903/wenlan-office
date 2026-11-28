@@ -138,12 +138,29 @@ fn color(stack: &ScopeStack) -> ColorToken {
     for s in stack.as_slice().iter().rev() {
         let s = s.build_string();
         let root = s.split('.').next().unwrap_or_default();
+        if s.contains("macro") || s.contains("attribute") {
+            return ColorToken::SyntaxMacro;
+        }
+        if s.starts_with("entity.name.function")
+            || s.starts_with("support.function")
+            || s.starts_with("variable.function")
+        {
+            return ColorToken::SyntaxFunction;
+        }
+        if s.starts_with("entity.name.type")
+            || s.starts_with("support.type")
+            || s.starts_with("support.class")
+            || s.starts_with("storage.type.numeric")
+            || s.starts_with("storage.type.primitive")
+        {
+            return ColorToken::SyntaxType;
+        }
         match root {
-            "keyword" | "storage" => return ColorToken::FileMarkdown,
-            "string" => return ColorToken::FileExcel,
-            "comment" => return ColorToken::ImportantText,
-            "constant" => return ColorToken::FilePpt,
-            "entity" | "support" => return ColorToken::Primary,
+            "keyword" | "storage" => return ColorToken::SyntaxKeyword,
+            "string" => return ColorToken::SyntaxString,
+            "comment" => return ColorToken::SyntaxComment,
+            "constant" => return ColorToken::SyntaxNumber,
+            "entity" | "support" => return ColorToken::SyntaxType,
             "invalid" => return ColorToken::Danger,
             _ => {}
         }
@@ -208,7 +225,44 @@ impl Cache {
             let mut start = 0;
             let mut emit = |from: usize, to: usize, stack: &ScopeStack| {
                 if from < to {
-                    let color = color(stack);
+                    let mut color = color(stack);
+                    if lang == "rust"
+                        && color == ColorToken::SyntaxKeyword
+                        && matches!(
+                            &line[from..to],
+                            "usize"
+                                | "isize"
+                                | "u8"
+                                | "u16"
+                                | "u32"
+                                | "u64"
+                                | "u128"
+                                | "i8"
+                                | "i16"
+                                | "i32"
+                                | "i64"
+                                | "i128"
+                                | "f32"
+                                | "f64"
+                                | "bool"
+                                | "char"
+                                | "str"
+                        )
+                    {
+                        color = ColorToken::SyntaxType;
+                    }
+                    if lang == "rust"
+                        && matches!(color, ColorToken::Text | ColorToken::SyntaxKeyword)
+                    {
+                        let trimmed = line.trim_start();
+                        if (trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+                            && trimmed
+                                .find(']')
+                                .is_some_and(|end| to <= line.len() - trimmed.len() + end + 1)
+                        {
+                            color = ColorToken::SyntaxMacro;
+                        }
+                    }
                     if let Some(previous) = out.last_mut()
                         && previous.range.end == from
                         && previous.color == color

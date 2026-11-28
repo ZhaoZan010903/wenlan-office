@@ -1,5 +1,7 @@
 mod center;
+mod file_list;
 use wenlan_app::ui::Icon;
+use wenlan_app::ui::floating_scroll;
 mod editors;
 use super::*;
 pub(super) use editors::EditorMenu;
@@ -43,6 +45,7 @@ impl Shell {
     fn icon_for_tab(&self, tab: &Tab) -> Icon {
         match &tab.origin {
             Origin::Disk(binding) => Icon::file(binding.file.format),
+            Origin::Untitled { format, .. } => Icon::file(*format),
             Origin::Note { .. } => Icon::Document,
             Origin::Home => Icon::Logo,
         }
@@ -50,12 +53,36 @@ impl Shell {
     fn titlebar(&self) -> E<'_> {
         use platform::{CAPTION_BUTTON_WIDTH, CAPTION_HEIGHT, CaptionButton};
         let caption = platform::caption_state();
-        let brand = button(container(Icon::Logo.view(24.)).center_x(56).center_y(36))
-            .on_press(Msg::Act(Act::Nav(Nav::Home)))
-            .padding(0)
-            .style(button::text);
-        let mut tabs = Row::new().spacing(2).align_y(Alignment::Center);
-        for tab in &self.tabs {
+        let brand = button(
+            container(Icon::Logo.view(24.))
+                .center_x(56)
+                .center_y(CAPTION_HEIGHT),
+        )
+        .on_press(Msg::Act(Act::Nav(Nav::Home)))
+        .padding(0)
+        .style(button::text);
+        let ink = self
+            .desktop
+            .focus_color(self.ui.color(T::SecondaryText), self.ui.color(T::Text));
+        let background = self
+            .desktop
+            .focus_color(self.ui.color(T::Sidebar), self.ui.color(T::AppShell));
+        let mut tabs = Row::new()
+            .spacing(desktop::TAB_GAP)
+            .align_y(Alignment::Center);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let gap = self.desktop.closed_gap(index);
+            if gap > 0.5 {
+                tabs = tabs.push(Space::new().width(gap));
+            }
+            let open = self.desktop.tab_progress(tab.id);
+            let width = if tab.id == 0 {
+                desktop::HOME_TAB_WIDTH
+            } else {
+                self.desktop
+                    .locked_width
+                    .unwrap_or_else(|| Self::normal_tab_width(self.width, self.tabs.len()))
+            };
             let selected = tab.id == self.active;
             let mut title = Row::new().spacing(5).align_y(Alignment::Center);
             if tab.id == 0 {
@@ -63,13 +90,20 @@ impl Shell {
             } else {
                 title = title.push(self.icon_for_tab(tab).view(16.));
             }
-            title = title.push(self.ui.label(
-                shorten(&tab.title, if self.width < 900. { 11 } else { 23 }),
-                12.,
-                T::Text,
-            ));
+            let text_width = width
+                - 38.
+                - if tab.id == 0 { 0. } else { 20. }
+                - if tab.disk_dirty() { 14. } else { 0. };
+            let label = self
+                .ui
+                .label(tab_label(&tab.title, text_width), 12., T::Text)
+                .color(ink)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .height(18)
+                .align_y(Alignment::Center);
+            title = title.push(container(label).width(Fill).clip(true));
             if tab.disk_dirty() {
-                title = title.push(self.ui.label("•", 13., tab.token()));
+                title = title.push(self.ui.label("•", 13., T::Warning));
             }
             let activate = if tab.id == 0 {
                 Msg::Act(Act::Nav(Nav::Home))
@@ -78,6 +112,7 @@ impl Shell {
             };
             let mut contents = row![
                 button(title)
+                    .width(Fill)
                     .on_press(activate)
                     .style(button::text)
                     .padding([4, 8])
@@ -85,21 +120,48 @@ impl Shell {
             .align_y(Alignment::Center);
             if tab.id != 0 {
                 contents = contents.push(
-                    self.ui
-                        .action("×", Msg::Close(tab.id), Button::Plain)
-                        .padding([0, 4]),
+                    self.smart_tip(
+                        self.ui
+                            .action("×", Msg::Close(tab.id), Button::Plain)
+                            .padding([0, 4]),
+                        "关闭标签",
+                        "Ctrl+W",
+                    ),
                 );
             }
-            tabs = tabs.push(self.panel(
-                contents,
-                if selected { T::Paper } else { T::AppShell },
-                selected.then_some(T::Border),
-                4.,
-                false,
-            ));
+            let face = self
+                .panel(
+                    contents,
+                    if selected { T::Paper } else { T::AppShell },
+                    selected.then_some(T::Border),
+                    4.,
+                    false,
+                )
+                .width((width * open).max(1.))
+                .clip(true);
+            tabs = tabs.push(
+                widget::mouse_area(self.entrance(face.into(), open, T::AppShell)).on_right_press(
+                    Msg::Context(context::Event::Open(context::Target::Tab(tab.id))),
+                ),
+            );
         }
-        let strip = scrollable(tabs)
-            .direction(widget::scrollable::Direction::Horizontal(Default::default()));
+        let gap = self.desktop.closed_gap(self.tabs.len());
+        if gap > 0.5 {
+            tabs = tabs.push(Space::new().width(gap));
+        }
+        let strip = floating_scroll(container(tabs).center_y(CAPTION_HEIGHT))
+            .id(desktop::TAB_STRIP)
+            .on_scroll(|viewport| {
+                Msg::Desktop(desktop::Interaction::TabScrolled(
+                    viewport.absolute_offset().x,
+                ))
+            })
+            .height(CAPTION_HEIGHT)
+            .direction(widget::scrollable::Direction::Horizontal(
+                widget::scrollable::Scrollbar::new()
+                    .width(3)
+                    .scroller_width(3),
+            ));
         let controls = [
             (CaptionButton::Minimize, '\u{E921}', Msg::Minimize),
             (
@@ -114,20 +176,35 @@ impl Shell {
             (CaptionButton::Close, '\u{E8BB}', Msg::Exit),
         ];
         let mut bar = row![
-            brand,
-            container(strip).max_width((self.width - 340.).max(140.)),
-            self.ui.action("+", Msg::NewMenu, Button::Plain),
-            widget::mouse_area(Space::new().width(Fill).height(35))
+            self.smart_tip(brand, "返回首页", ""),
+            widget::mouse_area(
+                container(strip)
+                    .max_width(self.tab_strip_width())
+                    .height(CAPTION_HEIGHT)
+                    .clip(true)
+            )
+            .on_enter(Msg::Desktop(desktop::Interaction::TabStrip(true)))
+            .on_exit(Msg::Desktop(desktop::Interaction::TabStrip(false))),
+            self.smart_tip(
+                self.ui.action("+", Msg::NewMenu, Button::Plain),
+                "新建文档",
+                "Ctrl+N"
+            ),
+            widget::mouse_area(Space::new().width(Fill).height(CAPTION_HEIGHT))
                 .on_press(Msg::Drag)
                 .on_double_click(Msg::Maximize)
                 .on_right_release(Msg::SystemMenu),
-            self.ui
-                .action(
-                    "搜索  Ctrl+K",
-                    Msg::Command(Command::Search),
-                    Button::Outline
-                )
-                .padding([2, 8])
+            self.smart_tip(
+                self.ui
+                    .action(
+                        "搜索文档或正文  Ctrl+K",
+                        Msg::Command(Command::Search),
+                        Button::Outline
+                    )
+                    .padding([2, 8]),
+                "搜索文档或正文",
+                "Ctrl+K"
+            )
         ]
         .align_y(Alignment::Center);
         for (role, glyph, msg) in controls {
@@ -166,7 +243,11 @@ impl Shell {
                 .on_press(msg),
             );
         }
-        self.panel(bar, T::AppShell, None, 0., false)
+        container(bar)
+            .style(move |_| container::Style {
+                background: Some(background.into()),
+                ..Default::default()
+            })
             .width(Fill)
             .height(CAPTION_HEIGHT)
             .into()
@@ -203,12 +284,6 @@ impl Shell {
                 Nav::Recent,
                 matches!(self.nav, Nav::Recent | Nav::Folder)
             ),
-            channel(
-                "澜阁",
-                '\u{E8F1}',
-                Nav::Tree,
-                matches!(self.nav, Nav::Tree | Nav::Favorites)
-            ),
             Space::new().height(Fill),
             channel(
                 "备份",
@@ -221,10 +296,24 @@ impl Shell {
         .padding([8, 4])
         .spacing(4)
         .height(Fill);
-        self.panel(rail, T::Sidebar, None, 0., false)
+        let mark = self.ui.panel(T::Primary, None, 1.5, false);
+        let stripe = container(Space::new().width(3).height(24)).style(move |_| mark);
+        let marker = column![
+            Space::new().height(self.desktop.indicator_y().max(0.)),
+            stripe
+        ];
+        self.panel(widget::stack![rail, marker], T::Sidebar, None, 0., false)
             .width(56)
             .height(Fill)
             .into()
+    }
+    fn key_focus_item<'a>(&self, pos: usize, element: E<'a>) -> E<'a> {
+        if self.interactions.modal_index == Some(pos) {
+            self.panel(element, T::Selected, Some(T::Focus), 4., false)
+                .into()
+        } else {
+            element
+        }
     }
     fn named<'a>(&self, icon: Icon, title: impl Into<String>, msg: Msg, size: f32) -> E<'a> {
         button(
@@ -240,12 +329,27 @@ impl Shell {
     pub(super) fn view(&self) -> E<'_> {
         let home = matches!(self.tab().body, Body::Home);
         let mut body = Row::new().height(Fill);
-        if home {
-            body = body.push(self.sidebar())
+        let rail_width = self.desktop.rail_width();
+        if rail_width > 0.5 {
+            body = body.push(
+                container(self.sidebar())
+                    .width(rail_width)
+                    .clip(true)
+                    .height(Fill),
+            );
         }
-        body = body.push(self.editor());
+        let editor = self.editor();
+        body = body.push(if home {
+            editor
+        } else {
+            widget::mouse_area(editor)
+                .on_right_press(Msg::Context(context::Event::Open(context::Target::Editor(
+                    self.active,
+                ))))
+                .into()
+        });
         let mut area = column![self.titlebar(), self.ui.rule()];
-        if (!home && !self.collapsed) || self.ribbon.is_some() {
+        if !home || self.ribbon.is_some() {
             area = area.push(self.topbar()).push(self.ui.rule())
         }
         area = area.push(body);
@@ -256,6 +360,49 @@ impl Shell {
             .panel(area, T::AppShell, None, 0., false)
             .width(Fill)
             .height(Fill);
+        let base: E<'_> = if let Some(toast) = &self.interactions.toast {
+            let text = match toast {
+                context::Toast::Recycle(_) => "已移入回收站",
+                context::Toast::Lines(..) => "已处理选中的行",
+            };
+            let toast = self.panel(
+                row![
+                    self.ui.label(text, 13., T::Text),
+                    self.ui.action(
+                        "撤销",
+                        Msg::Context(context::Event::ToastUndo),
+                        Button::Plain
+                    )
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([4, 10]),
+                T::Popover,
+                Some(T::Border),
+                6.,
+                true,
+            );
+            widget::stack![
+                base,
+                container(widget::opaque(self.popover(toast.into())))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .width(Fill)
+                    .height(Fill)
+                    .padding(30)
+            ]
+            .into()
+        } else {
+            base.into()
+        };
+        if let Some(menu) = &self.interactions.menu {
+            return widget::stack![context::inert(base), self.context_layer(menu)].into();
+        }
+        let base: E<'_> = if self.desktop.dropped {
+            widget::stack![base, self.drop_overlay()].into()
+        } else {
+            base.into()
+        };
         let modal = if let Some(m) = &self.modal {
             Some(self.dialog(m))
         } else if self.menu {
@@ -274,9 +421,11 @@ impl Shell {
                 })
                 .on_press(Msg::Cancel);
             widget::stack![
-                base,
+                context::inert(base),
                 bg,
-                container(widget::opaque(m)).center_x(Fill).center_y(Fill)
+                container(widget::opaque(self.popover(m)))
+                    .center_x(Fill)
+                    .center_y(Fill)
             ]
             .into()
         } else {
@@ -289,46 +438,53 @@ impl Shell {
             row![
                 self.ui.heading("新建文档", 18.),
                 Space::new().width(Fill),
-                self.ui.action("×", Msg::Cancel, Button::Plain)
+                self.key_focus_item(
+                    self.file_cards(self.menu_in_folder).len(),
+                    self.ui.action("×", Msg::Cancel, Button::Plain).into()
+                )
             ]
             .align_y(Alignment::Center),
-            self.cards(&self.file_cards(), width - 32.),
-            self.ui.heading("澜阁创作", 16.),
-            self.cards(&self.creation_cards(), width - 32.)
+            self.cards(&self.file_cards(self.menu_in_folder), width - 32.)
         ]
         .spacing(12)
         .padding(16);
-        self.panel(scrollable(content), T::Popover, Some(T::Border), 6., true)
-            .width(width)
-            .max_height(self.height - 30.)
-            .into()
+        self.panel(
+            floating_scroll(content),
+            T::Popover,
+            Some(T::Border),
+            6.,
+            true,
+        )
+        .width(width)
+        .max_height(self.height - 30.)
+        .into()
     }
     fn dialog(&self, m: &Modal) -> E<'_> {
         let mut c = Column::new().spacing(11);
         match m {
-            Modal::FileMenu(relative, directory) => {
-                let path = Path::new(relative);
-                let icon: E<'_> = if *directory {
-                    self.glyph('\u{E8B7}', 20., T::Primary).into()
-                } else {
-                    Icon::path(path).view(22.)
-                };
-                c = c.push(
-                    row![
-                        icon,
-                        self.ui
-                            .heading(path.file_name().unwrap_or_default().to_string_lossy(), 18.)
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(8),
-                );
-                for (label, action) in [
-                    ("重命名", Act::Form(Form::RenameFile(relative.clone()))),
-                    ("移动", Act::Form(Form::MoveFile(relative.clone()))),
-                    ("移到回收站", Act::Recycle(relative.clone())),
+            Modal::Shortcuts => {
+                c = c.push(self.ui.heading("快捷键速查", 20.));
+                let mut list = Column::new().spacing(3);
+                for (scope, title) in [
+                    (commands::Scope::Global, "通用"),
+                    (commands::Scope::Files, "文件"),
+                    (commands::Scope::Markdown, "Markdown"),
+                    (commands::Scope::Text, "TXT"),
+                    (commands::Scope::Pdf, "PDF"),
                 ] {
-                    c = c.push(self.chip(label, Msg::Act(action), false));
+                    list = list.push(self.ui.heading(title, 15.));
+                    for b in commands::BINDINGS.iter().filter(|b| b.0 == scope) {
+                        list = list.push(
+                            row![
+                                self.ui.label(b.2, 13., T::Text),
+                                Space::new().width(Fill),
+                                self.ui.label(b.1, 12., T::SecondaryText)
+                            ]
+                            .padding([2, 5]),
+                        );
+                    }
                 }
+                c = c.push(floating_scroll(list).height((self.height - 195.).clamp(100., 430.)));
             }
             Modal::PageMenu(id) => {
                 if let Some(p) = self.pages.iter().find(|p| p.id == *id) {
@@ -362,32 +518,52 @@ impl Shell {
                         .padding(9),
                 );
                 let mut hits = Column::new().spacing(5);
+                let mut focus_pos = 0;
+                let mut focus_row = |element| {
+                    focus_pos += 1;
+                    self.key_focus_item(focus_pos, element)
+                };
                 for r in rows.iter().take(60) {
                     let icon = self
                         .pages
                         .iter()
                         .find(|p| p.id == r.doc)
                         .map_or(Icon::Document, |p| Icon::manuscript(&p.kind));
-                    hits = hits.push(self.named(
+                    hits = hits.push(focus_row(self.named(
                         icon,
                         format!("{}   ·   {}", r.title, shorten(&r.snippet, 32)),
                         Msg::SearchHit(r.doc, r.start_byte as usize),
                         21.,
-                    ));
+                    )));
+                }
+                for hit in &self.center_state.hits {
+                    let path = hit.name_path();
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    hits = hits.push(focus_row(self.named(
+                        Icon::path(path),
+                        hit.found.as_ref().map_or_else(
+                            || name.to_string(),
+                            |found| format!("{name}   ·   {}", shorten(&found.excerpt, 46)),
+                        ),
+                        Msg::Center(crate::shell::center::Action::Go(hit.clone())),
+                        22.,
+                    )));
                 }
                 let disks = self.matching_files(query);
                 for file in &disks {
-                    hits = hits.push(self.named(
+                    hits = hits.push(focus_row(self.named(
                         Icon::path(&file.path),
                         file.path.file_name().unwrap_or_default().to_string_lossy(),
                         Msg::Act(Act::Open(file.path.clone())),
                         21.,
-                    ));
+                    )));
                 }
-                if rows.is_empty() && disks.is_empty() {
+                if rows.is_empty() && disks.is_empty() && self.center_state.hits.is_empty() {
                     hits = hits.push(self.ui.label(
                         if query.is_empty() {
-                            "输入文件名、文稿标题或正文"
+                            "输入文件名或正文"
+                        } else if self.center_state.searching {
+                            "正在查找…"
                         } else {
                             "没有匹配的文稿"
                         },
@@ -395,7 +571,7 @@ impl Shell {
                         T::SecondaryText,
                     ))
                 }
-                c = c.push(scrollable(hits).height(225));
+                c = c.push(floating_scroll(hits).height(225));
             }
             Modal::Form { form, value } => {
                 let title = match form {
@@ -403,7 +579,6 @@ impl Shell {
                     Form::NewPage(kind) => manuscript_label(kind),
                     Form::NewNote(_) => "新建电子文档",
                     Form::RenameNote(_) | Form::RenameFile(_) => "重命名",
-                    Form::MoveFile(_) => "移动到文件夹",
                     Form::MoveNote(_) => "选择目标父页面",
                     Form::NewFolder => "新建文件夹",
                     Form::NewInFolder(_) => "新建文件",
@@ -411,7 +586,7 @@ impl Shell {
                 c = c.push(self.ui.heading(title, 20.));
                 if let Form::MoveNote(id) = form {
                     let mut items = Column::new().push(self.chip(
-                        "澜阁顶层",
+                        "文稿根目录",
                         Msg::FormText(String::new()),
                         value.is_empty(),
                     ));
@@ -433,30 +608,23 @@ impl Shell {
                             ))
                         }
                     }
-                    c = c.push(scrollable(items).height(210))
+                    c = c.push(floating_scroll(items).height(210))
                 } else {
                     c = c.push(
-                        text_input(
-                            if matches!(form, Form::MoveFile(_)) {
-                                "目标目录相对路径，留空为根目录"
-                            } else {
-                                "名称"
-                            },
-                            value,
-                        )
-                        .id("wenlan-modal-input")
-                        .on_input(Msg::FormText)
-                        .on_submit(Msg::Confirm)
-                        .padding(8),
+                        text_input("名称", value)
+                            .id("wenlan-modal-input")
+                            .on_input(Msg::FormText)
+                            .on_submit(Msg::Confirm)
+                            .padding(8),
                     )
                 }
             }
             Modal::Confirm { title, detail, .. } | Modal::Info { title, detail } => {
-                c = c.push(self.ui.heading(title, 20.)).push(self.ui.label(
-                    detail,
-                    14.,
-                    T::ImportantText,
-                ))
+                let detail = self.ui.label(detail, 14., T::ImportantText);
+                c = c.push(self.ui.heading(title, 20.)).push(
+                    container(floating_scroll(detail).height(Length::Shrink))
+                        .max_height((self.height - 160.).max(70.)),
+                );
             }
             Modal::Encoding {
                 path,
@@ -471,11 +639,14 @@ impl Shell {
                             .label(path.display().to_string(), 12., T::SecondaryText),
                     );
                 let mut opts = Row::new().spacing(6);
-                for enc in choices {
-                    opts = opts.push(self.chip(
-                        writing::encoding_name(*enc),
-                        Msg::ChooseEncoding(*enc),
-                        enc == chosen,
+                for (i, enc) in choices.iter().enumerate() {
+                    opts = opts.push(self.key_focus_item(
+                        i,
+                        self.chip(
+                            writing::encoding_name(*enc),
+                            Msg::ChooseEncoding(*enc),
+                            enc == chosen,
+                        ),
                     ))
                 }
                 c = c.push(opts).push(
@@ -499,39 +670,67 @@ impl Shell {
                 );
             }
         }
-        let save_failure = matches!(
-            m,
-            Modal::Confirm {
-                action: Confirm::SaveCopy(_),
-                ..
+        let choices = self.modal_actions(m);
+        let offset = match m {
+            Modal::Form { .. } => 1,
+            Modal::Search { query, rows } => {
+                1 + rows.len().min(60)
+                    + self.center_state.hits.len()
+                    + self.matching_files(query).len()
             }
-        );
-        c = c.push(
-            row![
-                Space::new().width(Fill),
-                self.ui.action(
-                    if save_failure { "关闭" } else { "取消" },
-                    Msg::Cancel,
-                    Button::Outline
-                ),
-                self.ui.action(
-                    if save_failure {
-                        "另存为…"
-                    } else {
-                        "确定"
-                    },
-                    Msg::Confirm,
-                    Button::Primary
-                )
-            ]
-            .spacing(7),
-        );
+            Modal::Encoding { choices, .. } => choices.len(),
+            _ => 0,
+        };
+        let mut buttons = Row::new().spacing(6).push(Space::new().width(Fill));
+        for (i, (label, msg)) in choices.into_iter().enumerate() {
+            buttons = buttons.push(
+                self.ui
+                    .action(
+                        label,
+                        msg,
+                        if self.interactions.modal_index == Some(offset + i) {
+                            Button::Active
+                        } else if i == 0 {
+                            Button::Primary
+                        } else {
+                            Button::Outline
+                        },
+                    )
+                    .padding([6, 9]),
+            );
+        }
+        c = c.push(buttons);
         self.panel(c.padding(20), T::Popover, Some(T::Border), 8., true)
             .width(self.width.min(530.) - 24.)
             .into()
     }
 }
 
+fn tab_label(name: &str, width: f32) -> String {
+    // The 12-DIP UI font has full-width CJK glyphs and narrower Latin filename characters.
+    let advance = |c: char| {
+        if c.is_ascii() {
+            if c.is_ascii_uppercase() { 8.5 } else { 7. }
+        } else {
+            12.
+        }
+    };
+    let name = name.replace(['\n', '\r'], " ");
+    if name.chars().map(advance).sum::<f32>() <= width {
+        return name;
+    }
+    let mut remaining = (width - 12.).max(0.);
+    let mut result = String::new();
+    for c in name.chars() {
+        if remaining < advance(c) {
+            break;
+        }
+        result.push(c);
+        remaining -= advance(c);
+    }
+    result.push('…');
+    result
+}
 fn shorten(s: &str, budget: usize) -> String {
     let mut chars = s.chars();
     let mut result: String = chars.by_ref().take(budget).collect();

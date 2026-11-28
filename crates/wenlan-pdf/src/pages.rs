@@ -7,7 +7,7 @@ use crate::{
     annotations::{self, Annotation},
     cancelled, invalid,
 };
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId, dictionary};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -17,6 +17,24 @@ use std::{
 };
 use wenlan_model::drawing::Rgba;
 use wenlan_model::id::FileId;
+
+pub fn blank_page(width: f64, height: f64) -> io::Result<Vec<u8>> {
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return Err(invalid("invalid blank page dimensions"));
+    }
+    let mut doc = Document::with_version("1.7");
+    let pages = doc.new_object_id();
+    let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),width.into(),height.into()],"Resources"=>Dictionary::new()});
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}.into(),
+    );
+    let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes)?;
+    Ok(bytes)
+}
 
 /// Provenance at a zero-based output ordinal. Source ordinals refer to the
 /// immutable source revision even after further edits to the selection.
@@ -246,6 +264,25 @@ impl<'a> PageEdits<'a> {
             },
         )
     }
+    pub fn add_text_line(
+        &mut self,
+        page: usize,
+        quads: &[Quad],
+        color: Rgba,
+        strike: bool,
+    ) -> io::Result<()> {
+        if quads.len() > 65536 {
+            return Err(invalid("too many annotation quads"));
+        }
+        self.add(
+            page,
+            Annotation::TextLine {
+                quads: quads.to_vec(),
+                color,
+                strike,
+            },
+        )
+    }
     pub fn add_note(&mut self, page: usize, point: Point, contents: &str) -> io::Result<()> {
         if contents.len() > 1 << 20 {
             return Err(invalid("note exceeds PDF budget"));
@@ -275,7 +312,9 @@ impl<'a> PageEdits<'a> {
         // Include the appearance stream and serialized coordinates in the edit budget.
         let bytes = match &item {
             Annotation::Note { contents, .. } => 512 + contents.len() * 4,
-            Annotation::Highlight { quads, .. } => 512 + quads.len() * 256,
+            Annotation::Highlight { quads, .. } | Annotation::TextLine { quads, .. } => {
+                512 + quads.len() * 256
+            }
         };
         let total = self
             .annotation_bytes
@@ -292,6 +331,7 @@ impl<'a> PageEdits<'a> {
         policy: SignaturePolicy,
         cancel: &AtomicBool,
         writer: &mut impl Write,
+        progress: &mut dyn FnMut(usize, usize),
     ) -> io::Result<EditReceipt> {
         cancelled(cancel)?;
         if self.sources.iter().any(|s| s.is_signed())
@@ -302,15 +342,16 @@ impl<'a> PageEdits<'a> {
                 "signed PDF requires explicit signature invalidation in a new copy",
             ));
         }
-        let mut doc = assemble::build(self, cancel)?;
+        let mut doc = assemble::build(self, cancel, progress)?;
         let mut limited = BoundedOutput {
             inner: writer,
             left: self.sources[0].limits.max_input_bytes,
             cancel,
             hash: Sha256::new(),
         };
-        doc.save_to(&mut limited)?;
+        let encoded = doc.save_to(&mut limited);
         cancelled(cancel)?;
+        encoded?;
         Ok(EditReceipt {
             revision: limited.hash.finalize().into(),
             origins: self.origins().collect(),
@@ -325,16 +366,27 @@ impl<'a> PageEdits<'a> {
         policy: SignaturePolicy,
         cancel: &AtomicBool,
     ) -> io::Result<EditReceipt> {
+        self.save_copy_with_progress(destination, policy, cancel, &mut |_, _| {})
+    }
+    /// Reports completed output pages and a final publication step. Callbacks can also request cancellation.
+    pub fn save_copy_with_progress(
+        &self,
+        destination: impl AsRef<Path>,
+        policy: SignaturePolicy,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> io::Result<EditReceipt> {
         let path = destination.as_ref();
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        let receipt = self.render(policy, cancel, temp.as_file_mut())?;
+        let receipt = self.render(policy, cancel, temp.as_file_mut(), progress)?;
         temp.as_file().sync_all()?;
         cancelled(cancel)?;
         temp.persist_noclobber(path).map_err(|e| e.error)?;
+        progress(self.len() + 1, self.len() + 1);
         Ok(receipt)
     }
     /// Serialize a single-source edit into storage's write-intent staging sink.
@@ -352,7 +404,7 @@ impl<'a> PageEdits<'a> {
             return Err(invalid("stale source PDF revision"));
         }
         let mut file = tempfile::tempfile()?;
-        let receipt = self.render(SignaturePolicy::Preserve, cancel, &mut file)?;
+        let receipt = self.render(SignaturePolicy::Preserve, cancel, &mut file, &mut |_, _| {})?;
         file.rewind()?;
         let mut buffer = [0u8; 32 * 1024];
         loop {
@@ -374,7 +426,11 @@ struct BoundedOutput<'a, W> {
 }
 impl<W: Write> Write for BoundedOutput<'_, W> {
     fn write(&mut self, v: &[u8]) -> io::Result<usize> {
-        cancelled(self.cancel)?;
+        // std::io::Write::write_all retries Interrupted indefinitely. Stop the
+        // serializer with a terminal error; render translates our flag back to Interrupted.
+        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("PDF serialization cancelled"));
+        }
         if v.len() > self.left {
             return Err(invalid("serialized PDF exceeds output budget"));
         }
@@ -399,4 +455,26 @@ fn arr<'a>(d: &'a Document, o: &'a Object) -> io::Result<&'a Vec<Object>> {
 }
 fn ref_id(o: &Object) -> io::Result<ObjectId> {
     o.as_reference().map_err(invalid)
+}
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[test]
+    fn cancelled_serialization_does_not_ask_write_all_to_retry() {
+        let cancel = AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        let mut writer = BoundedOutput {
+            inner: &mut bytes,
+            left: 100,
+            cancel: &cancel,
+            hash: Sha256::new(),
+        };
+        writer.write_all(b"prefix").unwrap();
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert_ne!(
+            writer.write(b"tail").unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(bytes, b"prefix");
+    }
 }

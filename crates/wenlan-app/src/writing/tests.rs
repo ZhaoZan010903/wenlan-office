@@ -4,6 +4,62 @@ use std::io::{Cursor, SeekFrom};
 use tempfile::{tempdir, tempfile};
 
 type Test = anyhow::Result<()>;
+
+#[test]
+fn markdown_format_shortcuts_combine_toggle_clear_and_undo_unicode() -> Test {
+    let mut writing = Writing::markdown("前中文后".into())?;
+    writing.select("前".len(), "前中文".len())?;
+    for (mark, expected) in [
+        ("**", "前**中文**后"),
+        ("*", "前***中文***后"),
+        ("<u>", "前***<u>中文</u>***后"),
+        ("*", "前**<u>中文</u>**后"),
+        ("**", "前<u>中文</u>后"),
+        ("<u>", "前中文后"),
+    ] {
+        writing.update(WritingMsg::Mark(mark))?;
+        assert_eq!(writing.source(), Some(expected));
+        assert_eq!(writing.slice(writing.selected())?, "中文");
+    }
+    writing.update(WritingMsg::Mark("<u>"))?;
+    writing.update(WritingMsg::ClearFormat)?;
+    assert_eq!(writing.source(), Some("前中文后"));
+    writing.update(WritingMsg::Undo)?;
+    assert_eq!(writing.source(), Some("前<u>中文</u>后"));
+    Ok(())
+}
+
+#[test]
+fn markdown_clipboard_roundtrips_source_plain_text_and_html_separately() -> Test {
+    let selection = "**中文🖋** 与 [链接](https://example.com)";
+    let mut writing = Writing::markdown(format!("前缀{selection}后缀"))?;
+    writing.select("前缀".len(), "前缀".len() + selection.len())?;
+    let Effect::CopyRich {
+        source,
+        plain,
+        html,
+    } = writing.update(WritingMsg::CopyHtml)?
+    else {
+        anyhow::bail!("missing rich selection")
+    };
+    assert_eq!(source, selection);
+    assert_eq!(plain, "中文🖋 与 链接");
+    assert!(
+        html.contains("<strong>中文🖋</strong>")
+            && html.contains("<a href=\"https://example.com\">链接</a>")
+    );
+    let mut other = Writing::markdown(String::new())?;
+    other.update(WritingMsg::Paste(source.clone()))?;
+    assert_eq!(other.source(), Some(selection));
+    other.update(WritingMsg::Undo)?;
+    other.update(WritingMsg::PastePlain(source))?;
+    assert_eq!(other.source(), Some(plain.as_str()));
+    other.update(WritingMsg::Undo)?;
+    let lines = "  第一句\r\n\r\n  第二句\r\n";
+    other.update(WritingMsg::PastePlain(lines.into()))?;
+    assert_eq!(other.source(), Some(lines));
+    Ok(())
+}
 fn finish(w: &mut Writing, effect: Effect) -> Test {
     let Effect::Task(task) = effect else {
         anyhow::bail!("expected an editor job")
@@ -19,6 +75,113 @@ fn finish(w: &mut Writing, effect: Effect) -> Test {
     assert_eq!(messages, 1);
     Ok(())
 }
+#[test]
+fn focus_fades_each_visible_block_and_hover_retargets_without_jumping() -> Test {
+    use crate::ui::motion::{self, DURATION};
+    let mut w = Writing::markdown("开头\n\n另一段落\n".into())?;
+    w.motion_enabled = true;
+    w.frame(740., 400., &theme())?;
+    let block = w.block_regions.last().unwrap().1;
+    w.update(WritingMsg::Focus)?;
+    w.frame(740., 400., &theme())?;
+    let at = w.last_animation;
+    let tween = w.focus_opacity[&block];
+    assert_eq!(tween.at(at), 1.);
+    let halfway = at + DURATION / 2;
+    assert!((tween.at(halfway) - (1. - 0.75 * motion::ease(0.5))).abs() < 0.001);
+    assert_eq!(tween.at(at + DURATION), 0.25);
+    let range = &w.block_regions.iter().find(|(_, i)| *i == block).unwrap().0;
+    assert!(w.hover_fence(120., ((range.start + range.end) / 2.) as f32));
+    w.frame(740., 400., &theme())?;
+    let now = w.last_animation;
+    assert!((w.focus_opacity[&block].at(now) - tween.at(now)).abs() < 0.001);
+    assert!((w.focus_opacity[&block].at(now + DURATION) - 0.80).abs() < 0.001);
+    w.motion_enabled = false;
+    w.update(WritingMsg::Focus)?;
+    w.frame(740., 400., &theme())?;
+    assert_eq!(w.focus_opacity[&block].at(w.last_animation), 1.);
+    assert_eq!(w.animation_remaining_ms(), 0);
+    Ok(())
+}
+
+#[test]
+fn ribbon_styles_language_and_theme_preserve_source_and_hit_offsets() -> Test {
+    use wenlan_model::drawing::ColorToken as T;
+    let mut w = Writing::markdown(
+        "序😀\n\n~~~rs\npub fn patch(n: usize) { debug!(\"{}\", 4); } // note\n~~~\n".into(),
+    )?;
+    w.jump_hit_utf16(1..3)?;
+    assert_eq!(w.slice(w.selected())?, "😀");
+    w.update(WritingMsg::InsertBlock(markdown::InsertBlock::Heading(2)))?;
+    assert!(w.source().unwrap().starts_with("## 序😀"));
+    w.update(WritingMsg::Undo)?;
+    w.jump_source_byte(w.source().unwrap().find("pub fn").unwrap())?;
+    let f = w.frame(840., 500., &theme())?;
+    let glyph_text = f
+        .display_list()
+        .items
+        .iter()
+        .filter_map(|i| {
+            if let wenlan_model::drawing::DrawCommand::Glyphs(g) = &i.command {
+                Some(g.text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect::<String>();
+    assert!(glyph_text.contains("Rust") && !glyph_text.contains("~~~"));
+    for mode in ManuscriptTheme::ALL {
+        let colors = mode.apply(&theme());
+        for token in [
+            T::SyntaxKeyword,
+            T::SyntaxFunction,
+            T::SyntaxType,
+            T::SyntaxString,
+            T::SyntaxNumber,
+            T::SyntaxMacro,
+            T::SyntaxComment,
+        ] {
+            assert!(
+                colors
+                    .color(token)
+                    .contrast_ratio(colors.color(T::CodeSurface))
+                    .unwrap()
+                    >= 4.5
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wrapped_text_keeps_original_line_endings_and_regex_uses_utf16_ranges() -> Test {
+    let raw = format!("{}\r\n甲😀A12\n甲😀a34\r", "abc文".repeat(120));
+    let mut w = txt(&raw)?;
+    w.update(WritingMsg::ToggleWrap)?;
+    w.update(WritingMsg::ToggleEndings)?;
+    w.frame(280., 170., &theme())?;
+    assert!(w.visual_rows.len() > 2);
+    let offset = w.visual_rows[2];
+    w.scroll(2);
+    assert_eq!((w.top, w.wrap_start), offset);
+    w.update(WritingMsg::ToggleCase)?;
+    w.update(WritingMsg::ToggleRegex)?;
+    let effect = w.update(WritingMsg::Query("a[0-9]{2}".into()))?;
+    finish(&mut w, effect)?;
+    assert_eq!(w.panel.hits.len(), 2);
+    assert_eq!(w.slice(w.panel.hits[1].clone())?, "a34");
+    w.update(WritingMsg::Replacement("乙".into()))?;
+    let effect = w.update(WritingMsg::ReplaceAll)?;
+    finish(&mut w, effect)?;
+    assert_eq!(
+        String::from_utf8(materialize(&w)?)?,
+        raw.replace("A12", "乙").replace("a34", "乙")
+    );
+    w.update(WritingMsg::Undo)?;
+    assert_eq!(materialize(&w)?, raw.as_bytes());
+    Ok(())
+}
+
 fn materialize(w: &Writing) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     w.write_to(&mut out)?;
@@ -29,6 +192,118 @@ fn txt(s: &str) -> anyhow::Result<Writing> {
 }
 fn theme() -> Theme {
     Theme::corporate_clean_light()
+}
+
+#[test]
+fn blank_markdown_lines_share_the_manuscript_margin_and_native_caret() -> Test {
+    let mut w = Writing::markdown(String::new())?;
+    let bounds = iced::Rectangle {
+        x: 10.,
+        y: 80.,
+        width: 1000.,
+        height: 400.,
+    };
+    for source in [false, true] {
+        let mut previous = 0.;
+        for (i, at) in [0, 1, 2].into_iter().enumerate() {
+            if !source && i > 0 {
+                w.key(Key::Enter, false)?;
+            }
+            w.select(at, at)?;
+            w.frame(bounds.width, bounds.height, &theme())?;
+            assert_eq!(w.caret.x, markdown_inset(1000.));
+            assert!(
+                w.caret.height >= 16. && w.caret.y > previous,
+                "{:?}",
+                w.caret
+            );
+            let window = w.input_window()?;
+            let snapshot = w.snapshot(&window, bounds, 1.);
+            let active = snapshot
+                .carets
+                .iter()
+                .find(|(p, _)| *p == window.head)
+                .expect("native caret")
+                .1;
+            assert_eq!(active.left, (bounds.x as f64 + w.caret.x) as i32);
+            previous = w.caret.y;
+        }
+        w.update(WritingMsg::ToggleMode)?;
+    }
+    w.insert("中文")?;
+    assert_eq!(w.source(), Some("\n\n中文"));
+    let mut indented = Writing::markdown("   \n下一段".into())?;
+    indented.select(3, 3)?;
+    indented.frame(bounds.width, bounds.height, &theme())?;
+    assert!(indented.caret_visible && indented.caret.x > markdown_inset(1000.));
+    Ok(())
+}
+
+#[test]
+fn code_block_and_footer_share_a_continuous_surface() -> Test {
+    use wenlan_model::drawing::ColorToken as T;
+    let mut w = Writing::markdown("~~~rust\nlet x = 42;\nlet y = 7;\n~~~\n".into())?;
+    let colors = w.theme.apply(&theme());
+    let c = colors.color(T::CodeSurface);
+    let frame = w.frame(840., 300., &theme())?;
+    let pixels = frame.cpu(840, 300, 1.)?;
+    let region = w.fence_regions[0].0;
+    let x = (region.x + 256.) as usize;
+    let footer = w
+        .tools
+        .iter()
+        .find(|(_, _, m)| matches!(m, WritingMsg::LanguagePicker))
+        .expect("language control")
+        .0;
+    for y in (region.y + 4.) as usize..(footer.y + footer.height / 2.) as usize {
+        let offset = (y * 840 + x) * 4;
+        assert_eq!(
+            &pixels[offset..offset + 4],
+            &[c.r, c.g, c.b, c.a],
+            "code background at y={y}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ribbon_reflects_cursor_formatting_history_and_editor_modes() -> Test {
+    use markdown::InlineKind;
+    let mut w = Writing::markdown("<u>中文</u> **bold** tail".into())?;
+    let content = "<u>".len();
+    w.select(content, content + "中文".len())?;
+    w.frame(800., 300., &theme())?;
+    assert!(w.ribbon_active(&WritingMsg::Mark("<u>")));
+    assert!(!w.ribbon_active(&WritingMsg::Mark("**")));
+    let Body::Markdown { doc, .. } = &mut w.body else {
+        unreachable!()
+    };
+    doc.select(doc.source().len(), doc.source().len())?;
+    assert!(doc.visible(0..1)?.iter().any(|p| {
+        p.pieces
+            .iter()
+            .any(|run| run.text == "中文" && run.marks.contains(&InlineKind::Underline))
+    }));
+    w.frame(800., 300., &theme())?;
+    assert!(!w.ribbon_active(&WritingMsg::Mark("<u>")));
+    for message in [
+        WritingMsg::Focus,
+        WritingMsg::Typewriter,
+        WritingMsg::ToggleMode,
+        WritingMsg::OpenFind,
+    ] {
+        assert!(!w.ribbon_active(&message));
+        w.update(message.clone())?;
+        assert!(w.ribbon_active(&message));
+        w.update(message.clone())?;
+        assert!(!w.ribbon_active(&message));
+    }
+    let mut t = txt("first\nsecond")?;
+    t.update(WritingMsg::Bookmark)?;
+    assert!(t.ribbon_active(&WritingMsg::Bookmark));
+    t.select(6, 6)?;
+    assert!(!t.ribbon_active(&WritingMsg::Bookmark));
+    Ok(())
 }
 
 #[test]
@@ -488,5 +763,31 @@ fn formula_and_mermaid_diagnostics_recover_and_source_selection_survives_mode_sw
         unreachable!()
     };
     assert!(doc.view.focus && doc.view.typewriter);
+    Ok(())
+}
+
+#[test]
+fn empty_documents_deleted_text_and_empty_fences_can_always_be_drawn() -> Test {
+    let mut md = Writing::markdown_bytes(vec![])?;
+    let mut text = Writing::txt(&mut Cursor::new([]), None)?;
+    for w in [&mut md, &mut text] {
+        w.frame(520., 390., &theme())?;
+        w.insert("空文稿边界 🖋")?;
+        w.key(Key::SelectAll, false)?;
+        w.key(Key::Delete, false)?;
+        w.frame(520., 390., &theme())?;
+        assert!(materialize(w)?.is_empty());
+        assert_eq!(w.input_window()?.text, "");
+        w.update(WritingMsg::Undo)?;
+        assert_eq!(materialize(w)?, "空文稿边界 🖋".as_bytes());
+    }
+    for fenced in ["```", "```rust\n```", "前段\r\n\r\n```rust\r\n```\r\n"] {
+        let mut w = Writing::markdown(fenced.into())?;
+        for _ in 0..2 {
+            w.frame(520., 390., &theme())?;
+            w.toggle_mode();
+        }
+        assert_eq!(materialize(&w)?, fenced.as_bytes());
+    }
     Ok(())
 }

@@ -22,11 +22,15 @@ impl Document {
         shaper: &mut Shaper,
         width: f64,
     ) -> io::Result<Option<LayoutBlock>> {
-        let b = &self.blocks()[p.block];
+        let Some(b) = self.blocks().get(p.block) else {
+            return Ok(None);
+        };
         if b.lines.len() < 2 {
             return Ok(None);
         }
-        let delimiter = self.line_range(b.lines.start + 1).unwrap();
+        let Some(delimiter) = self.line_range(b.lines.start + 1) else {
+            return Ok(None);
+        };
         let row = &self.source[delimiter];
         let parts = cells(row);
         let n = parts.len();
@@ -56,7 +60,9 @@ impl Document {
             if line == b.lines.start + 1 {
                 continue;
             }
-            let bytes = self.line_range(line).unwrap();
+            let Some(bytes) = self.line_range(line) else {
+                return Ok(None);
+            };
             let raw = &self.source[bytes.clone()];
             let cols = cells(raw);
             let mut row_height = 15.0f64;

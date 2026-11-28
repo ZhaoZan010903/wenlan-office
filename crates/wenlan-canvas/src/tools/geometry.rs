@@ -45,12 +45,14 @@ pub fn simplify(points: &[Point], tolerance: f64) -> io::Result<Vec<Point>> {
             continue;
         }
         work -= b - a;
-        let (distance, i) = points[a + 1..b]
+        let Some((distance, i)) = points[a + 1..b]
             .iter()
             .enumerate()
             .map(|(i, &p)| (segment_distance(p, points[a], points[b]), a + 1 + i))
             .max_by(|x, y| x.0.total_cmp(&y.0))
-            .unwrap();
+        else {
+            continue;
+        };
         if distance > tolerance {
             keep[i] = true;
             pending.push((a, i));

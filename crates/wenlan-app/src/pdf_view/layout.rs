@@ -40,7 +40,7 @@ impl Layout {
         let mut y = GUTTER;
         let mut wide = width;
         for sheet in sheets {
-            let geo = sheet.source.pdf.pages()[sheet.index].geometry;
+            let geo = sheet.source.pdf.page(sheet.index)?.geometry;
             let scale = match zoom {
                 Zoom::Percent(p) => f64::from(p.clamp(50, 400)) / 75.,
                 Zoom::FitWidth => geo.fit_width((width - 2. * GUTTER).max(1.), sheet.turn)?,
@@ -109,18 +109,23 @@ impl Layout {
             .map(|_| i)
     }
     pub fn transform(&self, s: &[Sheet], i: usize) -> io::Result<Viewport> {
-        let p = self.pages[i];
-        s[i].source.pdf.pages()[s[i].index].geometry.viewport(
+        let p = self
+            .pages
+            .get(i)
+            .ok_or_else(|| super::document::invalid("页面位置不可用"))?;
+        let sheet = s
+            .get(i)
+            .ok_or_else(|| super::document::invalid("页面不可用"))?;
+        sheet.source.pdf.page(sheet.index)?.geometry.viewport(
             p.scale,
-            s[i].turn,
+            sheet.turn,
             Point {
                 x: p.x - self.offset[0],
                 y: p.y - self.offset[1],
             },
         )
     }
-    pub fn area(&self, i: usize, dpi: f64) -> PixelRect {
-        let p = self.pages[i];
+    pub fn area(&self, p: &Placement, dpi: f64) -> PixelRect {
         let x = ((self.offset[0] - p.x).max(0.) * dpi).floor() as u32;
         let y = ((self.offset[1] - p.y).max(0.) * dpi).floor() as u32;
         let right =

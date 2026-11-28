@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::motion::{self, Tween};
 use wenlan_doc::{
     display::{line_items, place_items, rect_path},
     shaping::TextStyle,
@@ -108,7 +109,13 @@ impl Scene {
             x + 7.,
             y + 3.,
             11.,
-            if chosen { T::Primary } else { T::ImportantText },
+            if matches!(msg, WritingMsg::CopyCode) && label.contains('✓') {
+                T::SyntaxString
+            } else if chosen {
+                T::Primary
+            } else {
+                T::ImportantText
+            },
         )? + if matches!(msg, WritingMsg::LanguagePicker) {
             25.
         } else {
@@ -175,7 +182,9 @@ impl Scene {
             },
             None,
         )?;
-        let line = &para.lines[0];
+        let Some(line) = para.lines.first() else {
+            return Ok(0.);
+        };
         place_items(
             &mut self.list.items,
             &line_items(line, 0., 0., None),
@@ -352,11 +361,29 @@ impl Writing {
                     && f64::from(y) <= r.y + r.height
             })
             .map(|(_, i)| *i);
-        let changed = self.hovered_fence != hovered;
+        let block = self
+            .block_regions
+            .iter()
+            .find(|(range, _)| range.contains(&f64::from(y)))
+            .map(|(_, i)| *i);
+        let changed = self.hovered_fence != hovered
+            || (block != self.hover_block
+                && matches!(&self.body,Body::Markdown{doc,..} if doc.view.focus));
+        self.hover_block = block;
         self.hovered_fence = hovered;
         changed
     }
     pub fn frame(&mut self, width: f32, height: f32, theme: &Theme) -> anyhow::Result<Frame> {
+        let key = (self.revision(), self.selected());
+        if let Body::Markdown { doc, .. } = &self.body
+            && self.style_selection.as_ref() != Some(&key)
+        {
+            self.inline_styles = doc.selection_styles();
+            self.style_selection = Some(key);
+        }
+        let now = std::time::Instant::now();
+        self.last_animation = now;
+        let mut previous_focus = std::mem::take(&mut self.focus_opacity);
         self.sync_images()?;
         let w = f64::from(width.max(1.));
         let h = f64::from(height.max(1.));
@@ -372,6 +399,22 @@ impl Writing {
             self.panel.hits.clone(),
         );
         let mut y = 22.;
+        self.visual_rows.clear();
+        self.block_regions.clear();
+        let palette = self.theme.apply(theme);
+        let flash = self.flash.and_then(|(line, time)| {
+            let t = time.elapsed().as_secs_f64() / 0.88;
+            (t < 1. && self.motion_enabled).then_some((line, (1. - t).powi(2) * 0.20))
+        });
+        let pulse = |r, alpha: f64| {
+            let mut item = fill(r, T::Interaction);
+            if let DrawCommand::Path(p) = &mut item.command {
+                let mut color = palette.color(T::Interaction);
+                color.a = (255. * alpha) as u8;
+                p.fill = Some(Paint::Authored(color));
+            }
+            item
+        };
         self.fence_regions.clear();
         let first = self.top;
         let mut last_line = first;
@@ -381,18 +424,47 @@ impl Writing {
             ..Default::default()
         };
         let head = self.selection().1;
+        if matches!(&self.body,Body::Markdown{doc,..} if doc.view.typewriter) {
+            let line = self.line_at(head);
+            if let Some(previous) = self.typewriter_line
+                && line != previous
+                && self.motion_enabled
+            {
+                let start = self
+                    .boxes
+                    .iter()
+                    .find(|b| b.lo <= head && head <= b.hi)
+                    .map_or_else(
+                        || (self.caret.y + (line as f64 - previous as f64) * 21.).clamp(0., h),
+                        |b| b.rect.y,
+                    );
+                self.typewriter_tween = Some((now, start));
+            }
+            self.typewriter_line = Some(line);
+        } else {
+            self.typewriter_line = None;
+        }
         match &mut self.body {
             Body::Text { doc, .. } => {
                 let bookmarks: std::collections::BTreeSet<_> = doc.bookmarks().collect();
                 let (mut i, end) = (first, doc.line_count());
-                let columns = ((w / 5.).ceil() as usize + 16).min(4096);
+                let columns = if self.text_wrap {
+                    ((w / 4.).ceil() as usize + 8) * ((h / 16.).ceil() as usize + 2)
+                } else {
+                    ((w / 5.).ceil() as usize + 16).min(4096)
+                };
                 scene
                     .list
                     .items
                     .push(fill(box_at(0., 0., 47., h), T::AppShell));
                 while y < h && i < end {
                     let range = doc.line_range(i)?;
-                    let mut a = (range.start + self.left).min(range.end);
+                    let offset = if self.text_wrap {
+                        if first == i { self.wrap_start } else { 0 }
+                    } else {
+                        self.left
+                    };
+                    let mut a = (range.start + offset).min(range.end);
                     let mut b = (a + columns).min(range.end);
                     let mut units = doc.slice_utf16(a..b)?;
                     if a > range.start
@@ -406,6 +478,15 @@ impl Writing {
                         b += 1;
                         units = doc.slice_utf16(a..b)?;
                     }
+                    let from = scene.boxes.len();
+                    if let Some((line, alpha)) = flash
+                        && line == i
+                    {
+                        scene
+                            .list
+                            .items
+                            .push(pulse(box_at(48., y, w - 48., 21.), alpha));
+                    }
                     let s = String::from_utf16_lossy(&units);
                     let dy = scene.raw(
                         &mut sh,
@@ -416,10 +497,31 @@ impl Writing {
                         57.,
                         y,
                         w - 60.,
-                        false,
+                        self.text_wrap,
                         &[],
                         &small,
                     )?;
+                    if self.text_wrap {
+                        let mut last = None;
+                        for bx in &scene.boxes[from..] {
+                            let baseline = (bx.rect.y / 3.).round() as i64;
+                            if last != Some(baseline) {
+                                self.visual_rows
+                                    .push((i, bx.lo.saturating_sub(range.start)));
+                                last = Some(baseline);
+                            }
+                        }
+                    }
+                    if self.show_endings
+                        && b == range.end
+                        && let Some(ending) = doc.line_ending(i)?
+                    {
+                        let (ex, ey) = scene
+                            .boxes
+                            .last()
+                            .map_or((57., y), |bx| (bx.rect.x + bx.rect.width + 4., bx.rect.y));
+                        scene.label(&mut sh, ending_name(ending), ex, ey, 10., T::SecondaryText)?;
+                    }
                     if bookmarks.contains(&range.start) {
                         scene
                             .list
@@ -441,7 +543,7 @@ impl Writing {
                 }
             }
             Body::Markdown { doc, .. } => {
-                let x = markdown_inset(w);
+                let x = markdown_inset(w - if self.wide { 180. } else { 0. });
                 let content = (w - 2. * x).max(24.);
                 let byte = doc
                     .line_range(first)
@@ -458,23 +560,48 @@ impl Writing {
                     });
                     let fold = doc.is_folded(i);
                     let fence_top = y;
+                    let block_start = scene.list.items.len();
+                    let fold_fraction = self.fold_tween.and_then(|(index, time, closing)| {
+                        let t = now.saturating_duration_since(time).as_secs_f32()
+                            / motion::DURATION.as_secs_f32();
+                        (self.motion_enabled && index == i && t < 1.).then(|| {
+                            let t = f64::from(motion::ease(t));
+                            if closing { 1. - t } else { t }
+                        })
+                    });
+                    if let Some((line, alpha)) = flash
+                        && b.lines.contains(&line)
+                    {
+                        scene
+                            .list
+                            .items
+                            .push(pulse(box_at(x - 5., y, content + 10., 26.), alpha));
+                    }
                     let controls = fence.is_some() && !figure && doc.view.mode == Mode::Preview;
                     if doc.view.mode == Mode::Source
-                        || (fence.is_some() && !figure && !fold)
+                        || (b.kind == BlockKind::Blank && !b.body.is_empty())
+                        || (fence.is_some() && !figure && (!fold || fold_fraction.is_some()))
                         || (b.lines.len() > 100 && !figure)
                     {
                         let code = fence.is_some();
-                        let code_color = if code { T::Hover } else { T::Paper };
+                        let code_color = if code { T::CodeSurface } else { T::Paper };
                         let marker = scene.list.items.len();
                         let begin = y;
                         let raw = doc.view.mode == Mode::Source;
-                        let active = b.range.contains(&doc.view.head);
-                        let show_delimiters = raw || active;
+                        let show_delimiters = raw;
                         let mut start = b.lines.start.max(first);
                         let mut end = b.lines.end;
                         if code && !show_delimiters {
                             start = start.max(doc.line_at(b.body.start));
-                            end = doc.line_at(b.body.end.saturating_sub(1)) + 1;
+                            end = match b
+                                .body
+                                .end
+                                .checked_sub(1)
+                                .filter(|last| *last >= b.body.start)
+                            {
+                                Some(last) => doc.line_at(last).saturating_add(1),
+                                None => start,
+                            };
                         }
                         let max_rows = ((h - y).max(0.) / 18.).ceil() as usize + 2;
                         let spans = if code {
@@ -486,9 +613,10 @@ impl Writing {
                             if y >= h {
                                 break;
                             }
-                            let Some(mut r) = doc.line_range(line) else {
+                            let Some(source_line) = doc.line_range(line) else {
                                 break;
                             };
+                            let mut r = source_line.clone();
                             let horizontal_skip = if !doc.view.soft_wrap && self.left > 0 {
                                 doc.source()[r.clone()]
                                     .char_indices()
@@ -522,9 +650,6 @@ impl Writing {
                                 };
                                 style.bold = true;
                             }
-                            if !doc.focus_mask(i) {
-                                style.paint = ink(T::SecondaryText);
-                            }
                             let mut styles = spans
                                 .iter()
                                 .filter_map(|v| {
@@ -535,6 +660,14 @@ impl Writing {
                                             a - r.start..b - r.start,
                                             TextStyle {
                                                 paint: ink(v.color),
+                                                bold: matches!(
+                                                    v.color,
+                                                    T::SyntaxKeyword
+                                                        | T::SyntaxFunction
+                                                        | T::SyntaxType
+                                                        | T::SyntaxNumber
+                                                ),
+                                                italic: v.color == T::SyntaxComment,
                                                 ..small.clone()
                                             },
                                         )
@@ -581,14 +714,14 @@ impl Writing {
                                 &styles,
                                 &style,
                             )?;
-                            let source_line = doc.line_range(line).expect("visible source line");
+
                             let number = if raw && code {
                                 Some(line + 1)
                             } else if code
                                 && source_line.start >= b.body.start
                                 && source_line.start < b.body.end
                             {
-                                Some(line - doc.line_at(b.body.start) + 1)
+                                Some(line.saturating_sub(doc.line_at(b.body.start)) + 1)
                             } else {
                                 None
                             };
@@ -619,7 +752,14 @@ impl Writing {
                                     code_color,
                                 ),
                             );
-                            y += 12.;
+                            scene.list.items.insert(
+                                marker + 1,
+                                fill(
+                                    box_at(x - 4., begin - 3., 34., (y - begin + 8.).max(15.)),
+                                    T::CodeGutter,
+                                ),
+                            );
+                            y += if controls { 5. } else { 12. };
                         }
                     } else {
                         let quote = b.kind == BlockKind::Quote;
@@ -633,7 +773,7 @@ impl Writing {
                             false,
                         )?;
                         let hh = (rendered.list.page.height / 0.75)
-                            .max(if b.kind == BlockKind::Blank { 9. } else { 3. });
+                            .max(if b.kind == BlockKind::Blank { 19. } else { 3. });
                         let ty = y;
                         let t = Transform {
                             a: 4. / 3.,
@@ -664,21 +804,14 @@ impl Writing {
                             Coordinates::Bytes,
                         );
                         scene.decorations(from);
-                        let mut items = rendered.list.items;
-                        if !doc.focus_mask(i) {
-                            for item in &mut items {
-                                if let DrawCommand::Glyphs(g) = &mut item.command {
-                                    g.paint = ink(T::SecondaryText);
-                                }
-                            }
-                        }
+                        let items = rendered.list.items;
                         place_items(&mut scene.list.items, &items, x + inset, ty, 4. / 3.);
-                        if scene.boxes.last().is_none_or(|p| p.rect.y < ty - 2.) {
+                        if scene.boxes.len() == from {
                             scene.boxes.push(HitBox {
                                 lo: b.range.start,
                                 hi: b.range.start,
                                 rtl: false,
-                                rect: box_at(x, ty, content, hh),
+                                rect: box_at(x + inset, ty, content - inset, hh),
                             });
                         }
                         y += hh
@@ -700,13 +833,36 @@ impl Writing {
                         }
                         last_line = b.lines.end.saturating_sub(1);
                     }
+                    if let Some(fraction) = fold_fraction {
+                        let kept = (y - fence_top) * fraction;
+                        let clip = box_at(x - 5., fence_top - 3., content + 10., kept + 3.);
+                        scene.list.items.splice(
+                            block_start..block_start,
+                            [
+                                DrawItem {
+                                    anchor: None,
+                                    command: DrawCommand::Save,
+                                },
+                                DrawItem {
+                                    anchor: None,
+                                    command: DrawCommand::Clip(rect_path(clip)),
+                                },
+                            ],
+                        );
+                        scene.list.items.push(DrawItem {
+                            anchor: None,
+                            command: DrawCommand::Restore,
+                        });
+                        y = fence_top + kept;
+                        scene.boxes.retain(|b| b.rect.y < y);
+                    }
                     if controls {
                         let lang = fence.as_deref().filter(|s| !s.is_empty()).unwrap_or("text");
-                        let label: String = lang.chars().take(16).collect();
+                        let label = markdown::languages::display_name(lang);
                         let footer = y;
                         scene.list.items.push(fill(
                             box_at(x - 4., footer - 3., content + 8., 27.),
-                            T::Hover,
+                            T::CodeSurface,
                         ));
                         let mut right = x + content;
                         for (label, msg, chosen) in [
@@ -727,8 +883,9 @@ impl Writing {
                                     },
                                     None,
                                 )?
-                                .lines[0]
-                                .width;
+                                .lines
+                                .first()
+                                .map_or(0., |line| line.width);
                             let pad = if matches!(msg, WritingMsg::LanguagePicker) {
                                 25.
                             } else {
@@ -751,11 +908,14 @@ impl Writing {
                             box_at(x - 4., fence_top - 3., content + 8., y - fence_top),
                             i,
                         ));
-                        if self.hovered_fence == Some(i) && footer - fence_top > 24. {
+                        let copied = self.copied_fence.is_some_and(|(index, time)| {
+                            index == i && time.elapsed().as_millis() < 1350
+                        });
+                        if (copied || self.hovered_fence == Some(i)) && footer - fence_top > 24. {
                             scene.code_button(
                                 &mut sh,
-                                "复制",
-                                x + content - 45.,
+                                if copied { "✓ 已复制" } else { "复制" },
+                                x + content - if copied { 75. } else { 45. },
                                 fence_top,
                                 i,
                                 WritingMsg::CopyCode,
@@ -763,6 +923,35 @@ impl Writing {
                             )?;
                         }
                     }
+                    let target = if doc.focus_mask(i) {
+                        1.0
+                    } else if self.hover_block == Some(i) {
+                        0.80
+                    } else {
+                        0.25
+                    };
+                    let mut tween = previous_focus
+                        .remove(&i)
+                        .unwrap_or_else(|| Tween::fixed(target, now));
+                    if tween.target(target, now, self.motion_enabled) {
+                        self.focus_transition = Some(now);
+                    }
+                    let opacity = tween.at(now);
+                    self.focus_opacity.insert(i, tween);
+                    if opacity < 1. {
+                        // Composite the paper color over the entire block, including images and diagram paths.
+                        let mut veil = fill(
+                            box_at(x - 5., fence_top - 3., content + 10., y - fence_top + 3.),
+                            T::Paper,
+                        );
+                        if let DrawCommand::Path(p) = &mut veil.command {
+                            let mut paper = palette.color(T::Paper);
+                            paper.a = ((1. - opacity) * 255.).round() as u8;
+                            p.fill = Some(Paint::Authored(paper));
+                        }
+                        scene.list.items.push(veil);
+                    }
+                    self.block_regions.push((fence_top..y, i));
                     i += 1;
                 }
             }
@@ -780,7 +969,7 @@ impl Writing {
         let draw_caret = nearest.is_some() || self.len() == 0;
         self.caret = if let Some(b) = nearest {
             box_at(
-                if (head == b.hi) != b.rtl {
+                if b.lo != b.hi && (head == b.hi) != b.rtl {
                     b.rect.x + b.rect.width
                 } else {
                     b.rect.x
@@ -794,7 +983,17 @@ impl Writing {
         };
         if draw_caret && matches!(&self.body, Body::Markdown {doc,..} if doc.view.typewriter) {
             // Keep TSF candidate geometry, pointer targets and the painted line on the same baseline.
-            let delta = (h - self.caret.height) / 2. - self.caret.y;
+            let desired = (h - self.caret.height) / 2.;
+            let target = self.typewriter_tween.map_or(desired, |(time, start)| {
+                let t = now.saturating_duration_since(time).as_secs_f32()
+                    / motion::DURATION.as_secs_f32();
+                if self.motion_enabled {
+                    start + (desired - start) * f64::from(motion::ease(t))
+                } else {
+                    desired
+                }
+            });
+            let delta = target - self.caret.y;
             scene.list.items.splice(
                 1..1,
                 [
@@ -827,6 +1026,10 @@ impl Writing {
             }
             for (rect, _) in &mut self.fence_regions {
                 rect.y += delta;
+            }
+            for (range, _) in &mut self.block_regions {
+                range.start += delta;
+                range.end += delta;
             }
             self.caret.y += delta;
         }
@@ -897,7 +1100,8 @@ impl Writing {
                 }
             }
         }
-        if draw_caret {
+        self.caret_visible = draw_caret;
+        if draw_caret && !self.caret_blink {
             scene.list.items.push(fill(self.caret, T::Focus));
         }
         scene.add_frame_fonts(&sh);
@@ -906,10 +1110,11 @@ impl Writing {
         self.gutter = scene.gutter;
         self.tools = scene.tools;
         self.visible_rows = last_line.saturating_sub(first) + 1;
+        self.spare_rows = ((h - y).max(0.) / 22.).floor() as usize;
         Ok(Frame::new(
             Arc::new(scene.list),
             Arc::new(scene.assets),
-            theme.clone(),
+            palette,
         )?)
     }
 }

@@ -129,7 +129,7 @@ pub(crate) fn install_triggers(db: &Connection) -> rusqlite::Result<()> {
 
 fn fold(c: char) -> std::char::ToLowercase {
     let c = match c {
-        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '　' => ' ',
         other => other,
     };
@@ -539,7 +539,10 @@ impl IndexWorker {
     }
     pub fn shutdown(mut self) -> Result<()> {
         let _ = self.stop.send(());
-        match self.thread.take().unwrap().join() {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        match thread.join() {
             Ok(result) => result,
             Err(_) => bail!("search worker panicked"),
         }

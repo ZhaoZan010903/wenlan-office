@@ -1,5 +1,6 @@
 //! Corporate Clean adapter shared by the workbench and editor widgets.
 mod icons;
+pub mod motion;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Vector,
     widget::{button, container, text},
@@ -16,6 +17,7 @@ pub struct UiTheme {
 #[derive(Clone, Copy)]
 pub enum Button {
     Plain,
+
     Outline,
     Active,
     Primary,
@@ -62,7 +64,7 @@ impl UiTheme {
                 strong: pair(T::Focus, T::OnPrimary),
             },
             secondary: Secondary {
-                base: pair(T::Hover, T::Text),
+                base: pair(T::SecondaryText, T::OnPrimary),
                 weak: pair(T::Paper, T::ImportantText),
                 strong: pair(T::StrongBorder, T::Text),
             },
@@ -188,6 +190,66 @@ impl UiTheme {
             .style(move |_| style)
             .into()
     }
+}
+/// A floating thumb keeps its mouse hit area when only its fine center line is visible.
+pub fn floating_scroll<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+) -> iced::widget::Scrollable<'a, M> {
+    use iced::widget::scrollable::{self, Direction, Scrollbar, Status};
+    iced::widget::scrollable(content)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(9).scroller_width(7),
+        ))
+        .style(|theme: &iced::Theme, status| {
+            let (vertical, horizontal) = match status {
+                Status::Active { .. } => (false, false),
+                Status::Hovered {
+                    is_vertical_scrollbar_hovered,
+                    is_horizontal_scrollbar_hovered,
+                    ..
+                } => (
+                    is_vertical_scrollbar_hovered,
+                    is_horizontal_scrollbar_hovered,
+                ),
+                Status::Dragged {
+                    is_vertical_scrollbar_dragged,
+                    is_horizontal_scrollbar_dragged,
+                    ..
+                } => (
+                    is_vertical_scrollbar_dragged,
+                    is_horizontal_scrollbar_dragged,
+                ),
+            };
+            let ink = theme.extended_palette().background.stronger.color;
+            let rail = |expanded, angle| {
+                let background = if expanded {
+                    ink.scale_alpha(0.76).into()
+                } else {
+                    let thin = ink.scale_alpha(0.44);
+                    let clear = ink.scale_alpha(0.);
+                    iced::gradient::Linear::new(angle)
+                        .add_stop(0.28, clear)
+                        .add_stop(0.36, thin)
+                        .add_stop(0.64, thin)
+                        .add_stop(0.72, clear)
+                        .into()
+                };
+                scrollable::Rail {
+                    background: None,
+                    border: Border::default(),
+                    scroller: scrollable::Scroller {
+                        background,
+                        border: iced::border::rounded(4),
+                    },
+                }
+            };
+            scrollable::Style {
+                vertical_rail: rail(vertical, std::f32::consts::FRAC_PI_2),
+                horizontal_rail: rail(horizontal, 0.),
+                gap: None,
+                ..scrollable::default(theme, status)
+            }
+        })
 }
 fn resolve(theme: &Theme, t: T) -> Color {
     let c = theme.color(t);

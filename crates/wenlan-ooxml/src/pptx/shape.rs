@@ -232,7 +232,7 @@ pub(super) fn read_layer(t: &Tree) -> io::Result<Layer> {
             .and_then(|j| t.nodes[j].attr("name"))
             .unwrap_or("")
             .into();
-        let sp = t.direct(i, P, "spPr");
+        let sp = t.direct(i, P, "spPr").or_else(|| t.direct(i, P, "grpSpPr"));
         let transform = sp
             .and_then(|j| t.direct(j, A, "xfrm"))
             .or_else(|| t.direct(i, P, "xfrm"));
@@ -326,6 +326,37 @@ pub(super) fn read_layer(t: &Tree) -> io::Result<Layer> {
                     }
                 }
                 paragraphs.push(paragraph)
+            }
+        }
+        // Expose text carried inside native graphic frames and groups. These do
+        // not have a direct p:txBody (tables store one a:txBody in each cell).
+        if paragraphs.is_empty() && matches!(kind, ObjectKind::Other(_)) {
+            if let Some(table) = t.under(i, A, "tbl") {
+                for row in t.all(table, A, "tr") {
+                    let mut values = Vec::new();
+                    for cell in t.all(row, A, "tc") {
+                        let text = t
+                            .descendants(cell)
+                            .filter(|n| t.nodes[*n].is(A, "t"))
+                            .map(|n| t.text(n))
+                            .collect::<io::Result<Vec<_>>>()?
+                            .join("");
+                        values.push(text);
+                    }
+                    paragraphs.push(Paragraph::plain(&values.join("\t")));
+                }
+            } else {
+                for p in t.descendants(i).filter(|n| t.nodes[*n].is(A, "p")) {
+                    let value = t
+                        .descendants(p)
+                        .filter(|n| t.nodes[*n].is(A, "t"))
+                        .map(|n| t.text(n))
+                        .collect::<io::Result<Vec<_>>>()?
+                        .join("");
+                    if !value.is_empty() {
+                        paragraphs.push(Paragraph::plain(&value));
+                    }
+                }
             }
         }
         let inherit_fill = sp.is_none_or(|j| {

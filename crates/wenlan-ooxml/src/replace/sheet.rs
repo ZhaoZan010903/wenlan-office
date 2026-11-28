@@ -41,7 +41,7 @@ impl Guard {
             if !open {
                 return Ok(());
             }
-            let n = path.last().unwrap();
+            let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
             if path.len() == 1 && !n.is(X, "worksheet") {
                 return Err(invalid("expected original worksheet"));
             }
@@ -120,7 +120,9 @@ pub(super) struct Cell {
     pub ordinary: bool,
 }
 fn rich(path: &[Tag], index: usize, group: &mut Group) -> bool {
-    let n = path.last().unwrap();
+    let Some(n) = path.last() else {
+        return false;
+    };
     // An extension or a phonetic guide can attach offsets to this string;
     // leave that cell intact rather than joining text across the boundary.
     if path.len() == index + 2 && !(n.is(X, "t") || n.is(X, "r") || n.is(X, "phoneticPr")) {
@@ -153,7 +155,7 @@ pub(super) fn cells(
     let mut data_seen = false;
     let mut inline_seen = false;
     scan::walk(source, |open, path| {
-        let n = path.last().unwrap();
+        let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
         if path.len() == 2 && n.is(X, "sheetData") && open {
             if data_seen {
                 return Err(invalid("duplicate sheetData"));
@@ -264,7 +266,7 @@ pub(super) fn strings(
     let mut group = Group::default();
     let mut opaque = false;
     scan::walk(source, |open, path| {
-        let n = path.last().unwrap();
+        let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
         if path.len() == 1 && open {
             if !n.is(X, "sst") {
                 return Err(invalid("expected shared string table"));
@@ -289,7 +291,9 @@ pub(super) fn strings(
                     group = Group::default()
                 }
                 sink(ordinal, n, std::mem::take(&mut group))?;
-                root.as_mut().unwrap().end_items = n.end;
+                root.as_mut()
+                    .ok_or_else(|| invalid("missing shared strings root"))?
+                    .end_items = n.end;
                 ordinal += 1;
             }
         } else if !open {

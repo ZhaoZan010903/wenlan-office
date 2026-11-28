@@ -128,7 +128,7 @@ impl Criterion {
                     '*' => Pattern::Many,
                     '?' => Pattern::One,
                     '~' if chars.peek().is_some_and(|p| matches!(p, '~' | '?' | '*')) => {
-                        Pattern::Literal(chars.next().unwrap())
+                        Pattern::Literal(chars.next().unwrap_or(c))
                     }
                     _ => Pattern::Literal(c),
                 })
@@ -590,7 +590,7 @@ impl Runtime<'_> {
                 },
                 Work::Branch(i) => {
                     let Expr::Call(name, args) = &f.expr[i] else {
-                        unreachable!()
+                        return Err(E::Value.into());
                     };
                     if name == "IFERROR" {
                         match self.scalar(&values[args[0]]) {
@@ -625,7 +625,7 @@ impl Runtime<'_> {
                         Expr::Call(n, args) => {
                             self.call(n, &args.iter().map(|i| &values[*i]).collect::<Vec<_>>())
                         }
-                        _ => unreachable!(),
+                        _ => Err(E::Value.into()),
                     };
                     (i, result.map(Arg::Scalar))
                 }

@@ -247,7 +247,9 @@ impl FormulaBook {
                 positions.entry(r).or_default().insert(c, k);
             }
         }
-        self.sheets.get_mut(&sheet).unwrap().positions = positions;
+        if let Some(sheet) = self.sheets.get_mut(&sheet) {
+            sheet.positions = positions;
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn edit_axis(

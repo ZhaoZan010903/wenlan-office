@@ -13,15 +13,18 @@ struct Record<'a> {
     data: &'a [u8],
 }
 fn record<'a>(bytes: &'a [u8], pos: &mut usize) -> io::Result<Record<'a>> {
+    let header_end = pos
+        .checked_add(6)
+        .ok_or_else(|| invalid("VBA directory overflow"))?;
     let h = bytes
-        .get(*pos..*pos + 6)
+        .get(*pos..header_end)
         .ok_or_else(|| invalid("short VBA directory record"))?;
-    let size = u32::from_le_bytes(h[2..6].try_into().unwrap()) as usize;
-    let end = (*pos + 6)
+    let size = u32::from_le_bytes([h[2], h[3], h[4], h[5]]) as usize;
+    let end = header_end
         .checked_add(size)
         .ok_or_else(|| invalid("VBA directory overflow"))?;
     let data = bytes
-        .get(*pos + 6..end)
+        .get(header_end..end)
         .ok_or_else(|| invalid("truncated VBA directory"))?;
     *pos = end;
     Ok(Record {

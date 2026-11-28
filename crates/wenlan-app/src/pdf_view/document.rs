@@ -31,12 +31,15 @@ pub(super) enum Change {
     Move(usize, usize),
     Delete(usize),
     Highlight(usize, Arc<[Quad]>, Rgba),
+    TextLine(usize, Arc<[Quad]>, Rgba, bool),
+    InsertBlank(usize, Arc<Original>),
     Note(usize, Point, String),
     Append(Arc<Original>),
 }
 #[derive(Clone)]
 pub(super) enum Mark {
     Highlight(Arc<[Quad]>, Rgba),
+    TextLine(Arc<[Quad]>, Rgba, bool),
     Note(Point, String),
 }
 #[derive(Clone)]
@@ -47,8 +50,8 @@ pub(super) struct Sheet {
     pub marks: Vec<Mark>,
 }
 impl Sheet {
-    pub fn id(&self) -> PageId {
-        self.source.pdf.pages()[self.index].id
+    pub fn id(&self) -> Option<PageId> {
+        self.source.pdf.pages().get(self.index).map(|p| p.id)
     }
 }
 #[derive(Clone)]
@@ -59,8 +62,14 @@ pub struct PdfSnapshot {
 }
 impl PdfSnapshot {
     fn edits(&self) -> io::Result<PageEdits<'_>> {
+        self.edits_checked(&AtomicBool::new(false))
+    }
+    fn edits_checked(&self, cancel: &AtomicBool) -> io::Result<PageEdits<'_>> {
         let mut edits = self.source.pdf.edit_pages();
         for op in &self.changes {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
             match op {
                 Change::Rotate(page, d) => edits.rotate(&[*page], *d)?,
                 Change::Move(from, to) => {
@@ -75,13 +84,29 @@ impl PdfSnapshot {
                 Change::Delete(page) => edits.remove(&[*page])?,
                 Change::Highlight(page, qs, c) => edits.add_highlight(*page, qs, *c)?,
                 Change::Note(page, p, s) => edits.add_note(*page, *p, s)?,
+                Change::TextLine(page, qs, c, strike) => {
+                    edits.add_text_line(*page, qs, *c, *strike)?
+                }
+                Change::InsertBlank(page, doc) => {
+                    let mut order: Vec<_> = (0..edits.len()).collect();
+                    if *page > order.len() || doc.pdf.pages().len() != 1 {
+                        return Err(invalid("插入页码无效"));
+                    }
+                    order.insert(*page, edits.len());
+                    edits.append(&doc.pdf)?;
+                    edits.reorder(&order)?;
+                }
                 Change::Append(doc) => edits.append(&doc.pdf)?,
             }
         }
         Ok(edits)
     }
     pub fn copy_only(&self) -> bool {
-        self.source.pdf.is_signed() || self.changes.iter().any(|c| matches!(c, Change::Append(_)))
+        self.source.pdf.is_signed()
+            || self
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::Append(_) | Change::InsertBlank(..)))
     }
     pub fn signed(&self) -> bool {
         self.source.pdf.is_signed()
@@ -96,16 +121,32 @@ impl PdfSnapshot {
         invalidate_signature: bool,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
-        if self.changes.is_empty() {
+        self.export_copy(None, path, invalidate_signature, cancel, &mut |_, _| {})
+    }
+    pub fn export_copy(
+        &self,
+        pages: Option<&[usize]>,
+        path: &Path,
+        invalidate_signature: bool,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> io::Result<()> {
+        if self.changes.is_empty() && pages.is_none() {
             let fresh = FileId::from_u128(uuid::Uuid::now_v7().as_u128()).map_err(invalid)?;
             return self
                 .source
                 .pdf
-                .copy_original(path, fresh, cancel)
+                .copy_original_with_progress(path, fresh, cancel, progress)
                 .map(|_| ());
         }
-        self.edits()?
-            .save_copy(path, signature(invalidate_signature), cancel)
+        let edits = self.edits_checked(cancel)?;
+        let output = if let Some(pages) = pages {
+            edits.extract(pages)?
+        } else {
+            edits
+        };
+        output
+            .save_copy_with_progress(path, signature(invalidate_signature), cancel, progress)
             .map(|_| ())
     }
     pub fn extract_copy(
@@ -115,10 +156,13 @@ impl PdfSnapshot {
         invalidate_signature: bool,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
-        self.edits()?
-            .extract(pages)?
-            .save_copy(path, signature(invalidate_signature), cancel)
-            .map(|_| ())
+        self.export_copy(
+            Some(pages),
+            path,
+            invalidate_signature,
+            cancel,
+            &mut |_, _| {},
+        )
     }
     /// Only storage is allowed to publish to the bound original after digest verification and backup.
     pub fn stage_writeback(
@@ -176,6 +220,12 @@ fn project(sheets: &mut Vec<Sheet>, c: &Change) {
         }
         Change::Highlight(i, q, color) => sheets[*i].marks.push(Mark::Highlight(q.clone(), *color)),
         Change::Note(i, p, s) => sheets[*i].marks.push(Mark::Note(*p, s.clone())),
+        Change::TextLine(i, qs, c, strike) => {
+            sheets[*i]
+                .marks
+                .push(Mark::TextLine(qs.clone(), *c, *strike))
+        }
+        Change::InsertBlank(i, doc) => sheets.insert(*i, originals(doc).remove(0)),
         Change::Append(doc) => sheets.extend(originals(doc)),
     }
 }
@@ -231,6 +281,13 @@ impl History {
     pub fn dirty(&self) -> bool {
         self.revision() != self.saved
     }
+    pub fn available(&self, redo: bool) -> bool {
+        if redo {
+            self.pos < self.changes.len()
+        } else {
+            self.pos > 0
+        }
+    }
     pub fn signed(&self) -> bool {
         self.source.pdf.is_signed()
             || self.changes[..self.pos]
@@ -241,7 +298,7 @@ impl History {
         self.source.pdf.is_signed()
             || self.changes[..self.pos]
                 .iter()
-                .any(|(_, op)| matches!(op, Change::Append(_)))
+                .any(|(_, op)| matches!(op, Change::Append(_) | Change::InsertBlank(..)))
     }
     pub fn saved(&mut self, rev: u64, digest: [u8; 32]) {
         self.saved = rev;

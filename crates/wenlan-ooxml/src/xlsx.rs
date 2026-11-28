@@ -236,6 +236,9 @@ impl Spreadsheet {
         crate::preserve::patch_constants(source, digest, changes, out)
     }
     pub fn model(&self) -> io::Result<Workbook> {
+        self.project_model(true)
+    }
+    fn project_model(&self, include_cells: bool) -> io::Result<Workbook> {
         let mut ids: BTreeSet<u128> = self.sheets.iter().map(|s| s.id.get()).collect();
         let mut axis = |ws: SheetId, tag: &[u8]| -> io::Result<AxisRunId> {
             let v = stable(b"wenlan.ooxml.axis.v1", &ws.to_bytes(), tag);
@@ -253,10 +256,12 @@ impl Spreadsheet {
                 axis(ws.id, b"columns")?,
             )
             .map_err(bad)?;
-            for (&(r, c), cell) in &ws.cells {
-                if let Some(v) = cell.input() {
-                    s.set(Address::new(r, c).map_err(bad)?, Some(v))
-                        .map_err(bad)?
+            if include_cells {
+                for (&(r, c), cell) in &ws.cells {
+                    if let Some(v) = cell.input() {
+                        s.set(Address::new(r, c).map_err(bad)?, Some(v))
+                            .map_err(bad)?
+                    }
                 }
             }
             projection::visibility(&mut s, ws)?;
@@ -275,5 +280,13 @@ impl Spreadsheet {
         }
         b.recalculate();
         Ok(b)
+    }
+    /// A read-only viewer needs native axes and cached values without evaluating formulas.
+    pub fn preview_axes(&self) -> io::Result<FormulaBook> {
+        let mut axes = FormulaBook::from_excel_model(&self.project_model(false)?).map_err(bad)?;
+        for sheet in &self.sheets {
+            projection::metrics(&mut axes, sheet)?;
+        }
+        Ok(axes)
     }
 }

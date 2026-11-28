@@ -140,7 +140,11 @@ pub(super) fn parse(source: &str) -> io::Result<Expr> {
                 }
                 stack.push(Node::new(&e)?);
             }
-            Event::Empty(e) => stack.last_mut().unwrap().children.push(Node::new(&e)?),
+            Event::Empty(e) => stack
+                .last_mut()
+                .ok_or_else(|| error("missing math element"))?
+                .children
+                .push(Node::new(&e)?),
             Event::End(_) => {
                 let n = stack.pop().ok_or_else(|| error("unexpected closing tag"))?;
                 stack
@@ -149,13 +153,21 @@ pub(super) fn parse(source: &str) -> io::Result<Expr> {
                     .children
                     .push(n);
             }
-            Event::Text(t) => stack.last_mut().unwrap().text.push_str(&t.xml10_content()),
+            Event::Text(t) => stack
+                .last_mut()
+                .ok_or_else(|| error("missing math element"))?
+                .text
+                .push_str(&t.xml10_content()),
             Event::GeneralRef(r) => {
                 let reference = &*r;
                 let entity = format!("&{reference};");
-                stack.last_mut().unwrap().text.push_str(
-                    &quick_xml::escape::unescape(&entity).map_err(|e| error(&e.to_string()))?,
-                );
+                stack
+                    .last_mut()
+                    .ok_or_else(|| error("missing math element"))?
+                    .text
+                    .push_str(
+                        &quick_xml::escape::unescape(&entity).map_err(|e| error(&e.to_string()))?,
+                    );
             }
             Event::DocType(_) => return Err(error("DTD in OMath")),
             Event::Eof => break,

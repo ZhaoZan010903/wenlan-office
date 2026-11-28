@@ -8,6 +8,8 @@ pub enum InlineKind {
     Strong,
     Emphasis,
     Strike,
+    Underline,
+    Highlight,
     Task(bool),
     Code,
     Link(String),
@@ -88,6 +90,7 @@ fn inline(
             .map(|r| (r.target.clone().into(), "".into()))
     };
     let mut stack: Vec<InlineKind> = Vec::new();
+    let mut underlines = Vec::new();
     let mut images = Vec::new();
     for (ev, local) in
         Parser::new_with_broken_link_callback(source, options, Some(resolver)).into_offset_iter()
@@ -165,6 +168,22 @@ fn inline(
                 true,
             ),
             Event::SoftBreak | Event::HardBreak => emit("\n".into(), None, false),
+            Event::InlineHtml(t) if t.eq_ignore_ascii_case("<u>") => {
+                underlines.push(range.start);
+                stack.push(InlineKind::Underline);
+            }
+            Event::InlineHtml(t)
+                if t.eq_ignore_ascii_case("</u>")
+                    && stack.last() == Some(&InlineKind::Underline) =>
+            {
+                stack.pop();
+                if let Some(start) = underlines.pop() {
+                    marks.push(InlineMark {
+                        kind: InlineKind::Underline,
+                        range: start..range.end,
+                    });
+                }
+            }
             Event::Html(t) | Event::InlineHtml(t) => emit(t.into_string(), None, true),
             Event::TaskListMarker(done) => emit(
                 if done { "☑" } else { "☐" }.into(),
@@ -174,7 +193,55 @@ fn inline(
             _ => {}
         }
     }
-    (marks, pieces)
+    let mut styled = vec![];
+    for piece in pieces {
+        if !piece.text.contains("==")
+            || piece.object
+            || piece.marks.contains(&InlineKind::Code)
+            || source.get(piece.source.start - offset..piece.source.end - offset)
+                != Some(piece.text.as_str())
+        {
+            styled.push(piece);
+            continue;
+        }
+        let mut cursor = 0;
+        while let Some(a) = piece.text[cursor..].find("==").map(|i| i + cursor) {
+            let Some(b) = piece.text[a + 2..].find("==").map(|i| i + a + 2) else {
+                break;
+            };
+            if a == b - 2 {
+                break;
+            }
+            if a > cursor {
+                styled.push(Piece {
+                    text: piece.text[cursor..a].into(),
+                    source: piece.source.start + cursor..piece.source.start + a,
+                    ..piece.clone()
+                });
+            }
+            let mut attrs = piece.marks.clone();
+            attrs.push(InlineKind::Highlight);
+            marks.push(InlineMark {
+                kind: InlineKind::Highlight,
+                range: piece.source.start + a..piece.source.start + b + 2,
+            });
+            styled.push(Piece {
+                text: piece.text[a + 2..b].into(),
+                source: piece.source.start + a + 2..piece.source.start + b,
+                marks: attrs,
+                object: false,
+            });
+            cursor = b + 2;
+        }
+        if cursor < piece.text.len() {
+            styled.push(Piece {
+                text: piece.text[cursor..].into(),
+                source: piece.source.start + cursor..piece.source.end,
+                ..piece
+            });
+        }
+    }
+    (marks, styled)
 }
 
 pub(super) fn definitions(source: &str, blocks: &[super::Block]) -> HashMap<String, Reference> {
@@ -207,6 +274,42 @@ pub(super) fn definitions(source: &str, blocks: &[super::Block]) -> HashMap<Stri
         .collect()
 }
 impl Document {
+    /// Inline formatting shared by every position in the current source selection.
+    pub fn selection_styles(&self) -> Vec<InlineKind> {
+        let a = self.view.anchor.min(self.view.head);
+        let b = self.view.anchor.max(self.view.head);
+        let Some(block) = self.blocks.get(self.block_at(a)) else {
+            return vec![];
+        };
+        if b > block.body.end
+            || !matches!(
+                block.kind,
+                BlockKind::Paragraph
+                    | BlockKind::Heading(_)
+                    | BlockKind::List
+                    | BlockKind::Quote
+                    | BlockKind::Table
+            )
+        {
+            return vec![];
+        }
+        let (marks, _) = inline(
+            &self.source[block.body.clone()],
+            block.body.start,
+            &self.refs,
+        );
+        marks
+            .into_iter()
+            .filter(|m| {
+                if a == b {
+                    m.range.start < a && a < m.range.end
+                } else {
+                    m.range.start <= a && b <= m.range.end
+                }
+            })
+            .map(|m| m.kind)
+            .collect()
+    }
     /// Source-only constructs in the legacy interchange contract remain editable in raw projection.
     pub fn contains_source_only_constructs(&self) -> bool {
         self.blocks.iter().any(|b| match b.kind {
@@ -287,8 +390,8 @@ impl Document {
         match &b.kind {
             BlockKind::Fence { language, .. } if p.folded => {
                 p.text = format!(
-                    "{} · {} lines",
-                    language,
+                    "{} · {} 行",
+                    super::languages::display_name(language),
                     super::index::lines(body)
                         .iter()
                         .filter(|l| l.start < l.next)

@@ -1,6 +1,33 @@
 use super::*;
 use std::fs::OpenOptions;
 
+/// Selection made in a save dialog. Only an explicit overwrite decision can
+/// authorize replacing a particular disk object and byte revision.
+#[derive(Clone, Debug)]
+pub struct SaveTarget {
+    path: PathBuf,
+    prior: Option<(Vec<u8>, Sha256Digest)>,
+}
+impl SaveTarget {
+    pub fn new_file(path: PathBuf) -> Self {
+        Self { path, prior: None }
+    }
+    pub fn existing(path: &Path) -> Result<Self> {
+        let mut file = read_file(path, true)?;
+        let prior = Some((identity(&file)?, revision(&mut file)?.0));
+        Ok(Self {
+            path: path.to_owned(),
+            prior,
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn replaces_existing(&self) -> bool {
+        self.prior.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Intent(pub Uuid);
 #[derive(Debug)]
@@ -58,7 +85,7 @@ impl FileCenter<'_> {
             [id.to_bytes()],
             |r| r.get(0),
         )?;
-        let mut original = read_file(&path, true)?;
+        let mut original = paths::stable_read(&path, true)?;
         let ident = identity(&original)?;
         if observed.as_ref().is_some_and(|v| v != &ident) || revision(&mut original)?.0 != expected
         {
@@ -89,7 +116,13 @@ impl FileCenter<'_> {
         );
         protect(&self.protected_home, &path)?;
         format(&path)?;
-        ensure!(!path.try_exists()?, "target already exists");
+        if path.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("文件已存在：{}", path.display()),
+            )
+            .into());
+        }
         let registered = self
             .conn
             .query_row(
@@ -104,6 +137,59 @@ impl FileCenter<'_> {
             &path,
             registered.unwrap_or(fresh_id()?),
             None,
+            document,
+            data,
+        )
+    }
+    pub fn prepare_selected_target(&self, target: &SaveTarget, data: impl Read) -> Result<Intent> {
+        self.prepare_selected(target, None, data)
+    }
+    pub fn prepare_selected_binding(
+        &self,
+        target: &SaveTarget,
+        id: FileId,
+        doc: DocumentId,
+        revision: u64,
+        data: impl Read,
+    ) -> Result<Intent> {
+        self.prepare_selected(target, Some((id, doc, revision)), data)
+    }
+    fn prepare_selected(
+        &self,
+        target: &SaveTarget,
+        binding: Option<(FileId, DocumentId, u64)>,
+        data: impl Read,
+    ) -> Result<Intent> {
+        let Some((prior_id, prior_sha)) = &target.prior else {
+            ensure!(binding.is_none(), "原件已移走，请重新选择保存位置");
+            return self.prepare_new(target.path(), None, data);
+        };
+        let current = self.open_matching(target.path(), Some((prior_id, *prior_sha)))?;
+        let id = current.metadata.id;
+        let document = if let Some((bound_id, doc, revision)) = binding {
+            ensure!(bound_id == id, "所选位置与当前标签的原件不一致");
+            let state = self.binding(id, doc)?;
+            ensure!(
+                state.saved_revision <= revision && revision <= state.current_revision,
+                "这份草稿已在另一窗口中更新"
+            );
+            Some((doc, revision))
+        } else {
+            let dirty: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bindings WHERE file_id=? AND dirty=1)",
+                [id.to_bytes()],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !dirty,
+                "目标文件有未保存的草稿，请先保存草稿，或选择另一个文件名"
+            );
+            None
+        };
+        self.stage(
+            &current.metadata.path,
+            id,
+            Some((*prior_sha, prior_id.clone())),
             document,
             data,
         )
@@ -156,8 +242,9 @@ impl FileCenter<'_> {
                 "file moved during staging"
             );
         }
-        self.conn.execute_immediate(
-            "INSERT INTO write_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'prepared')",
+        let inserted = self.conn.execute_immediate(
+            "INSERT INTO write_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'prepared')
+             ON CONFLICT(path_key) DO NOTHING",
             params![
                 handle.0.to_string(),
                 id.to_bytes(),
@@ -171,6 +258,13 @@ impl FileCenter<'_> {
                 ident
             ],
         )?;
+        if inserted == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "同名文件已有待完成的保存操作",
+            )
+            .into());
+        }
         temp_path.keep()?;
         Ok(handle)
     }
@@ -198,7 +292,7 @@ impl FileCenter<'_> {
                 other?;
             }
         }
-        let mut file = read_file(path, true)?;
+        let mut file = paths::stable_read(path, true)?;
         let ident = identity(&file)?;
         let (sha, _) = revision(&mut file)?;
         Ok(Some((file, sha, ident)))

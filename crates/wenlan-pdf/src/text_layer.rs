@@ -443,7 +443,7 @@ impl PdfDocument {
         let bbox = KRect::new(crop.x, crop.y, crop.x + crop.width, crop.y + crop.height);
         let font_warning = Arc::new(AtomicBool::new(false));
         let warnings = font_warning.clone();
-        let settings = InterpreterSettings {
+        let mut settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
             warning_sink: Arc::new(move |w| {
                 if matches!(w, InterpreterWarning::UnsupportedFont) {
@@ -452,6 +452,7 @@ impl PdfDocument {
             }),
             ..Default::default()
         };
+        crate::fonts::install_fallback(&mut settings);
         let cache = InterpreterCache::new();
         let mut context = Context::new(Affine::IDENTITY, bbox, &cache, page.xref(), settings);
         let mut device = Collector {

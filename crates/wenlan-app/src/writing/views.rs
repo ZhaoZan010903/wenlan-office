@@ -1,45 +1,250 @@
 use super::*;
+use crate::ui::floating_scroll;
 use crate::ui::{Button, UiTheme};
 use iced::{
     Element, Length,
-    widget::{Column, column, container, row, scrollable, text_input},
+    widget::{Column, column, container, row, text_input},
 };
 use wenlan_model::drawing::ColorToken as T;
 
 type E<'a> = Element<'a, WritingMsg>;
+struct Caret {
+    rect: Rect,
+    color: iced::Color,
+    epoch: std::time::Instant,
+    steady: bool,
+}
+impl iced::widget::canvas::Program<WritingMsg> for Caret {
+    type State = ();
+    fn update(
+        &self,
+        _: &mut (),
+        event: &iced::Event,
+        _: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Option<iced::widget::Action<WritingMsg>> {
+        if !self.steady
+            && matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
+            return Some(iced::widget::Action::request_redraw_at(
+                std::time::Instant::now() + std::time::Duration::from_millis(65),
+            ));
+        }
+        None
+    }
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let time = self.epoch.elapsed().as_secs_f32();
+        let alpha = if self.steady || time < 0.6 {
+            1.
+        } else {
+            0.54 + 0.46 * ((time - 0.6) * std::f32::consts::TAU / 1.35).cos()
+        };
+        frame.fill_rectangle(
+            iced::Point::new(self.rect.x as f32, self.rect.y as f32),
+            iced::Size::new(self.rect.width as f32, self.rect.height as f32),
+            self.color.scale_alpha(alpha),
+        );
+        vec![frame.into_geometry()]
+    }
+}
 
 impl Writing {
+    pub fn ribbon_active(&self, message: &WritingMsg) -> bool {
+        use WritingMsg as W;
+        match message {
+            W::ToggleMode => self.view_modes().0,
+            W::Focus => self.view_modes().1,
+            W::Typewriter => self.view_modes().2,
+            W::ToggleEndings => self.show_endings,
+            W::PageWidth(wide) => self.wide == *wide,
+            W::SetTheme(theme) => self.theme == *theme,
+            W::OpenFind => self.panel.find,
+            W::OpenGoto => self.panel.goto,
+            W::ToggleCase => self.panel.case_sensitive,
+            W::ToggleRegex => self.panel.regex,
+            _ => match &self.body {
+                Body::Text { doc, head, .. } => {
+                    let format = doc.format();
+                    match message {
+                        W::ToggleWrap => self.text_wrap,
+                        W::Bookmark => doc
+                            .line_at_utf16(*head)
+                            .and_then(|line| doc.line_range(line))
+                            .is_ok_and(|r| doc.bookmarks().any(|b| b == r.start)),
+                        W::FormatEncoding(e, bom) => format.encoding == *e && format.bom == *bom,
+                        W::Ending(e) => !format.mixed_endings && format.preferred_ending == *e,
+                        _ => false,
+                    }
+                }
+                Body::Markdown { doc, .. } => {
+                    let Some(block) = doc.blocks().get(doc.block_at(doc.view.head)) else {
+                        return false;
+                    };
+                    let line = doc
+                        .line_range(doc.line_at(doc.view.head))
+                        .map(|r| doc.source()[r].trim_start())
+                        .unwrap_or("");
+                    match message {
+                        W::ToggleWrap => doc.view.soft_wrap,
+                        W::Mark(marker) => {
+                            use markdown::InlineKind as K;
+                            let kind = match *marker {
+                                "**" => K::Strong,
+                                "*" => K::Emphasis,
+                                "<u>" => K::Underline,
+                                "~~" => K::Strike,
+                                "`" => K::Code,
+                                "==" => K::Highlight,
+                                _ => return false,
+                            };
+                            self.inline_styles.contains(&kind)
+                                || (self.selected().is_empty()
+                                    && commands::surrounding_mark(doc.source(), &self.selected())
+                                        .is_some_and(|(open, _)| open == *marker))
+                        }
+                        W::Link => self
+                            .inline_styles
+                            .iter()
+                            .any(|k| matches!(k, markdown::InlineKind::Link(_))),
+                        W::List(ordered) => {
+                            block.kind == BlockKind::List
+                                && line.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                                    == *ordered
+                        }
+                        W::InsertBlock(kind) => match kind {
+                            markdown::InsertBlock::Heading(n) => {
+                                block.kind == BlockKind::Heading(*n)
+                            }
+                            markdown::InsertBlock::Paragraph => {
+                                matches!(block.kind, BlockKind::Paragraph | BlockKind::Blank)
+                            }
+                            markdown::InsertBlock::Quote => block.kind == BlockKind::Quote,
+                            markdown::InsertBlock::Task => {
+                                block.kind == BlockKind::List
+                                    && line
+                                        .get(2..5)
+                                        .is_some_and(|token| matches!(token, "[ ]" | "[x]" | "[X]"))
+                            }
+                            _ => false,
+                        },
+                        W::Align(a) => doc.current_alignment().is_some_and(|align| {
+                            align == *a || (align == Alignment::Default && *a == Alignment::Left)
+                        }),
+                        _ => false,
+                    }
+                }
+            },
+        }
+    }
+    pub fn caret_overlay(&self, ui: &UiTheme) -> Option<E<'_>> {
+        if !self.caret_visible || !self.caret_blink {
+            return None;
+        }
+        let c = self.theme.apply(&ui.model).color(T::Focus);
+        Some(
+            iced::widget::canvas(Caret {
+                rect: self.caret,
+                color: iced::Color::from_rgba8(c.r, c.g, c.b, 1.),
+                epoch: self.caret_epoch,
+                steady: self.preedit.is_some(),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        )
+    }
+    pub fn job_progress(&self) -> Option<f32> {
+        self.job
+            .as_ref()
+            .map(|_| self.progress.load(Ordering::Relaxed).min(100) as f32)
+    }
     pub fn panel_tools<'a>(&'a self, ui: &'a UiTheme) -> Option<E<'a>> {
-        if !self.panel.find && !self.panel.goto && self.job.is_none() {
+        if !self.panel.find && !self.panel.goto {
             return None;
         }
         let plain = Button::Plain;
         let mut out = Column::new().spacing(4);
         if self.panel.find {
-            let mut find = row![
-                text_input("查找", &self.panel.query)
-                    .id("writing-find")
-                    .on_input(WritingMsg::Query)
-                    .on_submit(WritingMsg::Search)
-                    .width(Length::FillPortion(2)),
-                ui.action("查找", WritingMsg::Search, Button::Outline),
-                text_input("替换为", &self.panel.replacement)
-                    .on_input(WritingMsg::Replacement)
-                    .width(Length::FillPortion(2)),
-                ui.action("替换", WritingMsg::ReplaceOne, plain),
-                ui.action("全部", WritingMsg::ReplaceAll, plain)
-            ]
-            .spacing(4);
-            if !self.panel.hits.is_empty() {
-                let next = self
-                    .panel
-                    .hits
-                    .iter()
-                    .position(|r| r.start >= self.selected().end)
-                    .unwrap_or(0);
-                find = find.push(ui.action("下一处", WritingMsg::HitResult(next), plain));
+            let next = self
+                .panel
+                .hits
+                .iter()
+                .position(|r| r.start >= self.selected().end)
+                .unwrap_or(0);
+            out = out.push(
+                row![
+                    ui.heading("查找与替换", 14.),
+                    iced::widget::Space::new().width(Length::Fill),
+                    ui.action("×", WritingMsg::ClosePanel, plain)
+                ]
+                .align_y(iced::Alignment::Center),
+            );
+            out = out.push(
+                row![
+                    text_input("查找", &self.panel.query)
+                        .id("writing-find")
+                        .on_input(WritingMsg::Query)
+                        .on_submit(WritingMsg::Search)
+                        .size(13),
+                    ui.action(
+                        "Aa",
+                        WritingMsg::ToggleCase,
+                        if self.panel.case_sensitive {
+                            Button::Active
+                        } else {
+                            plain
+                        }
+                    )
+                ]
+                .spacing(3),
+            );
+            if !self.is_markdown() {
+                out = out.push(
+                    row![
+                        ui.action(
+                            ".*",
+                            WritingMsg::ToggleRegex,
+                            if self.panel.regex {
+                                Button::Active
+                            } else {
+                                plain
+                            }
+                        ),
+                        ui.label(
+                            format!(
+                                "{}{} 处匹配",
+                                self.panel.hits.len(),
+                                if self.panel.limit { "+" } else { "" }
+                            ),
+                            12.,
+                            T::SecondaryText
+                        ),
+                        ui.action("下一处", WritingMsg::HitResult(next), plain)
+                    ]
+                    .align_y(iced::Alignment::Center),
+                );
             }
-            out = out.push(find.push(ui.action("×", WritingMsg::ClosePanel, plain)));
+            out = out.push(
+                row![
+                    text_input("替换为", &self.panel.replacement)
+                        .on_input(WritingMsg::Replacement)
+                        .size(13),
+                    ui.action("替换", WritingMsg::ReplaceOne, plain),
+                    ui.action("全部", WritingMsg::ReplaceAll, plain)
+                ]
+                .spacing(3),
+            );
         }
         if self.panel.goto {
             out = out.push(
@@ -55,16 +260,14 @@ impl Writing {
                 .spacing(5),
             );
         }
-        if self.job.is_some() {
-            out = out.push(
-                row![
-                    ui.label(self.message.clone(), 12., T::SecondaryText),
-                    ui.action("取消", WritingMsg::CancelJob, plain)
-                ]
-                .spacing(6),
-            );
-        }
-        Some(container(out).width(Length::Fill).padding([4, 6]).into())
+        let panel = ui.panel(T::Popover, Some(T::Border), 6., true);
+        Some(
+            container(out)
+                .width(340)
+                .padding(9)
+                .style(move |_| panel)
+                .into(),
+        )
     }
 
     pub fn outline<'a>(&'a self, ui: &'a UiTheme) -> E<'a> {
@@ -106,7 +309,7 @@ impl Writing {
                 }
             }
         }
-        scrollable(out).height(Length::Shrink).into()
+        floating_scroll(out).height(Length::Shrink).into()
     }
 
     pub fn references(&self) -> &BTreeMap<String, markdown::Reference> {
@@ -191,7 +394,7 @@ impl Writing {
         for language in markdown::languages::suggestions(&self.panel.language) {
             options = options.push(
                 ui.action(
-                    language,
+                    markdown::languages::display_name(language),
                     WritingMsg::Language(language.into()),
                     Button::Plain,
                 )
@@ -207,7 +410,7 @@ impl Writing {
                         .id("writing-language")
                         .on_input(WritingMsg::LanguageQuery)
                         .size(13),
-                    scrollable(options).height(136),
+                    floating_scroll(options).height(136),
                     ui.action("关闭", WritingMsg::ClosePanel, Button::Plain)
                 ]
                 .spacing(3),

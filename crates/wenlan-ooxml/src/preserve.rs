@@ -76,7 +76,7 @@ fn workbook_parts(
     let mut root_end = None;
     let mut root_name = String::new();
     visit(source, |open, path| {
-        let n = path.last().unwrap();
+        let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
         if path.len() == 1 {
             if !n.is("workbook") || n.empty {
                 return Err(invalid("expected a spreadsheet workbook"));
@@ -176,7 +176,7 @@ pub(crate) fn reserved<R: Read + Seek>(
         let mut table = None;
         let mut column_count = 0;
         visit(pkg.part(&target)?, |open, path| {
-            let n = path.last().unwrap();
+            let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
             if !open {
                 return Ok(());
             }

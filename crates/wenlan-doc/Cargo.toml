@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex-automata = "0.4"
 wenlan-model = { path = "../wenlan-model" }
 wenlan-canvas = { path = "../wenlan-canvas" }
 parley = "=0.7.0"

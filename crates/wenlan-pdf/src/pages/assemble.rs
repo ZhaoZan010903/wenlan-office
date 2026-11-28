@@ -2,7 +2,11 @@ use super::*;
 use lopdf::dictionary;
 use std::collections::BTreeMap;
 
-pub(super) fn build(edits: &PageEdits<'_>, cancel: &AtomicBool) -> io::Result<Document> {
+pub(super) fn build(
+    edits: &PageEdits<'_>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<Document> {
     let first = edits.sources[0];
     let limits = first.limits;
     let count = edits
@@ -125,7 +129,7 @@ pub(super) fn build(edits: &PageEdits<'_>, cancel: &AtomicBool) -> io::Result<Do
         }));
     }
     let mut annotation_ids = BTreeSet::new();
-    for (slot, page) in edits.slots.iter().zip(ordered) {
+    for (i, (slot, page)) in edits.slots.iter().zip(ordered).enumerate() {
         cancelled(cancel)?;
         if slot.turn != 0 {
             let original = inherit(&doc, page, b"Rotate")?
@@ -150,9 +154,11 @@ pub(super) fn build(edits: &PageEdits<'_>, cancel: &AtomicBool) -> io::Result<Do
                 &mut annotation_ids,
             )?;
         }
+        progress(i + 1, edits.len() + 1);
     }
     if !forbidden.is_empty() {
         for obj in doc.objects.values_mut() {
+            cancelled(cancel)?;
             remove_refs(obj, &forbidden, 0)?;
         }
     }

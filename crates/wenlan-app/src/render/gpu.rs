@@ -212,13 +212,24 @@ impl PagePipeline {
         let atlas = u32::min(4096, device.limits().max_texture_dimension_2d);
         let layers = device.limits().max_texture_array_layers as usize;
         ensure!(
-            unique.len() <= layers
-                && unique.iter().all(|id| {
-                    let pix = &frame.assets.images[id];
-                    u32::from(pix.width()) < atlas && u32::from(pix.height()) < atlas
-                }),
+            unique.len() <= layers,
             "visible images exceed the hybrid atlas; use software rendering"
         );
+        let mut uploads = Vec::with_capacity(unique.len());
+        for id in unique {
+            let source =
+                frame.assets.images.get(&id).ok_or_else(|| {
+                    anyhow::anyhow!("missing image asset for visible page: {id:?}")
+                })?;
+            ensure!(
+                source.width() > 0
+                    && source.height() > 0
+                    && u32::from(source.width()) < atlas
+                    && u32::from(source.height()) < atlas,
+                "visible image dimensions exceed the hybrid atlas; use software rendering"
+            );
+            uploads.push((id, source));
+        }
         let renderer = self.hybrid.get_or_insert_with(|| {
             let mut settings = vello_hybrid::RenderSettings::default();
             settings.atlas_config.atlas_size = (atlas, atlas);
@@ -233,11 +244,11 @@ impl PagePipeline {
                 settings,
             )
         });
-        for id in unique {
+        for (id, source) in uploads {
             // Hybrid 0.0.5 subtracts an epsilon and then a full pixel when clamping Pad.
             // A replicated right/bottom border keeps the last real texel addressable.
             // Geometry and inverse sampling transforms still use the original dimensions.
-            let source = &frame.assets.images[&id];
+
             let (w, h) = (source.width() + 1, source.height() + 1);
             let mut padded = vello_common::pixmap::Pixmap::new(w, h);
             let stride = usize::from(w);

@@ -75,24 +75,22 @@ fn one_rel<Rd: Read + Seek>(
     base: &Package<Rd>,
     part: &str,
     kind: &str,
-    required: bool,
 ) -> io::Result<Option<String>> {
     let mut rel = base
         .relationships(part)
         .iter()
         .filter(|r| !r.external && is_rel(&r.kind, kind));
     let first = rel.next().map(|r| r.target.clone());
-    if rel.next().is_some() || (required && first.is_none()) {
-        return Err(invalid(format!(
-            "missing or ambiguous {kind} relationship on {part}"
-        )));
+    if rel.next().is_some() {
+        return Err(invalid(format!("ambiguous {kind} relationship on {part}")));
     }
     Ok(first)
 }
 impl<Rd: Read + Seek> Presentation<Rd> {
     pub fn open(read: Rd, limits: Limits) -> io::Result<Self> {
         let mut base = Package::open(read, limits)?;
-        let main = one_rel(&base, "", "officeDocument", true)?.unwrap();
+        let main = one_rel(&base, "", "officeDocument")?
+            .ok_or_else(|| invalid("missing officeDocument relationship"))?;
         let t = read_part(&mut base, &main)?;
         if !t.nodes[0].is(P, "presentation") {
             return Err(invalid("not a PresentationML package"));
@@ -122,9 +120,11 @@ impl<Rd: Read + Seek> Presentation<Rd> {
                 if !seen.insert(id) || !parts.insert(part.clone()) {
                     return Err(invalid("duplicate slide identity"));
                 }
-                let layout = one_rel(&base, &part, "slideLayout", true)?.unwrap();
-                let master = one_rel(&base, &layout, "slideMaster", true)?.unwrap();
-                let notes = one_rel(&base, &part, "notesSlide", false)?;
+                let layout = one_rel(&base, &part, "slideLayout")?
+                    .ok_or_else(|| invalid("missing slideLayout relationship"))?;
+                let master = one_rel(&base, &layout, "slideMaster")?
+                    .ok_or_else(|| invalid("missing slideMaster relationship"))?;
+                let notes = one_rel(&base, &part, "notesSlide")?;
                 pages.push(SlideInfo {
                     id,
                     part,
@@ -339,6 +339,11 @@ impl<Rd: Read + Seek> Presentation<Rd> {
     }
     /// Resolve slide/layout/master placeholders, inherited geometry and paragraph formatting.
     pub fn resolved_layer(&mut self, page: PageId) -> io::Result<Layer> {
+        self.resolved_layer_with_owners(page)
+            .map(|(layer, _)| layer)
+    }
+    /// Relationship IDs for a resolved object's media are local to its original part.
+    pub fn resolved_layer_with_owners(&mut self, page: PageId) -> io::Result<(Layer, Vec<String>)> {
         let parts = self.slide(page)?.clone();
         let master = self.layer(&parts.master)?;
         let layout = self.layer(&parts.layout)?;
@@ -430,6 +435,7 @@ impl<Rd: Read + Seek> Presentation<Rd> {
                 }
             }
         }
+        let mut owners = Vec::new();
         if slide.show_master_shapes {
             let mut shared: Vec<_> = if layout.show_master_shapes {
                 master
@@ -440,16 +446,19 @@ impl<Rd: Read + Seek> Presentation<Rd> {
             } else {
                 vec![]
             };
+            owners.resize(shared.len(), parts.master);
             shared.extend(
                 layout
                     .objects
                     .into_iter()
                     .filter(|o| o.placeholder.is_none()),
             );
+            owners.resize(shared.len(), parts.layout);
             shared.append(&mut slide.objects);
             slide.objects = shared;
         }
-        Ok(slide)
+        owners.resize(slide.objects.len(), parts.part);
+        Ok((slide, owners))
     }
     pub fn set_run(
         &mut self,

@@ -3,6 +3,104 @@ use std::{fs, io::Read};
 use tempfile::tempdir;
 
 #[test]
+fn save_targets_preserve_suffix_and_only_replace_the_confirmed_disk_revision() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut local = Local::open(&tmp.path().join("profile"))?;
+    assert_eq!(file_name_with_extension("笔记", "md")?, "笔记.md");
+    assert_eq!(file_name_with_extension("报表.XLSX", "xlsx")?, "报表.XLSX");
+    assert_eq!(
+        path_with_extension(&tmp.path().join("稿"), "TXT")?,
+        tmp.path().join("稿.txt")
+    );
+    for name in ["", "  ", ".md", "foo.", "子目录/a", "CON.md", "test.txt"] {
+        assert!(file_name_with_extension(name, "md").is_err(), "{name}");
+    }
+    let path = tmp.path().join("稿.MD");
+    let absent = SaveTarget::new_file(path.clone());
+    assert!(!absent.replaces_existing());
+    fs::write(&path, "先到的原件")?;
+    assert!(local.save_to_target(&absent, "草稿".as_bytes()).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "先到的原件");
+    let selected = SaveTarget::existing(&path)?;
+    assert!(selected.replaces_existing());
+    fs::write(&path, "外部修改")?;
+    assert!(local.save_to_target(&selected, "草稿".as_bytes()).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "外部修改");
+    let selected = SaveTarget::existing(&path)?;
+    fs::rename(&path, tmp.path().join("原身份.md"))?;
+    fs::write(&path, "外部修改")?;
+    assert!(local.save_to_target(&selected, "草稿".as_bytes()).is_err());
+    let selected = SaveTarget::existing(&path)?;
+    let result = local.save_to_target(&selected, "写入".as_bytes())?.metadata;
+    let mut backup = String::new();
+    local
+        .db
+        .file_center()?
+        .backup_reader(result.id)?
+        .read_to_string(&mut backup)?;
+    assert_eq!(backup, "外部修改");
+    let mut bound = local.bind(&result)?;
+    local.store_draft(&mut bound, "未保存修改".as_bytes())?;
+    let selected = SaveTarget::existing(&path)?;
+    assert!(
+        local
+            .save_to_target(&selected, "另一个文档".as_bytes())
+            .is_err()
+    );
+    local.save_bound_to_target(&mut bound, &selected, "未保存修改".as_bytes())?;
+    assert_eq!(fs::read_to_string(&path)?, "未保存修改");
+    assert!(!bound.dirty);
+    assert!(local.load_draft(&bound)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn six_untitled_formats_create_exclusively_across_windows() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("工作目录");
+    fs::create_dir(&dir)?;
+    let profile = tmp.path().join("profile");
+    let local = Local::open(&profile)?;
+    for ext in ["docx", "xlsx", "pptx", "pdf", "md", "txt"] {
+        let name = format!("未命名.{ext}");
+        let first = local.create_untitled(&dir, ext, b"first")?.metadata;
+        assert_eq!(first.path, dir.join(&name));
+        let second = local.create_untitled(&dir, ext, b"second")?.metadata;
+        assert_eq!(second.path, dir.join(format!("未命名 (2).{ext}")));
+        assert_eq!(fs::read(&first.path)?, b"first");
+        assert_eq!(fs::read(&second.path)?, b"second");
+    }
+    let barrier = std::sync::Barrier::new(4);
+    let outputs = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            let (dir, profile, barrier) = (&dir, &profile, &barrier);
+            handles.push(scope.spawn(move || -> Result<PathBuf> {
+                let worker = Local::worker(profile)?;
+                barrier.wait();
+                Ok(worker.create_untitled(dir, "txt", &[index])?.metadata.path)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for (i, p) in outputs.iter().enumerate() {
+        assert_eq!(fs::read(p)?, [i as u8]);
+    }
+    assert_eq!(
+        outputs
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+    assert!(local.db.file_center()?.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn rejected_first_binding_leaves_no_hidden_page_or_journal_revision() -> Result<()> {
     let tmp = tempdir()?;
     let path = tmp.path().join("稿.md");
@@ -251,11 +349,7 @@ fn closed_files_retain_distinct_directory_and_recent_save_labels_after_restart()
     let listing = local.list("")?;
     let recent = local.recent()?;
     for rows in [&listing, &recent] {
-        for (target, state) in
-            sources
-                .iter()
-                .zip(["已绑定", "已写回 · SHA-256", "本地草稿 · 待写回"])
-        {
+        for (target, state) in sources.iter().zip(["已打开", "已保存", "未保存"]) {
             assert_eq!(
                 rows.iter()
                     .find(|r| r.path == *target)
@@ -288,7 +382,7 @@ fn closed_files_retain_distinct_directory_and_recent_save_labels_after_restart()
             .find(|r| r.path == sources[1])
             .unwrap()
             .save_label(),
-        Some("已绑定")
+        Some("已打开")
     );
     Ok(())
 }
@@ -591,5 +685,32 @@ fn authorized_roots_browse_exclusive_creation_recycle_restore_and_import() -> Re
             .is_err()
     );
     assert!(!parked.join("越界.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn discarding_an_old_tab_leaves_the_other_windows_newer_recovery_draft() -> Result<()> {
+    let tmp = tempdir()?;
+    let profile = tmp.path().join("profile");
+    let path = tmp.path().join("并发.md");
+    fs::write(&path, "原件")?;
+    let mut one = Local::open(&profile)?;
+    let file = one.inspect(&path)?.metadata;
+    let mut old = one.bind(&file)?;
+    one.store_draft(&mut old, "第一窗".as_bytes())?;
+    let mut two = Local::worker(&profile)?;
+    let mut current = two.bind(&file)?;
+    two.store_draft(&mut current, "第二窗更新".as_bytes())?;
+    one.discard_draft(&old)?;
+    let mut text = String::new();
+    two.load_draft(&current)?
+        .unwrap()
+        .read_to_string(&mut text)?;
+    assert_eq!(text, "第二窗更新");
+    assert_eq!(fs::read_to_string(&path)?, "原件");
+    two.discard_draft(&current)?;
+    assert!(one.store_draft(&mut old, "过期写入".as_bytes()).is_err());
+    let reopened = two.bind(&file)?;
+    assert!(!reopened.dirty && reopened.revision > current.revision);
     Ok(())
 }

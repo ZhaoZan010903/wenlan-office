@@ -63,14 +63,37 @@ fn registry_exposes_language_specific_and_conservative_fallback_tiers() -> io::R
     let mut d = Document::open(format!("```{rare}\nif x 341 \"text\"\n```"))?;
     let tokens = d.highlight(0)?;
     for token in [
-        ColorToken::FileMarkdown,
-        ColorToken::FilePpt,
-        ColorToken::FileExcel,
+        ColorToken::SyntaxKeyword,
+        ColorToken::SyntaxNumber,
+        ColorToken::SyntaxString,
     ] {
         assert!(tokens.iter().any(|t| t.color == token))
     }
     Ok(())
 }
+#[test]
+fn rust_sample_exposes_all_seven_syntax_roles() -> io::Result<()> {
+    use ColorToken::*;
+    let mut doc=Document::open("~~~rust\n#[inline]\npub fn patch_line(n: usize) -> usize {\n // 回写\n debug!(\"UTF-8\"); n + 64\n}\n~~~".into())?;
+    let spans = doc.highlight(0)?;
+    let roles = spans
+        .iter()
+        .map(|s| s.color)
+        .collect::<std::collections::HashSet<_>>();
+    for expected in [
+        SyntaxKeyword,
+        SyntaxFunction,
+        SyntaxType,
+        SyntaxString,
+        SyntaxNumber,
+        SyntaxMacro,
+        SyntaxComment,
+    ] {
+        assert!(roles.contains(&expected), "missing {expected:?}: {spans:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn across_mark_preview_replacement_removes_empty_wrappers_in_one_undo() -> io::Result<()> {
     let src = "# head\n\n系**统**输出";

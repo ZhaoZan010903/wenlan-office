@@ -96,7 +96,7 @@ impl FormulaBook {
             return Ok(false);
         }
         let Some(Entry::Formula(f)) = self.entries.get_mut(&key) else {
-            unreachable!()
+            return Err(invalid());
         };
         for i in detached {
             let r = &mut f.refs[i];

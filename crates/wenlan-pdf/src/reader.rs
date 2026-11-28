@@ -115,8 +115,10 @@ impl PdfDocument {
         let digest: [u8; 32] = hash.finalize().into();
         let file_id = match binding {
             Some(id) => id,
-            None => FileId::from_u128(u128::from_be_bytes(digest[..16].try_into().unwrap()).max(1))
-                .map_err(invalid)?,
+            None => FileId::from_u128(
+                u128::from_be_bytes(digest[..16].try_into().map_err(invalid)?).max(1),
+            )
+            .map_err(invalid)?,
         };
         preflight::envelope(&buf, &limits, cancel)?;
         let parsed = Document::load_mem_with_options(
@@ -227,6 +229,15 @@ impl PdfDocument {
         new_id: FileId,
         cancel: &AtomicBool,
     ) -> io::Result<FileId> {
+        self.copy_original_with_progress(destination, new_id, cancel, &mut |_, _| {})
+    }
+    pub fn copy_original_with_progress(
+        &self,
+        destination: &Path,
+        new_id: FileId,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> io::Result<FileId> {
         if new_id == self.file_id {
             return Err(invalid("a PDF copy needs its own file identity"));
         }
@@ -236,9 +247,12 @@ impl PdfDocument {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        let mut written = 0;
         for chunk in self.snapshot.chunks(32 * 1024) {
             cancelled(cancel)?;
             stage.write_all(chunk)?;
+            written += chunk.len();
+            progress(written, self.snapshot.len());
         }
         stage.as_file().sync_all()?;
         cancelled(cancel)?;
@@ -437,7 +451,7 @@ impl PageTree<'_> {
                 key.update(id.0.to_be_bytes());
                 key.update(id.1.to_be_bytes());
                 let page_id = PageId(u128::from_be_bytes(
-                    key.finalize()[..16].try_into().unwrap(),
+                    key.finalize()[..16].try_into().map_err(invalid)?,
                 ));
                 self.pages.push(PageInfo {
                     id: page_id,

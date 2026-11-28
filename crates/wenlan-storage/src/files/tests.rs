@@ -291,6 +291,183 @@ fn links_in_parent_components_are_rejected_before_using_their_target() -> Result
     assert!(!outside.join("new.md").exists());
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn listing_uses_only_metadata_and_opening_a_shared_writer_allows_later_writes() -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let f = Fixture::new()?;
+    let center = f.center()?;
+    let path = f.root.join("正在同步的资料.txt");
+    fs::write(&path, b"abc")?;
+    let exclusive = OpenOptions::new().write(true).share_mode(0).open(&path)?;
+    let rows = center.list_selected_directory(&f.root)?;
+    assert!(
+        rows.iter()
+            .any(|r| r.path == path && r.bytes == 3 && !r.directory)
+    );
+    assert!(center.open_path(&path).is_err());
+    drop(exclusive);
+    let mut writer = OpenOptions::new()
+        .append(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&path)?;
+    let mut opened = center.open_path(&path)?;
+    assert_eq!(opened.metadata.bytes, 3);
+    writer.write_all(b"def")?;
+    writer.flush()?;
+    let mut content = String::new();
+    opened.reader.read_to_string(&mut content)?;
+    assert_eq!(content, "abc");
+    assert_eq!(
+        opened.metadata.sha256,
+        <[u8; 32]>::from(Sha256::digest(content.as_bytes()))
+    );
+    assert_eq!(fs::read(&path)?, b"abcdef");
+    drop(writer);
+    assert!(
+        center
+            .prepare_save(
+                opened.metadata.id,
+                opened.metadata.sha256,
+                None,
+                b"own".as_slice()
+            )
+            .is_err()
+    );
+    let fresh = center.open_path(&path)?;
+    assert_eq!(bytes(fresh.reader)?, b"abcdef");
+    Ok(())
+}
+
+#[test]
+fn one_vanished_or_inaccessible_entry_leaves_its_accessible_sibling_visible() -> Result<()> {
+    let f = Fixture::new()?;
+    let center = f.center()?;
+    let remaining = f.root.join("正常.txt");
+    let disappearing = f.root.join("消失的入口");
+    fs::write(&remaining, b"visible")?;
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&disappearing)
+            .arg(&f.profile)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "could not create a junction fixture"
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&f.profile, &disappearing)?;
+    let mut entries = fs::read_dir(&f.root)?.collect::<Vec<_>>();
+    #[cfg(windows)]
+    fs::remove_dir(&disappearing)?;
+    #[cfg(unix)]
+    fs::remove_file(&disappearing)?;
+    entries.push(Err(io::ErrorKind::PermissionDenied.into()));
+    entries.push(Err(io::ErrorKind::NotFound.into()));
+    let rows = center.directory_rows(entries);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, remaining);
+    Ok(())
+}
+
+#[test]
+fn shared_writer_between_inspection_and_binding_cannot_pair_new_bytes_with_an_old_digest()
+-> Result<()> {
+    let f = Fixture::new()?;
+    let center = f.center()?;
+    let path = f.root.join("同步中的稿件.md");
+    fs::write(&path, b"version A")?;
+    let (write_now, wait_for_open) = std::sync::mpsc::sync_channel(0);
+    let (writer_ready, wait_for_writer) = std::sync::mpsc::sync_channel(0);
+    let opened = std::thread::scope(|scope| -> Result<OpenFile> {
+        let writer_path = &path;
+        let writer = scope.spawn(move || -> Result<()> {
+            let mut writer = fs::OpenOptions::new().write(true).open(writer_path)?;
+            writer_ready.send(())?;
+            wait_for_open.recv()?;
+            writer.write_all(b"version B")?;
+            writer.sync_all()?;
+            Ok(())
+        });
+        wait_for_writer.recv()?;
+        let opened = center.open_path(&path);
+        write_now.send(())?;
+        writer.join().unwrap()?;
+        opened
+    })?;
+    let state = center.bind_document(&opened.metadata, DocumentId::from_u128(11)?)?;
+    let parsed = bytes(opened.reader)?;
+    assert!(!state.dirty);
+    assert_eq!(parsed, b"version A");
+    assert_eq!(state.base, Some(Sha256::digest(&parsed).into()));
+    assert_eq!(fs::read(&path)?, b"version B");
+    let conflict = center
+        .prepare_save(
+            opened.metadata.id,
+            opened.metadata.sha256,
+            None,
+            b"edit".as_slice(),
+        )
+        .unwrap_err();
+    assert!(conflict.is::<OriginalChanged>());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a local Windows cloud sync root with placeholders"]
+fn configured_cloud_root_can_be_selected_and_listed_without_hydration() -> Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os("WENLAN_TEST_CLOUD_ROOT").context("set WENLAN_TEST_CLOUD_ROOT")?,
+    );
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_ONEDRIVE,
+    };
+    // fsutil exposes the physical tag even under Windows' legacy placeholder masking.
+    // The application itself should work both with and without that masking.
+    let result = std::process::Command::new("fsutil.exe")
+        .args(["reparsepoint", "query"])
+        .arg(&root)
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "unable to query configured cloud root"
+    );
+    let report = String::from_utf8_lossy(&result.stdout).replace('\0', "");
+    let root_tag = report
+        .split_whitespace()
+        .find_map(|s| {
+            s.strip_prefix("0x")
+                .and_then(|n| u32::from_str_radix(n, 16).ok())
+        })
+        .context("Windows did not return a reparse tag")?;
+    ensure!(
+        root_tag == IO_REPARSE_TAG_ONEDRIVE
+            || root_tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD,
+        "configured path must be a tagged cloud sync root; observed {root_tag:#x}"
+    );
+    let f = Fixture::new()?;
+    let center = f.center()?;
+    center.select_root(&root)?;
+    let rows = center.list("")?;
+    ensure!(
+        !rows.is_empty(),
+        "expected entries in the configured cloud root"
+    );
+    println!(
+        "cloud directory selected; root tag={root_tag:#x}, entries listed={}, user file contents read=0",
+        rows.len()
+    );
+    Ok(())
+}
 #[test]
 fn streaming_exceeds_old_32_mib_limit_and_archived_base_survives_external_change() -> Result<()> {
     let f = Fixture::new()?;

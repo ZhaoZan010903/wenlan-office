@@ -359,8 +359,9 @@ impl Filter {
             if start > end {
                 return;
             }
-            let last = spans.last_mut().unwrap();
-            if last.1 + 1 == start {
+            if let Some(last) = spans.last_mut()
+                && last.1.checked_add(1) == Some(start)
+            {
                 last.1 = end;
             } else {
                 spans.push((start, end));

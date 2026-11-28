@@ -1,67 +1,43 @@
 use super::*;
 use crate::ui::Button as B;
+use crate::ui::floating_scroll;
 use iced::{
     Alignment, Length,
-    widget::{Column, Row, canvas, column, container, image, row, scrollable},
+    widget::{Column, Row, canvas, column, container, image, row},
 };
 use wenlan_model::drawing::ColorToken as T;
 fn label_for(kind: PageTextKind) -> &'static str {
     match kind {
         PageTextKind::Text => "可选择文字",
-        PageTextKind::MissingUnicodeMapping => "缺失 CMap · 文字只读",
-        PageTextKind::ScannedImage => "扫描图像 · 无文字层",
-        PageTextKind::GraphicsOnly => "矢量图页 · 无文字层",
+        PageTextKind::MissingUnicodeMapping => "此页文字暂不可选",
+        PageTextKind::ScannedImage => "扫描页",
+        PageTextKind::GraphicsOnly => "图形页",
         PageTextKind::Blank => "空白页",
     }
 }
 impl PdfView {
-    pub(super) fn controls<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, PdfMessage> {
+    pub(super) fn controls<'a>(
+        &'a self,
+        ui: &'a UiTheme,
+        sidebar_width: f32,
+        drawer_width: f32,
+    ) -> Element<'a, PdfMessage> {
         use PdfMessage as M;
         let mut top = Column::new().spacing(4).padding([3, 10]);
-        let tools = match self.tab {
-            PdfTab::Read => row![
-                ui.action("导航", M::ToggleSidebar, B::Plain),
-                ui.action("适合页宽", M::Zoom(Zoom::FitWidth), B::Plain),
-                ui.action("整页", M::Zoom(Zoom::FitPage), B::Plain),
-                ui.action("查找", M::Find, B::Plain),
-                ui.action("复制选区", M::CopySelection, B::Plain)
-            ],
-            PdfTab::Annotate => row![
-                ui.action(
-                    "文本高亮",
-                    M::AddHighlight(ui.model.color(T::Warning)),
-                    B::Plain
-                ),
-                ui.action(
-                    "便签",
-                    M::NoteMode,
-                    if self.note_mode { B::Active } else { B::Plain }
-                ),
-                ui.action(
-                    "批注列表",
-                    M::Comments,
-                    if self.comments { B::Active } else { B::Plain }
-                )
-            ],
-            PdfTab::Organize => row![
-                ui.action("左旋", M::Rotate(-90), B::Plain),
-                ui.action("右旋", M::Rotate(90), B::Plain),
-                ui.action("前移", M::Move(-1), B::Plain),
-                ui.action("后移", M::Move(1), B::Plain),
-                ui.action("删除页", M::Delete, B::Danger),
-                text_input("1,3-5", &self.range)
-                    .id("wenlan-pdf-range")
-                    .on_input(M::Range)
-                    .width(74)
-                    .size(12),
-                ui.action("提取", M::Extract, B::Plain),
-                ui.action("合并", M::Merge, B::Plain)
-            ],
+        if self.tab == PdfTab::Organize {
+            top = top.push(
+                row![
+                    ui.label("提取页码", 12., T::ImportantText),
+                    text_input("1,3-5", &self.range)
+                        .id("wenlan-pdf-range")
+                        .on_input(M::Range)
+                        .width(110)
+                        .size(12)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(6),
+            );
         }
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .wrap();
-        top = top.push(container(tools).center_x(Length::Fill));
         if self.show_find {
             let n = self.hits.hits.len();
             let count = if self.searching {
@@ -113,7 +89,7 @@ impl PdfView {
         if let Some(note) = &self.opened_note {
             top = top.push(
                 row![
-                    scrollable(ui.label(note, 13., T::Text))
+                    floating_scroll(ui.label(note, 13., T::Text))
                         .height(64)
                         .width(Length::Fill),
                     ui.action("关闭便签", M::CancelNote, B::Plain)
@@ -124,13 +100,13 @@ impl PdfView {
         if self.delete_confirm || self.original_confirm || self.copy_confirm.is_some() {
             let (msg, yes, no) = if self.delete_confirm {
                 (
-                    "从当前草稿移除这一页？",
+                    "从文档中移除这一页？",
                     M::ConfirmDelete(true),
                     M::ConfirmDelete(false),
                 )
             } else if self.original_confirm {
                 (
-                    "写回会替换磁盘原件。保存前将核对摘要并备份。",
+                    "将更改保存到原文件？你可以在历史备份中恢复上一次的版本。",
                     M::WriteOriginal,
                     M::CancelCopy,
                 )
@@ -158,7 +134,7 @@ impl PdfView {
         let panel = ui.panel(T::Toolbar, Some(T::Border), 0., false);
         let top = container(top).width(Length::Fill).style(move |_| panel);
         let mut content = Row::new().height(Length::Fill);
-        if self.sidebar {
+        if sidebar_width > 0.5 {
             let mut nav = column![
                 row![
                     ui.action(
@@ -176,9 +152,11 @@ impl PdfView {
             ]
             .spacing(8)
             .padding(8);
-            if self.outlines {
+            if self.outlines
+                && let Some(sheet) = self.history.sheets.get(self.page)
+            {
                 let mut items = Column::new().spacing(4);
-                let sheet = &self.history.sheets[self.page];
+
                 let mut outline = sheet
                     .source
                     .nav
@@ -224,7 +202,7 @@ impl PdfView {
                 if count == 0 {
                     items = items.push(ui.label("文稿未设置书签", 12., T::SecondaryText));
                 }
-                nav = nav.push(scrollable(items));
+                nav = nav.push(floating_scroll(items));
             } else {
                 let mut pages = Column::new().spacing(8);
                 for (i, handle) in &self.scene.thumbs {
@@ -257,15 +235,17 @@ impl PdfView {
                     pages = pages.push(
                         iced::widget::mouse_area(thumb)
                             .on_press(M::Goto(*i))
+                            .on_right_press(M::ContextPage(*i))
                             .interaction(iced::mouse::Interaction::Pointer),
                     );
                 }
-                nav = nav.push(scrollable(pages));
+                nav = nav.push(floating_scroll(pages));
             }
             let bg = ui.panel(T::Sidebar, Some(T::Border), 0., false);
             content = content.push(
                 container(nav)
-                    .width(142)
+                    .width(sidebar_width)
+                    .clip(true)
                     .height(Length::Fill)
                     .style(move |_| bg),
             );
@@ -276,13 +256,22 @@ impl PdfView {
                 .height(Length::Fill),
         );
 
-        if self.comments {
+        if drawer_width > 0.5
+            && let Some(sheet) = self.history.sheets.get(self.page)
+        {
             use wenlan_pdf::annotations::Annotation;
-            let sheet = &self.history.sheets[self.page];
+
             let mut entries = Column::new().spacing(7);
             for original in self.scene.notes.get(&self.page).into_iter().flatten() {
                 let label = match original {
                     Annotation::Highlight { .. } => "文本高亮",
+                    Annotation::TextLine { strike, .. } => {
+                        if *strike {
+                            "删除线"
+                        } else {
+                            "下划线"
+                        }
+                    }
                     Annotation::Note { contents, .. } => contents,
                 };
                 entries = entries.push(ui.label(label, 13., T::Text));
@@ -290,6 +279,13 @@ impl PdfView {
             for mark in &sheet.marks {
                 let label = match mark {
                     Mark::Highlight(..) => "文本高亮",
+                    Mark::TextLine(_, _, strike) => {
+                        if *strike {
+                            "删除线"
+                        } else {
+                            "下划线"
+                        }
+                    }
                     Mark::Note(_, s) => s.as_str(),
                 };
                 entries = entries.push(ui.label(label, 13., T::Text));
@@ -308,12 +304,13 @@ impl PdfView {
                             ui.action("×", M::Comments, B::Plain)
                         ]
                         .align_y(Alignment::Center),
-                        scrollable(entries).height(Length::Fill)
+                        floating_scroll(entries).height(Length::Fill)
                     ]
                     .spacing(10),
                 )
                 .padding(10)
-                .width(180)
+                .width(drawer_width)
+                .clip(true)
                 .height(Length::Fill)
                 .style(move |_| side),
             );
@@ -358,13 +355,13 @@ impl PdfView {
 
     pub fn status_controls<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, PdfMessage> {
         use PdfMessage as M;
-        let kind = self
-            .scene
-            .layers
-            .get(&self.page)
-            .map_or("读取页面…", |l| label_for(l.kind));
+        let kind = match self.scene.layers.get(&self.page) {
+            Some(layer) => label_for(layer.kind),
+            None if self.rendering => "读取页面…",
+            None => "文字层不可用",
+        };
         let page = format!("/ {}", self.page_count());
-        row![
+        let mut controls = row![
             ui.action("‹", M::Goto(self.page.saturating_sub(1)), B::Plain)
                 .padding([0, 6]),
             text_input("页", &self.jump)
@@ -377,20 +374,36 @@ impl PdfView {
             ui.label(page, 12., T::SecondaryText),
             ui.action(
                 "›",
-                M::Goto((self.page + 1).min(self.page_count() - 1)),
+                M::Goto((self.page + 1).min(self.page_count().saturating_sub(1))),
                 B::Plain
             )
             .padding([0, 6]),
-            ui.label(kind, 11., T::SecondaryText),
-            iced::widget::Space::new().width(Length::Fill),
-            self.zoom_picker(ui)
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into()
+            ui.label(kind, 11., T::SecondaryText)
+        ];
+        if let Some((summary, details)) = self.scene.warning_text() {
+            let panel = ui.panel(T::Popover, Some(T::Border), 4., true);
+            let hint = iced::widget::tooltip(
+                ui.label(summary, 12., T::ImportantText),
+                ui.label(details, 12., T::Text),
+                iced::widget::tooltip::Position::Top,
+            )
+            .padding(8)
+            .gap(4)
+            .snap_within_viewport(true)
+            .style(move |_| panel);
+            controls = controls.push(hint);
+        }
+        controls
+            .push(iced::widget::Space::new().width(Length::Fill))
+            .push(self.zoom_picker(ui))
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
     }
     fn page_label(&self, i: usize) -> String {
-        let s = &self.history.sheets[i];
+        let Some(s) = self.history.sheets.get(i) else {
+            return "页面不可用".into();
+        };
         let label = s
             .source
             .nav

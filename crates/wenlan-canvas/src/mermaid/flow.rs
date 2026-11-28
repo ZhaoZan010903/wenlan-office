@@ -508,7 +508,8 @@ pub(super) fn parse(
     if !stack.is_empty() {
         return Err(lines
             .last()
-            .unwrap()
+            .copied()
+            .unwrap_or(Statement { text: "", start: 0 })
             .err(DiagnosticKind::Syntax, "missing subgraph end"));
     }
     if g.nodes.is_empty() && g.lanes.is_empty() {

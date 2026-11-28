@@ -444,8 +444,23 @@ impl Document {
             self.table_insert_below()
         }
     }
-    pub fn set_alignment(&mut self, col: usize, align: Alignment) -> io::Result<()> {
+    pub fn current_column(&self) -> Option<usize> {
+        let line = self.line_range(self.line_at(self.view.head))?;
+        let offset = self.view.head.saturating_sub(line.start);
+        let columns = cells(&self.source[line]);
+        let last = columns.len().checked_sub(1)?;
+        Some(
+            columns
+                .iter()
+                .position(|cell| offset <= cell.end)
+                .unwrap_or(last),
+        )
+    }
+    fn column_separator(&self, col: usize) -> Option<Range<usize>> {
         let b = &self.blocks[self.block_at(self.view.head)];
+        if b.kind != BlockKind::Table {
+            return None;
+        }
         for ln in b.lines.clone() {
             let l = self.lines[ln];
             let raw = &self.source[l.start..l.end];
@@ -458,24 +473,36 @@ impl Document {
             {
                 continue;
             }
-            let r = cs
-                .get(col)
-                .ok_or_else(|| invalid("invalid column"))?
-                .clone();
+            let r = cs.get(col)?.clone();
             let s = &raw[r.clone()];
             let pad = s.len() - s.trim_start().len();
             let start = l.start + r.start + pad;
-            return self.replace(
-                start..start + s.trim().len(),
-                match align {
-                    Alignment::Default => "---",
-                    Alignment::Left => ":---",
-                    Alignment::Center => ":---:",
-                    Alignment::Right => "---:",
-                },
-            );
+            return Some(start..start + s.trim().len());
         }
-        Err(invalid("missing table separator"))
+        None
+    }
+    pub fn current_alignment(&self) -> Option<Alignment> {
+        let marker = &self.source[self.column_separator(self.current_column()?)?];
+        Some(match (marker.starts_with(':'), marker.ends_with(':')) {
+            (true, true) => Alignment::Center,
+            (true, false) => Alignment::Left,
+            (false, true) => Alignment::Right,
+            _ => Alignment::Default,
+        })
+    }
+    pub fn set_alignment(&mut self, col: usize, align: Alignment) -> io::Result<()> {
+        let separator = self
+            .column_separator(col)
+            .ok_or_else(|| invalid("missing table separator or column"))?;
+        self.replace(
+            separator,
+            match align {
+                Alignment::Default => "---",
+                Alignment::Left => ":---",
+                Alignment::Center => ":---:",
+                Alignment::Right => "---:",
+            },
+        )
     }
     pub fn align_pipes(&mut self) -> io::Result<()> {
         self.align_pipes_with(|s| {

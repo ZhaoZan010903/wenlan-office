@@ -80,8 +80,18 @@ impl Builder {
 }
 impl TextDocument {
     pub fn replace_all(&mut self, needle: &str, value: &str, token: &AtomicBool) -> Result<usize> {
+        self.replace_options(needle, value, true, false, token, |_| {})
+    }
+    pub fn replace_options(
+        &mut self,
+        needle: &str,
+        value: &str,
+        case_sensitive: bool,
+        regex: bool,
+        token: &AtomicBool,
+        progress: impl FnMut(usize),
+    ) -> Result<usize> {
         let mut positions = tempfile::tempfile()?;
-        let pattern_len = tree::normalized(needle).len();
         let physical = project(value, self.state.preferred);
         let new_len = tree::normalized(value).len();
         let mut marks = self.state.marks.iter().copied().peekable();
@@ -89,22 +99,24 @@ impl TextDocument {
         let (mut old_pos, mut new_pos) = (0, 0usize);
         let count = {
             let mut offsets = BufWriter::new(&mut positions);
-            let count = self.search(needle, token, |r| {
-                offsets.write_all(&(r.start as u64).to_le_bytes())?;
-                while marks.peek().is_some_and(|p| *p < r.start) {
-                    if let Some(p) = marks.next() {
-                        mapped.insert(new_pos + p - old_pos);
+            let count =
+                self.search_options(needle, case_sensitive, regex, token, progress, |r| {
+                    offsets.write_all(&(r.start as u64).to_le_bytes())?;
+                    offsets.write_all(&(r.end as u64).to_le_bytes())?;
+                    while marks.peek().is_some_and(|p| *p < r.start) {
+                        if let Some(p) = marks.next() {
+                            mapped.insert(new_pos + p - old_pos);
+                        }
                     }
-                }
-                new_pos += r.start - old_pos;
-                while marks.peek().is_some_and(|p| *p < r.end) {
-                    marks.next();
-                    mapped.insert(new_pos);
-                }
-                new_pos += new_len;
-                old_pos = r.end;
-                Ok(true)
-            })?;
+                    new_pos += r.start - old_pos;
+                    while marks.peek().is_some_and(|p| *p < r.end) {
+                        marks.next();
+                        mapped.insert(new_pos);
+                    }
+                    new_pos += new_len;
+                    old_pos = r.end;
+                    Ok(true)
+                })?;
             offsets.flush()?;
             count
         };
@@ -123,7 +135,9 @@ impl TextDocument {
             let mut b = [0; 8];
             offsets.read_exact(&mut b)?;
             let i = usize::try_from(u64::from_le_bytes(b)).map_err(|_| Error::Offset)?;
-            Ok(Some(i..i + pattern_len))
+            offsets.read_exact(&mut b)?;
+            let end = usize::try_from(u64::from_le_bytes(b)).map_err(|_| Error::Offset)?;
+            Ok(Some(i..end))
         };
         let mut active = next()?;
         let mut base = 0;
@@ -176,6 +190,12 @@ impl TextDocument {
             base = end;
             Ok(())
         })?;
+        if let Some(r) = active
+            && r.is_empty()
+            && r.end == self.len_utf16()
+        {
+            builder.append(&replacement, enc)?;
+        }
         builder.flush(true)?;
         let mut state = self.state.clone();
         state.root = builder.root;

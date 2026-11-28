@@ -174,7 +174,9 @@ pub fn mail_merge(
             if last.child("w", "pPr").is_none() {
                 last.children.insert(0, Content::Element(word("pPr")));
             }
-            let props = last.child_mut("w", "pPr").unwrap();
+            let props = last
+                .child_mut("w", "pPr")
+                .ok_or_else(|| invalid("missing paragraph properties"))?;
             let at = props
                 .children
                 .iter()
@@ -327,8 +329,9 @@ impl Substitution<'_> {
                 } else if let Some(code) = remap_reference(instruction, self.names)? {
                     node.set_attr("w:instr", code);
                 }
-            } else if node.is("w", "r") && node.child("w", "fldChar").is_some() {
-                let marker = node.child("w", "fldChar").unwrap();
+            } else if node.is("w", "r")
+                && let Some(marker) = node.child("w", "fldChar")
+            {
                 if marker.attr("w:fldCharType") != Some("begin") {
                     return Err(invalid(
                         "field crosses an unsupported paragraph or container boundary",

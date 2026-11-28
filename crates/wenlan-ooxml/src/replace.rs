@@ -145,7 +145,9 @@ fn run<R: Read + Seek>(
     if let Scope::Word(_, settings) = &scope {
         for path in settings {
             scan::walk(pkg.part(path)?, |open, nodes| {
-                let n = nodes.last().unwrap();
+                let n = nodes
+                    .last()
+                    .ok_or_else(|| invalid("missing settings element"))?;
                 if open
                     && n.is(scan::Ns::Word, "documentProtection")
                     && matches!(n.attr("w:enforcement"), Some("true" | "on" | "1"))

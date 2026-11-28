@@ -23,9 +23,9 @@ pub struct DirectoryRow {
 impl DirectoryRow {
     pub fn save_label(&self) -> Option<&'static str> {
         self.save_state.map(|state| match state {
-            FileSaveState::Bound => "已绑定",
-            FileSaveState::Draft => "本地草稿 · 待写回",
-            FileSaveState::Written => "已写回 · SHA-256",
+            FileSaveState::Bound => "已打开",
+            FileSaveState::Draft => "未保存",
+            FileSaveState::Written => "已保存",
         })
     }
 }
@@ -41,12 +41,10 @@ pub struct BackupRow {
     pub bytes: u64,
     pub digest: [u8; 32],
     pub latest: bool,
+    pub time_label: String,
 }
-fn modified(p: &Path) -> u64 {
-    fs::symlink_metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|s| s.duration_since(UNIX_EPOCH).ok())
+fn modified(time: Option<SystemTime>) -> u64 {
+    time.and_then(|s| s.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs())
 }
 
@@ -77,7 +75,7 @@ impl Local {
             if center.parked(&e.path)? {
                 continue;
             }
-            let modified = modified(&e.path);
+            let modified = modified(e.modified);
             let save_state = if e.directory {
                 None
             } else {
@@ -106,7 +104,7 @@ impl Local {
             if m.is_file() {
                 let save_state = center.recorded_save_state(&path)?;
                 rows.push(DirectoryRow {
-                    modified: modified(&path),
+                    modified: modified(m.modified().ok()),
                     path,
                     directory: false,
                     bytes: m.len(),
@@ -120,8 +118,16 @@ impl Local {
         self.db.file_center()?.create_directory(relative, name)
     }
     pub fn create_file(&self, relative: &str, name: &str) -> Result<OpenFile> {
+        self.create_file_with_content(relative, name, io::empty())
+    }
+    pub fn create_file_with_content(
+        &self,
+        relative: &str,
+        name: &str,
+        data: impl Read,
+    ) -> Result<OpenFile> {
         let center = self.db.file_center()?;
-        let intent = center.prepare_new_relative(relative, name, None, io::empty())?;
+        let intent = center.prepare_new_relative(relative, name, None, data)?;
         let id = center.publish(intent)?;
         center.open_recent(id)
     }
@@ -148,18 +154,47 @@ impl Local {
     }
     pub fn backups(&self) -> Result<Vec<BackupRow>> {
         let conn = self.db.connection();
-        let mut q=conn.prepare("SELECT f.file_id,f.path,a.byte_len,b.sha256,b.sha256=latest.sha256 FROM file_backup_versions b JOIN files f USING(file_id) JOIN blobs a USING(sha256) JOIN file_backups latest ON latest.file_id=b.file_id ORDER BY b.seq DESC")?;
+        let mut q=conn.prepare("WITH versions(file_id,sha256,seq) AS (
+             SELECT file_id,sha256,seq FROM file_backup_versions
+             UNION ALL SELECT l.file_id,l.sha256,9223372036854775807 FROM file_backups l
+             WHERE NOT EXISTS(SELECT 1 FROM file_backup_versions v WHERE v.file_id=l.file_id AND v.sha256=l.sha256)
+         ) SELECT f.file_id,f.path,a.byte_len,b.sha256,b.sha256=latest.sha256,
+             datetime(t.captured_at,'unixepoch','localtime') FROM versions b JOIN files f USING(file_id)
+           JOIN blobs a USING(sha256) JOIN file_backups latest ON latest.file_id=b.file_id
+           LEFT JOIN file_backup_times t ON t.file_id=b.file_id AND t.sha256=b.sha256
+           ORDER BY t.captured_at DESC,b.seq DESC,f.path")?;
         let mut rows = q.query([])?;
         let mut out = vec![];
+        let center = self.db.file_center()?;
         while let Some(row) = rows.next()? {
             let id = FileId::from_bytes(row.get(0)?)?;
             let p: String = row.get(1)?;
+            let digest = row.get(3)?;
+            let time_label = match row.get::<_, Option<String>>(5)? {
+                Some(stamp) => format!("备份于 {stamp}"),
+                None => match center
+                    .archived_object_modified(digest)
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                {
+                    Some(age) => {
+                        let stamp: Option<String> = conn.query_row(
+                            "SELECT datetime(?,'unixepoch','localtime')",
+                            [age.as_secs()],
+                            |r| r.get(0),
+                        )?;
+                        stamp.map_or_else(|| "时间未记录".into(), |s| format!("归档文件修改于 {s}"))
+                    }
+                    None => "时间未记录".into(),
+                },
+            };
             out.push(BackupRow {
                 id,
                 path: p.into(),
                 bytes: row.get(2)?,
-                digest: row.get(3)?,
+                digest,
                 latest: row.get(4)?,
+                time_label,
             });
         }
         Ok(out)
@@ -179,10 +214,7 @@ impl Local {
             [id.to_bytes()],
             |r| r.get(0),
         )?;
-        ensure!(
-            !pending,
-            "save or export the active local draft before restoring its original"
-        );
+        ensure!(!pending, "请先保存修改或另存副本，再恢复原件");
         let expected: [u8; 32] = self.db.connection().query_row(
             "SELECT observed_sha FROM files WHERE file_id=? AND trashed=0",
             [id.to_bytes()],
@@ -219,7 +251,7 @@ impl Local {
         }
         let mut metadata = file.clone();
         if state.dirty {
-            metadata.sha256 = state.base.context("missing original digest")?;
+            metadata.sha256 = state.base.context("无法确认原件版本，请重新打开文件")?;
         }
         let wrote:bool=self.db.connection().query_row("SELECT EXISTS(SELECT 1 FROM write_receipts WHERE file_id=? AND sha256=? AND output_rev=?)",params![file.id.to_bytes(),metadata.sha256,state.saved_revision],|r|r.get(0))?;
         Ok(Some(DiskBinding {
@@ -289,7 +321,7 @@ impl Local {
         };
         let b = self.db.file_center()?.bind_document(file, doc)?;
         let mut metadata = file.clone();
-        metadata.sha256 = b.base.context("missing original digest")?;
+        metadata.sha256 = b.base.context("无法确认原件版本，请重新打开文件")?;
         let wrote:bool=self.db.connection().query_row("SELECT EXISTS(SELECT 1 FROM write_receipts WHERE file_id=? AND sha256=? AND output_rev=?)",params![key,metadata.sha256,b.saved_revision],|r|r.get(0))?;
         tx.commit()?;
         Ok(DiskBinding {
@@ -320,6 +352,28 @@ impl Local {
         tx.commit()?;
         file.rewind()?;
         Ok(Some(file))
+    }
+    /// Discard only this tab's private revision. Leave another window's
+    /// newer draft intact, including a revision created after the prompt opened.
+    pub fn discard_draft(&self, b: &DiskBinding) -> Result<()> {
+        if !b.dirty {
+            return Ok(());
+        }
+        self.db.connection().write_immediate(|tx| {
+            let changed = tx.execute(
+                "UPDATE bindings SET dirty=0,close_acknowledged=0,current_doc_rev=current_doc_rev+1,
+                    saved_doc_rev=current_doc_rev+1 WHERE file_id=? AND doc_id=?
+                    AND current_doc_rev=? AND dirty=1 AND base_sha256=?",
+                params![b.file.id.to_bytes(), b.doc.to_bytes(), b.revision, b.file.sha256],
+            )?;
+            if changed == 1 {
+                tx.execute(
+                    "DELETE FROM desktop_draft_chunks WHERE file_id=?",
+                    [b.file.id.to_bytes()],
+                )?;
+            }
+            Ok(())
+        })
     }
     pub fn store_draft(&mut self, b: &mut DiskBinding, mut data: impl Read) -> Result<()> {
         let key = b.file.id.to_bytes();
@@ -359,7 +413,7 @@ impl Local {
             params![key, index],
         )? > 0;
         let revision = if changed || !b.dirty {
-            current.checked_add(1).context("revision overflow")?
+            current.checked_add(1).context("无法继续保存，请另存副本")?
         } else {
             current
         };
@@ -372,7 +426,7 @@ impl Local {
     }
     pub fn save(&mut self, b: &mut DiskBinding, data: impl Read) -> Result<()> {
         self.store_draft(b, data)?;
-        let file = self.load_draft(b)?.context("saved draft missing")?;
+        let file = self.load_draft(b)?.context("找不到本次修改，请重新保存")?;
         let center = self.db.file_center()?;
         let intent =
             center.prepare_save(b.file.id, b.file.sha256, Some((b.doc, b.revision)), file)?;
@@ -411,6 +465,6 @@ fn verify_snapshot(tx: &rusqlite::Transaction<'_>, b: &DiskBinding) -> Result<()
         ],
         |row| row.get(0),
     )?;
-    ensure!(matches, "另一个窗口已更改这份草稿");
+    ensure!(matches, "另一个窗口已更改这份文档");
     Ok(())
 }

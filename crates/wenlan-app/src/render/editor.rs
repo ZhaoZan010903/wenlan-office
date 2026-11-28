@@ -43,15 +43,20 @@ pub fn editor_list(scene: &TextScene) -> Result<(DisplayList, Assets)> {
         items.push(solid_rect(*b, ColorToken::Selected));
     }
     for run in &scene.runs {
-        if run.glyphs.is_empty() {
+        let Some(bounds) = run
+            .glyphs
+            .iter()
+            .map(|g| g.cluster.clone())
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+        else {
             continue;
-        }
+        };
         assets
             .fonts
             .entry(run.font_id)
             .or_insert_with(|| vello_common::peniko::Blob::new(run.font.clone()));
-        let start = run.glyphs.iter().map(|g| g.cluster.start).min().unwrap();
-        let end = run.glyphs.iter().map(|g| g.cluster.end).max().unwrap();
+        let start = bounds.start;
+        let end = bounds.end;
         let text = scene
             .text
             .get(start..end)

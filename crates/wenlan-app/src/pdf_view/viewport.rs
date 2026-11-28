@@ -1,5 +1,5 @@
 use super::{PdfMessage as M, PdfView, document::Mark};
-use crate::ui::UiTheme;
+use crate::ui::{UiTheme, motion};
 use iced::{
     Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse,
     widget::{
@@ -39,6 +39,24 @@ impl Program<M> for Paper<'_> {
                     bounds.width.into(),
                     bounds.height.into(),
                 )));
+            }
+            Event::Window(iced::window::Event::RedrawRequested(_))
+                if self.pdf.motion_enabled
+                    && (self
+                        .pdf
+                        .arrival
+                        .is_some_and(|at| at.elapsed().as_millis() < 880)
+                        || self.pdf.scene.tiles.iter().any(|t| {
+                            t.appeared.is_some_and(|at| at.elapsed() < motion::DURATION)
+                        })) =>
+            {
+                return Some(Action::request_redraw_at(
+                    std::time::Instant::now() + std::time::Duration::from_millis(16),
+                ));
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let (x, y) = at(position?);
+                M::ContextPage(self.pdf.layout.at(x, y)?)
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let (x, y) = at(position?);
@@ -87,9 +105,11 @@ impl Program<M> for Paper<'_> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let pdf = self.pdf;
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.ui.color(T::AppShell));
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.ui.color(T::CodeGutter));
         for page in pdf.layout.visible() {
-            let p = pdf.layout.pages[page];
+            let Some(p) = pdf.layout.pages.get(page) else {
+                continue;
+            };
             let x = (p.x - pdf.layout.offset[0]) as f32;
             let y = (p.y - pdf.layout.offset[1]) as f32;
             let wh = Size::new(p.width as f32, p.height as f32);
@@ -99,10 +119,12 @@ impl Program<M> for Paper<'_> {
                 self.ui.color(T::Border),
             );
             frame.fill_rectangle(Point::new(x, y), wh, self.ui.color(T::Paper));
-            let sheet = &pdf.history.sheets[page];
+            let Some(sheet) = pdf.history.sheets.get(page) else {
+                continue;
+            };
             for tile in &pdf.scene.tiles {
                 if tile.page == page
-                    && tile.id == sheet.id()
+                    && Some(tile.id) == sheet.id()
                     && tile.turn == sheet.turn
                     && tile.scale == p.scale
                     && tile.dpi == pdf.dpi
@@ -115,7 +137,16 @@ impl Program<M> for Paper<'_> {
                             width: tile.rect.width as f32 * factor,
                             height: tile.rect.height as f32 * factor,
                         },
-                        &tile.handle,
+                        iced::advanced::image::Image::new(tile.handle.clone()).opacity(
+                            if pdf.motion_enabled {
+                                let t = tile.appeared.map_or(1., |at| {
+                                    at.elapsed().as_secs_f32() / motion::DURATION.as_secs_f32()
+                                });
+                                motion::ease(t)
+                            } else {
+                                1.
+                            },
+                        ),
                     );
                 }
             }
@@ -125,6 +156,25 @@ impl Program<M> for Paper<'_> {
                         Mark::Highlight(quads, c) => {
                             for q in quads.iter() {
                                 polygon(&mut frame, &vp, *q, Color::from_rgba8(c.r, c.g, c.b, 0.4))
+                            }
+                        }
+                        Mark::TextLine(quads, c, strike) => {
+                            for q in quads.iter() {
+                                let q = vp.to_view_quad(*q);
+                                let t = if *strike { 0.5 } else { 0.08 };
+                                let pt = |a: P, b: P| {
+                                    Point::new(
+                                        (a.x + (b.x - a.x) * t) as f32,
+                                        (a.y + (b.y - a.y) * t) as f32,
+                                    )
+                                };
+                                let [a, b, c0, d] = q.points;
+                                frame.stroke(
+                                    &Path::line(pt(c0, a), pt(d, b)),
+                                    iced::widget::canvas::Stroke::default()
+                                        .with_color(Color::from_rgba8(c.r, c.g, c.b, 1.))
+                                        .with_width(1.3),
+                                );
                             }
                         }
                         Mark::Note(at, _) => {
@@ -172,12 +222,20 @@ impl Program<M> for Paper<'_> {
                 if let Some((pg, hit)) = &pdf.selection
                     && *pg == page
                 {
+                    let flash = pdf
+                        .arrival
+                        .filter(|_| pdf.motion_enabled)
+                        .map_or(0., |start| {
+                            (1. - start.elapsed().as_secs_f32() / 0.88).clamp(0., 1.)
+                        });
                     for q in &hit.quads {
                         polygon(
                             &mut frame,
                             &vp,
                             *q,
-                            self.ui.color(T::Interaction).scale_alpha(0.36),
+                            self.ui
+                                .color(T::Interaction)
+                                .scale_alpha(0.36 + 0.28 * flash),
                         );
                     }
                 }

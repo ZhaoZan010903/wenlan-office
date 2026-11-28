@@ -1,5 +1,6 @@
 //! Local PDF reading and editing. Public coordinates are unrotated PDF user-space units.
 pub mod annotations;
+mod fonts;
 pub mod geometry;
 pub mod navigation;
 pub mod pages;

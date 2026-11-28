@@ -235,7 +235,7 @@ fn fill(p: drawing::Paint, theme: &Theme, rule: FillRule) -> Fill {
     let c = p.resolve(theme);
     Fill {
         paint: rgb::Color::new(c.r, c.g, c.b).into(),
-        opacity: NormalizedF32::new(f32::from(c.a) / 255.).unwrap(),
+        opacity: NormalizedF32::new(f32::from(c.a) / 255.).unwrap_or(NormalizedF32::ONE),
         rule,
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use iced::widget::column;
-fn size(b: u64) -> String {
+use wenlan_app::ui::floating_scroll;
+pub(super) fn size(b: u64) -> String {
     if b >= 1 << 20 {
         format!("{:.1} MiB", b as f64 / 1048576.)
     } else if b >= 1024 {
@@ -9,7 +10,7 @@ fn size(b: u64) -> String {
         format!("{b} B")
     }
 }
-fn modified(stamp: u64) -> String {
+pub(super) fn modified(stamp: u64) -> String {
     if stamp == 0 {
         return "—".into();
     }
@@ -59,9 +60,10 @@ impl Shell {
     }
     pub(super) fn center(&self) -> E<'_> {
         let title = match self.nav {
-            Nav::Home => "首页",
+            Nav::Home => "新建与开始",
             Nav::Recent | Nav::Folder => "文件",
-            Nav::Tree | Nav::Favorites => "澜阁",
+            Nav::Tree => "文稿目录",
+            Nav::Favorites => "收藏",
             Nav::Backups | Nav::Trash => "备份",
             Nav::Settings => "设置",
         };
@@ -70,183 +72,26 @@ impl Shell {
             row![self.ui.heading(title, 23.), Space::new().width(Fill)].align_y(Alignment::Center);
         if matches!(self.nav, Nav::Home | Nav::Recent | Nav::Folder) {
             heading = heading.push(self.ui.action(
-                "打开文件",
+                "打开电脑文件…",
                 Msg::Act(Act::PickFile),
-                Button::Outline,
+                Button::Primary,
             ));
         }
         content = content.push(heading);
         let home = self.nav == Nav::Home;
         if home {
-            content = content
-                .push(self.ui.heading("新建文档", 16.))
-                .push(self.cards(&self.file_cards(), self.width - 104.))
-                .push(self.ui.heading("澜阁创作", 16.))
-                .push(self.cards(&self.creation_cards(), self.width - 104.));
+            content = content.push(self.cards(&self.file_cards(false), self.width - 104.));
         }
         match self.nav {
             Nav::Home | Nav::Recent | Nav::Folder => {
-                let in_folder = self.nav == Nav::Folder;
-                if in_folder {
-                    content = content.push(self.breadcrumbs());
-                    let mut tools =
-                        row![self.chip("打开文件夹…", Msg::Act(Act::AddRoot), false)].spacing(5);
-                    if self.root.is_some() {
-                        tools = tools
-                            .push(self.chip(
-                                "新建文件夹",
-                                Msg::Act(Act::Form(Form::NewFolder)),
-                                false,
-                            ))
-                            .push(self.chip(
-                                "+ Markdown",
-                                Msg::Act(Act::Form(Form::NewInFolder("md".into()))),
-                                false,
-                            ))
-                            .push(self.chip(
-                                "+ TXT",
-                                Msg::Act(Act::Form(Form::NewInFolder("txt".into()))),
-                                false,
-                            ));
-                    }
-                    content = content.push(tools);
-                } else {
-                    content = content.push(
-                        self.ui
-                            .heading(if home { "最近打开" } else { "最近使用" }, 16.),
-                    );
-                }
-                let files = if in_folder {
-                    &self.entries
-                } else {
-                    &self.recent
-                };
-                let mut table = Column::new();
-                let compact = self.width < 850.;
-                let mut header = row![
-                    self.ui
-                        .label("名称", 12., T::SecondaryText)
-                        .width(Length::FillPortion(4))
-                ]
-                .spacing(10);
-                if !compact {
-                    header = header
-                        .push(
-                            self.ui
-                                .label(
-                                    if in_folder { "大小" } else { "位置" },
-                                    12.,
-                                    T::SecondaryText,
-                                )
-                                .width(Length::FillPortion(3)),
-                        )
-                        .push(self.ui.label("修改日期", 12., T::SecondaryText).width(90));
-                }
-                if in_folder {
-                    header = header.push(Space::new().width(44));
-                }
-                table = table.push(
-                    self.panel(header.padding([6, 10]), T::Sidebar, None, 0., false)
-                        .width(Fill),
-                );
-                for f in files.iter().take(if home { 12 } else { usize::MAX }) {
-                    let name = f.path.file_name().unwrap_or_default().to_string_lossy();
-                    let relative = self
-                        .root
-                        .as_ref()
-                        .and_then(|p| f.path.strip_prefix(p).ok())
-                        .map(|p| p.to_string_lossy().replace('\\', "/"));
-                    let msg = Msg::Act(if f.directory {
-                        Act::Folder(relative.clone().unwrap_or_default())
-                    } else {
-                        Act::Open(f.path.clone())
-                    });
-                    let name = shorten(&name, if compact { 23 } else { 45 });
-                    let leading = if f.directory {
-                        button(
-                            row![
-                                self.glyph('\u{E8B7}', 20., T::Primary),
-                                self.ui.label(name, 13., T::Text)
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(7),
-                        )
-                        .on_press(msg)
-                        .padding([4, 5])
-                        .style(button::text)
-                        .into()
-                    } else {
-                        self.named(Icon::path(&f.path), name, msg, 22.)
-                    };
-                    let mut line = row![container(leading).width(Length::FillPortion(4))]
-                        .align_y(Alignment::Center)
-                        .spacing(10);
-                    if !compact {
-                        let location = if in_folder {
-                            if f.directory {
-                                "—".into()
-                            } else {
-                                size(f.bytes)
-                            }
-                        } else {
-                            display_path(f.path.parent().unwrap_or(Path::new("")), 52)
-                        };
-                        line = line
-                            .push(
-                                self.ui
-                                    .label(location, 12., T::SecondaryText)
-                                    .width(Length::FillPortion(3)),
-                            )
-                            .push(
-                                self.ui
-                                    .label(modified(f.modified), 12., T::SecondaryText)
-                                    .width(90),
-                            );
-                    }
-                    if in_folder && let Some(rel) = relative {
-                        line = line.push(self.chip(
-                            "更多",
-                            Msg::Act(Act::FileMenu(rel, f.directory)),
-                            false,
-                        ));
-                    }
-                    table = table.push(line.padding([2, 10]));
-                    table = table.push(self.ui.rule());
-                }
-                if home {
-                    for page in self.recent_pages.iter().take(8) {
-                        let line = row![
-                            container(self.named(
-                                Icon::manuscript(&page.kind),
-                                &page.title,
-                                Msg::Act(Act::Note(page.id)),
-                                22.
-                            ))
-                            .width(Length::FillPortion(4)),
-                            self.ui
-                                .label("澜阁", 12., T::SecondaryText)
-                                .width(Length::FillPortion(3)),
-                            Space::new().width(90)
-                        ]
-                        .align_y(Alignment::Center)
-                        .padding([2, 10]);
-                        table = table.push(line).push(self.ui.rule());
-                    }
-                }
-                if files.is_empty() && (!home || self.recent_pages.is_empty()) {
-                    table = table.push(self.empty(if in_folder {
-                        "此文件夹为空"
-                    } else {
-                        "暂无最近打开的文件"
-                    }));
-                }
-                content = content.push(
-                    self.panel(table, T::Paper, Some(T::Border), 4., false)
-                        .width(Fill),
-                );
+                content = content.push(self.file_listing(home, self.nav == Nav::Folder));
             }
             Nav::Tree | Nav::Favorites => {
                 content = content.push(self.space_controls());
+                if Local::legacy_path().is_some() {
+                    content =
+                        content.push(self.chip("迁入旧版文稿", Msg::Act(Act::Migrate), false));
+                }
                 if self.nav == Nav::Tree {
                     content = content.push(self.cards(
                         &self.creation_cards(),
@@ -309,7 +154,7 @@ impl Shell {
                 content = content.push(
                     row![
                         self.chip(
-                            "历史备份",
+                            "原件历史快照",
                             Msg::Act(Act::Nav(Nav::Backups)),
                             self.nav == Nav::Backups
                         ),
@@ -324,25 +169,80 @@ impl Shell {
                 let mut list = Column::new();
                 let mut count = 0;
                 if self.nav == Nav::Backups {
+                    if let Some(path) = &self.center_state.history {
+                        content = content.push(
+                            row![
+                                self.ui.label(display_path(path, 64), 13., T::Text),
+                                self.chip(
+                                    "所有文件",
+                                    Msg::Center(crate::shell::center::Action::AllBackups),
+                                    false
+                                )
+                            ]
+                            .spacing(8),
+                        );
+                    }
                     for b in &self.backups {
+                        if self
+                            .center_state
+                            .history
+                            .as_ref()
+                            .is_some_and(|p| *p != b.path)
+                        {
+                            continue;
+                        }
                         let name = b.path.file_name().unwrap_or_default().to_string_lossy();
                         list = list
                             .push(
                                 row![
-                                    Icon::path(&b.path).view(22.),
-                                    self.ui.label(shorten(&name, 32), 13., T::Text).width(Fill),
+                                    Icon::path(&b.path).view(26.),
+                                    column![
+                                        self.ui.label(shorten(&name, 32), 13., T::Text),
+                                        self.ui.label(
+                                            display_path(&b.path, usize::MAX),
+                                            12.,
+                                            T::SecondaryText
+                                        ),
+                                        self.ui.label(&b.time_label, 12., T::SecondaryText)
+                                    ]
+                                    .spacing(2)
+                                    .width(Fill),
                                     self.ui.label(
                                         format!(
                                             "{} · {}",
                                             if b.latest {
-                                                "最近备份"
+                                                "保存前 · 最近"
                                             } else {
-                                                "历史备份"
+                                                "保存前"
                                             },
                                             size(b.bytes)
                                         ),
                                         12.,
                                         T::SecondaryText
+                                    ),
+                                    self.ui.badge(
+                                        match self.center_state.integrity.get(&(b.id, b.digest)) {
+                                            Some(true) => "校验完整",
+                                            Some(false) => "校验失败",
+                                            None => "待校验",
+                                        },
+                                        T::Sidebar,
+                                        if self.center_state.integrity.get(&(b.id, b.digest))
+                                            == Some(&true)
+                                        {
+                                            T::FileExcel
+                                        } else {
+                                            T::SecondaryText
+                                        }
+                                    ),
+                                    self.chip(
+                                        "只读预览",
+                                        Msg::Center(crate::shell::center::Action::Preview(
+                                            b.id,
+                                            b.digest,
+                                            b.path.clone()
+                                        )),
+                                        false
                                     ),
                                     self.chip(
                                         "导出",
@@ -350,7 +250,7 @@ impl Shell {
                                         false
                                     ),
                                     self.chip(
-                                        "恢复",
+                                        "恢复此版本",
                                         Msg::Act(Act::RestoreBackup(b.id, b.digest)),
                                         false
                                     )
@@ -363,33 +263,26 @@ impl Shell {
                         count += 1;
                     }
                 } else {
-                    for (depth, p) in self.page_tree(true) {
-                        if depth > 0 {
-                            continue;
-                        }
-                        list = list
-                            .push(
-                                row![
-                                    Icon::manuscript(&p.kind).view(22.),
-                                    self.ui.label(&p.title, 13., T::Text).width(Fill),
-                                    self.chip("恢复", Msg::Act(Act::TrashNote(p.id, false)), false)
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center)
-                                .padding(6),
-                            )
-                            .push(self.ui.rule());
-                        count += 1;
-                    }
                     for f in &self.trash {
                         list = list
                             .push(
                                 row![
-                                    Icon::path(&f.original).view(22.),
+                                    Icon::path(&f.original).view(26.),
                                     self.ui
                                         .label(display_path(&f.original, 64), 13., T::Text)
                                         .width(Fill),
-                                    self.chip("恢复", Msg::Act(Act::Restore(f.key.clone())), false)
+                                    self.chip(
+                                        "放回原处",
+                                        Msg::Act(Act::Restore(f.key.clone())),
+                                        false
+                                    ),
+                                    self.chip(
+                                        "彻底删除",
+                                        Msg::Center(crate::shell::center::Action::AskPurge(
+                                            f.key.clone()
+                                        )),
+                                        false
+                                    )
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center)
@@ -409,60 +302,35 @@ impl Shell {
                 content = content.push(list);
             }
             Nav::Settings => {
-                content = content
-                    .push(self.ui.heading("文件与文稿", 16.))
-                    .push(self.ui.label("常用文件夹", 13., T::ImportantText));
-                for root in &self.roots {
-                    content = content.push(
-                        row![
-                            self.ui
-                                .label(display_path(root, 56), 13., T::Text)
-                                .width(Fill),
-                            self.chip("移除", Msg::Act(Act::RemoveRoot(root.clone())), false)
-                        ]
-                        .align_y(Alignment::Center),
-                    );
-                }
-                content = content.push(self.ui.action(
-                    "添加文件夹…",
-                    Msg::Act(Act::AddRoot),
-                    Button::Outline,
-                ));
-                if Local::legacy_path().is_some() {
-                    content = content.push(self.ui.action(
-                        "迁入旧版文稿…",
-                        Msg::Act(Act::Migrate),
-                        Button::Outline,
-                    ));
-                }
+                content = content.push(self.preferences());
             }
         }
-        let main = scrollable(content.padding(if self.width < 800. { 12 } else { 24 }))
+        let main = floating_scroll(content.padding(if self.width < 800. { 12 } else { 24 }))
             .width(Fill)
             .height(Fill);
         if matches!(
             self.nav,
             Nav::Recent | Nav::Folder | Nav::Tree | Nav::Favorites
         ) {
-            let navigator = self.channel_navigation();
-            if self.width < 750. {
-                column![container(navigator).max_height(115), main].into()
-            } else {
-                row![container(navigator).width(185).height(Fill), main].into()
-            }
+            row![self.files_sidebar(self.channel_navigation()), main].into()
         } else {
             main.into()
         }
     }
-    pub(super) fn file_cards(&self) -> [(&'static str, Icon, Act); 6] {
+    pub(in crate::shell) fn file_cards(&self, in_folder: bool) -> [(&'static str, Icon, Act); 3] {
         [
-            ("Word 文档", Icon::Word, Act::NewFile("docx".into())),
-            ("Excel 表格", Icon::Excel, Act::NewFile("xlsx".into())),
-            ("PPT 演示", Icon::Ppt, Act::NewFile("pptx".into())),
-            ("PDF 文档", Icon::Pdf, Act::NewFile("pdf".into())),
-            ("Markdown", Icon::Markdown, Act::NewFile("md".into())),
-            ("TXT 文本", Icon::Txt, Act::NewFile("txt".into())),
+            ("Markdown", Icon::Markdown, "md"),
+            ("TXT 文本", Icon::Txt, "txt"),
+            ("PDF 文档", Icon::Pdf, "pdf"),
         ]
+        .map(|(title, icon, ext)| {
+            let action = if in_folder {
+                Act::Form(Form::NewInFolder(ext.into()))
+            } else {
+                Act::NewFile(ext.into())
+            };
+            (title, icon, action)
+        })
     }
     pub(super) fn creation_cards(&self) -> [(&'static str, Icon, Act); 5] {
         [
@@ -491,11 +359,11 @@ impl Shell {
             ));
         }
         row = row.push(self.chip("+ 新建空间", Msg::Act(Act::Form(Form::NewSpace)), false));
-        scrollable(row)
+        floating_scroll(row)
             .direction(widget::scrollable::Direction::Horizontal(Default::default()))
             .into()
     }
-    fn empty<'a>(&self, label: &str) -> E<'a> {
+    pub(super) fn empty<'a>(&self, label: &str) -> E<'a> {
         container(self.ui.label(label, 13., T::SecondaryText))
             .padding(18)
             .width(Fill)
@@ -504,10 +372,11 @@ impl Shell {
     pub(super) fn cards<'a>(&self, cards: &[(&str, Icon, Act)], available: f32) -> E<'a> {
         let cols = ((available / 133.).floor() as usize).clamp(2, cards.len());
         let mut out = Column::new().spacing(7);
-        for group in cards.chunks(cols) {
+        for (r, group) in cards.chunks(cols).enumerate() {
             let mut group_row = Row::new().spacing(8);
-            for (label, icon, act) in group {
-                let card = row![icon.view(34.), self.ui.heading(*label, 13.)]
+            for (c, (label, icon, act)) in group.iter().enumerate() {
+                let focused = self.menu && self.interactions.modal_index == Some(r * cols + c);
+                let card = row![icon.view(38.), self.ui.heading(*label, 13.)]
                     .spacing(8)
                     .align_y(Alignment::Center);
                 let ui = self.ui.clone();
@@ -526,7 +395,7 @@ impl Shell {
                                 } else {
                                     T::Card
                                 },
-                                Some(T::Border),
+                                Some(if focused { T::Focus } else { T::Border }),
                                 5.,
                                 false,
                             );
@@ -545,9 +414,9 @@ impl Shell {
         }
         out.into()
     }
-    fn breadcrumbs(&self) -> E<'_> {
+    pub(super) fn breadcrumbs(&self) -> E<'_> {
         let mut crumbs =
-            row![self.chip("此电脑", Msg::Act(Act::AddRoot), false)].align_y(Alignment::Center);
+            row![self.ui.label("此电脑", 13., T::SecondaryText)].align_y(Alignment::Center);
         if let Some(root) = &self.root {
             let name = root
                 .file_name()
@@ -567,80 +436,115 @@ impl Shell {
                         false,
                     ));
             }
-            if !self.relative.is_empty() {
-                crumbs = crumbs.push(self.chip("上一级", Msg::Act(Act::Up), false));
-            }
         }
-        scrollable(crumbs)
+        floating_scroll(crumbs)
             .direction(widget::scrollable::Direction::Horizontal(Default::default()))
             .into()
     }
     fn folder_branch<'a>(&self, relative: &Path, depth: usize, active: bool) -> E<'a> {
         let name = relative.file_name().unwrap_or_default().to_string_lossy();
         let indent = depth.min(5) * 7;
-        row![
-            Space::new().width(indent as f32),
-            self.chip(
-                format!("› {}", shorten(&name, 15 - depth.min(5))),
-                Msg::Act(Act::Folder(relative.to_string_lossy().replace('\\', "/"))),
-                active
-            )
-        ]
+        self.nav_row(
+            format!("› {}", shorten(&name, 15 - depth.min(5))),
+            Msg::Act(Act::Folder(relative.to_string_lossy().replace('\\', "/"))),
+            active,
+        )
+        .padding(iced::Padding {
+            left: 9. + indent as f32,
+            ..iced::Padding::from([5, 9])
+        })
         .into()
     }
+    pub(super) fn nav_row<'a>(
+        &self,
+        title: impl Into<String>,
+        msg: Msg,
+        active: bool,
+    ) -> iced::widget::Button<'a, Msg> {
+        self.ui
+            .action(
+                title,
+                msg,
+                if active {
+                    Button::Active
+                } else {
+                    Button::Plain
+                },
+            )
+            .width(Fill)
+    }
     fn channel_navigation(&self) -> E<'_> {
+        use crate::shell::center::{Action, FolderPlace};
         let mut list = Column::new().spacing(4);
         if matches!(self.nav, Nav::Tree | Nav::Favorites) {
-            list = list.push(self.ui.heading("我的澜阁", 14.));
+            list = list.push(self.ui.heading("本地文稿", 14.));
             for (label, nav) in [("知识目录", Nav::Tree), ("常用置顶", Nav::Favorites)] {
-                list = list.push(self.chip(label, Msg::Act(Act::Nav(nav)), self.nav == nav));
+                list = list.push(self.nav_row(label, Msg::Act(Act::Nav(nav)), self.nav == nav));
             }
         } else {
-            list = list.push(self.ui.heading("快速访问", 14.)).push(self.chip(
-                "最近使用",
-                Msg::Act(Act::Nav(Nav::Recent)),
-                self.nav == Nav::Recent,
-            ));
-            for (name, folder) in [("桌面", "Desktop"), ("我的文档", "Documents")] {
-                list = list.push(self.chip(name, Msg::Act(Act::KnownFolder(folder)), false));
+            list = list
+                .push(self.ui.heading("快速访问", 14.))
+                .push(self.nav_row(
+                    "最近使用",
+                    Msg::Act(Act::Nav(Nav::Recent)),
+                    self.nav == Nav::Recent,
+                ));
+            for (name, folder) in [
+                ("桌面", "Desktop"),
+                ("我的文档", "Documents"),
+                ("下载", "Downloads"),
+            ] {
+                let active = self.nav == Nav::Folder
+                    && self.center_state.place == Some(FolderPlace::Quick(folder));
+                list = list.push(self.nav_row(name, Msg::Act(Act::KnownFolder(folder)), active));
+                if active {
+                    list = self.folder_children(list);
+                }
             }
             list = list
                 .push(self.ui.rule())
                 .push(self.ui.heading("此电脑", 14.));
+            for drive in platform::computer_drives() {
+                let name = drive.display().to_string();
+                let active = self.nav == Nav::Folder
+                    && matches!(&self.center_state.place, Some(FolderPlace::Drive(p)) if *p == drive);
+                list =
+                    list.push(self.nav_row(name, Msg::Center(Action::BrowseDrive(drive)), active));
+                if active {
+                    list = self.folder_children(list);
+                }
+            }
+            list = list.push(self.ui.heading("常用文件夹", 14.));
             for root in &self.roots {
                 let name = root
                     .file_name()
                     .unwrap_or(root.as_os_str())
                     .to_string_lossy();
-                let selected_root = self.nav == Nav::Folder && self.root.as_ref() == Some(root);
-                list = list.push(self.chip(
+                let selected_root = self.nav == Nav::Folder
+                    && self.root.as_ref() == Some(root)
+                    && matches!(self.center_state.place, None | Some(FolderPlace::Favorite));
+                list = list.push(self.nav_row(
                     shorten(&name, 16),
                     Msg::Act(Act::SelectRoot(root.clone())),
                     selected_root && self.relative.is_empty(),
                 ));
                 if selected_root {
-                    let mut branch = PathBuf::new();
-                    let mut depth = 0;
-                    for component in Path::new(&self.relative).components() {
-                        branch.push(component);
-                        depth += 1;
-                        list = list.push(self.folder_branch(
-                            &branch,
-                            depth,
-                            branch == Path::new(&self.relative),
-                        ));
-                    }
-                    for folder in self.entries.iter().filter(|f| f.directory) {
-                        if let Ok(relative) = folder.path.strip_prefix(root) {
-                            list = list.push(self.folder_branch(relative, depth + 1, false));
-                        }
-                    }
+                    list = self.folder_children(list);
                 }
             }
-            list = list.push(self.chip("打开文件夹…", Msg::Act(Act::AddRoot), false));
+            list = list.push(self.nav_row(
+                "打开文件夹…",
+                Msg::Center(Action::BrowseFolder),
+                self.nav == Nav::Folder && self.center_state.place == Some(FolderPlace::Picked),
+            ));
+            if self.nav == Nav::Folder && self.center_state.place == Some(FolderPlace::Picked) {
+                list = self.folder_children(list);
+            }
         }
         self.panel(
-            scrollable(list.padding(12)).height(Fill),
+            floating_scroll(list.width(Fill).padding(12))
+                .width(Fill)
+                .height(Fill),
             T::Paper,
             None,
             0.,
@@ -650,8 +554,25 @@ impl Shell {
         .height(Fill)
         .into()
     }
+    fn folder_children<'a>(&self, mut list: Column<'a, Msg>) -> Column<'a, Msg> {
+        let Some(root) = &self.root else { return list };
+        let mut branch = PathBuf::new();
+        let mut depth = 0;
+        for component in Path::new(&self.relative).components() {
+            branch.push(component);
+            depth += 1;
+            list =
+                list.push(self.folder_branch(&branch, depth, branch == Path::new(&self.relative)));
+        }
+        for folder in self.entries.iter().filter(|f| f.directory) {
+            if let Ok(relative) = folder.path.strip_prefix(root) {
+                list = list.push(self.folder_branch(relative, depth + 1, false));
+            }
+        }
+        list
+    }
 }
-fn display_path(path: &Path, budget: usize) -> String {
+pub(super) fn display_path(path: &Path, budget: usize) -> String {
     let path = path.to_string_lossy();
     let value = path.strip_prefix(r"\\?\").unwrap_or(&path);
     let length = value.chars().count();

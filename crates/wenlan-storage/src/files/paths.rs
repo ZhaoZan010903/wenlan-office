@@ -73,18 +73,107 @@ pub(super) fn lexical(path: &Path) -> Result<()> {
 pub(super) fn regular(handle: &File, directory: bool) -> Result<()> {
     let m = handle.metadata()?;
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
+    if is_reparse(&m) {
         ensure!(
-            m.file_attributes() & 0x400 == 0,
-            "reparse points are not allowed"
+            allowed_tag(reparse_tag(handle)?),
+            "不支持符号链接或目录联接"
         );
     }
     ensure!(
-        !m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
+        entry_directory(&m) == Some(directory),
         "unexpected filesystem object"
     );
     Ok(())
+}
+
+pub(super) fn entry_directory(metadata: &fs::Metadata) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+        };
+        let attributes = metadata.file_attributes();
+        (attributes & FILE_ATTRIBUTE_DEVICE == 0)
+            .then_some(attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        (metadata.is_file() || metadata.is_dir()).then_some(metadata.is_dir())
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+fn allowed_tag(tag: u32) -> bool {
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+    !matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_reparse_policy_distinguishes_cloud_placeholders_from_links() {
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
+        IO_REPARSE_TAG_SYMLINK,
+    };
+    for variant in 0..=15 {
+        assert!(allowed_tag(IO_REPARSE_TAG_CLOUD | (variant << 12)));
+    }
+    assert!(allowed_tag(IO_REPARSE_TAG_ONEDRIVE));
+    assert!(!allowed_tag(IO_REPARSE_TAG_SYMLINK));
+    assert!(!allowed_tag(IO_REPARSE_TAG_MOUNT_POINT));
+}
+
+#[cfg(windows)]
+fn reparse_tag(handle: &File) -> Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: handle stays open and info is a writable buffer of the requested type and size.
+    #[allow(unsafe_code, reason = "Win32 tag query on a no-follow handle")]
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle().cast(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info.ReparseTag)
+}
+
+/// Normal directory entries already carry their size, attributes and timestamps.
+/// Only tagged entries need an additional metadata-only, no-follow query.
+pub(super) fn allowed_entry(path: &Path, metadata: &fs::Metadata) -> Result<bool> {
+    #[cfg(windows)]
+    if is_reparse(metadata) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        return Ok(allowed_tag(reparse_tag(&handle)?));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(!metadata.file_type().is_symlink())
 }
 /// Returns false when the name is now owned by a different object.
 pub(super) fn remove_artifact(
@@ -140,8 +229,15 @@ pub(super) fn remove_artifact(
     fs::remove_file(path)?;
     Ok(true)
 }
-fn open_handle(path: &Path, directory: bool, allow_delete: bool) -> Result<File> {
+fn open_handle(
+    path: &Path,
+    directory: bool,
+    allow_delete: bool,
+    allow_write: bool,
+) -> Result<File> {
+    #[cfg(unix)]
     let before = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
     ensure!(
         !before.file_type().is_symlink(),
         "symbolic links are not allowed"
@@ -157,8 +253,8 @@ fn open_handle(path: &Path, directory: bool, allow_delete: bool) -> Result<File>
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         options
             .custom_flags(
@@ -171,16 +267,35 @@ fn open_handle(path: &Path, directory: bool, allow_delete: bool) -> Result<File>
             )
             .share_mode(
                 FILE_SHARE_READ
-                    | if directory { FILE_SHARE_WRITE } else { 0 }
+                    | if allow_write { FILE_SHARE_WRITE } else { 0 }
                     | if allow_delete { FILE_SHARE_DELETE } else { 0 },
             );
+        if !directory {
+            options.access_mode(FILE_READ_ATTRIBUTES);
+        }
     }
     let file = options.open(path)?;
     regular(&file, directory)?;
+    #[cfg(windows)]
+    if !directory {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        // Windows can mask cloud tags for ordinary desktop processes. Always let
+        // the provider service the data read after checking the no-follow handle.
+        let reader = options
+            .access_mode(GENERIC_READ)
+            .custom_flags(0)
+            .open(path)?;
+        ensure!(
+            identity(&file)? == identity(&reader)?,
+            "文件在打开期间已被替换"
+        );
+        return Ok(reader);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = allow_delete;
+        let _ = (allow_delete, allow_write);
         ensure!(
             (before.dev(), before.ino()) == (file.metadata()?.dev(), file.metadata()?.ino()),
             "path changed during open"
@@ -216,15 +331,23 @@ impl DirectoryGuard {
         }
         let mut handles = Vec::with_capacity(components.len());
         for directory in components {
-            handles.push(open_handle(directory, true, false)?);
+            handles.push(open_handle(directory, true, false, true)?);
         }
         Ok(Self { _handles: handles })
     }
 }
 pub(crate) fn read_file(path: &Path, allow_delete: bool) -> Result<File> {
+    guarded_read(path, allow_delete, true)
+}
+
+pub(super) fn stable_read(path: &Path, allow_delete: bool) -> Result<File> {
+    guarded_read(path, allow_delete, false)
+}
+
+fn guarded_read(path: &Path, allow_delete: bool, allow_write: bool) -> Result<File> {
     lexical(path)?;
     let _guard = DirectoryGuard::acquire(path.parent().context("file has no parent")?)?;
-    open_handle(path, false, allow_delete)
+    open_handle(path, false, allow_delete, allow_write)
 }
 pub(super) fn identity(file: &File) -> Result<Vec<u8>> {
     #[cfg(windows)]
@@ -270,7 +393,12 @@ pub(super) fn object_identity(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let file = open_handle(path, m.is_dir(), true)?;
+    let file = open_handle(
+        path,
+        entry_directory(&m).context("unexpected filesystem object")?,
+        true,
+        true,
+    )?;
     Ok(Some(identity(&file)?))
 }
 pub(super) fn lock_handle(path: &Path) -> Result<File> {
@@ -307,18 +435,7 @@ pub(super) fn protect(profile: &Path, path: &Path) -> Result<()> {
     let _parent = DirectoryGuard::acquire(path.parent().context("no external parent")?)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "symbolic link is outside the file center"
-            );
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    metadata.file_attributes() & 0x400 == 0,
-                    "reparse point is outside the file center"
-                );
-            }
+            ensure!(allowed_entry(path, &metadata)?, "不支持符号链接或目录联接");
             let canonical = dunce::canonicalize(path)?;
             ensure!(
                 !within(profile, &canonical)? && !within(&canonical, profile)?,

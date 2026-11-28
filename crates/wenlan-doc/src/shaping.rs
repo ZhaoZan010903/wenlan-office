@@ -364,7 +364,13 @@ impl Shaper {
                 }
             }
             lines.push(ShapedLine {
-                range: line.text_range(),
+                // Parley measures an empty paragraph with a synthetic space.
+                // Source offsets still refer to the original zero-byte string.
+                range: if text.is_empty() {
+                    0..0
+                } else {
+                    line.text_range()
+                },
                 width: m.advance.into(),
                 height: (m.max_coord - m.min_coord).into(),
                 baseline: (m.baseline - m.min_coord).into(),

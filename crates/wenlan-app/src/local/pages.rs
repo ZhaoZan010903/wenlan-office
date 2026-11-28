@@ -134,7 +134,7 @@ impl Local {
                 ..Default::default()
             }),
             "board" => PageContent::Board(Default::default()),
-            _ => anyhow::bail!("未知的澜阁文稿类型"),
+            _ => anyhow::bail!("未知的文稿类型"),
         };
         let id = DocumentId::from_bytes(new_id())?;
         self.insert_page(id, title, parent, Change::content(id.to_bytes(), &content)?)

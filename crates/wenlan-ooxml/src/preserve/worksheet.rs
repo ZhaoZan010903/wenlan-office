@@ -192,7 +192,7 @@ pub(super) fn patch(
     let mut cached_value = None;
     let mut added_in_row = false;
     visit(source, |open, path| {
-        let n = path.last().unwrap();
+        let n = path.last().ok_or_else(|| invalid("missing XML element"))?;
         if path.len() == 1 && !n.is("worksheet") {
             return Err(invalid("expected worksheet"));
         }

@@ -39,7 +39,8 @@ impl IdMap {
                 h.update((part.len() as u64).to_le_bytes());
                 h.update(part.as_bytes());
             }
-            for attempt in 0u64.. {
+            let mut attempt = 0u64;
+            loop {
                 let mut d = h.clone();
                 d.update(attempt.to_le_bytes());
                 let digest = d.finalize();
@@ -49,8 +50,11 @@ impl IdMap {
                 if n != 0 && !self.used.contains(&n) {
                     return n;
                 }
+                attempt = attempt.wrapping_add(1);
+                if attempt == 0 {
+                    h.update(digest);
+                }
             }
-            unreachable!("all u64 collision suffixes exhausted")
         });
         self.entries.insert(tuple, id);
         self.used.insert(id);
@@ -105,10 +109,10 @@ pub(super) fn content(page: &Value, scope: &str, ids: &mut IdMap) -> Result<Page
 }
 
 fn workbook(c: &Value, scope: &str, ids: &mut IdMap) -> Result<Workbook> {
-    let fallback = json!([{"id":"sheet-1","name":"工作表1","cells":{}}]);
-    let rows = match c.get("sheets") {
+    let fallback = [json!({"id":"sheet-1","name":"工作表1","cells":{}})];
+    let rows: &[Value] = match c.get("sheets") {
         Some(Value::Array(a)) if !a.is_empty() => a,
-        None | Some(Value::Array(_)) => fallback.as_array().unwrap(),
+        None | Some(Value::Array(_)) => &fallback,
         _ => bail!("invalid workbook sheets"),
     };
     let mut sheets = Vec::new();
@@ -173,9 +177,13 @@ fn base_table(c: &Value, scope: &str, ids: &mut IdMap) -> Result<base::Base> {
         Arithmetic, Choice, Computation, Date, Field, FieldKind as F, FieldValue, Record,
         Value as V, View, ViewKind,
     };
-    let fallback = json!([{"id":"title","type":"text","name":"名称"},{"id":"status","type":"select","options":["待开始","进行中","已完成"],"name":"状态"},{"id":"due","type":"date","name":"日期"}]);
-    let fields_json = match c.get("fields") {
-        None => fallback.as_array().unwrap(),
+    let fallback = [
+        json!({"id":"title","type":"text","name":"名称"}),
+        json!({"id":"status","type":"select","options":["待开始","进行中","已完成"],"name":"状态"}),
+        json!({"id":"due","type":"date","name":"日期"}),
+    ];
+    let fields_json: &[Value] = match c.get("fields") {
+        None => &fallback,
         Some(v) => v.as_array().context("invalid fields")?,
     };
     let mut fields = vec![];

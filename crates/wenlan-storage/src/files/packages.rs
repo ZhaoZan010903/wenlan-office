@@ -182,6 +182,17 @@ impl FileCenter<'_> {
             .private_dir("blobs")?
             .join(format!("{}.blob", hex::encode(sha))))
     }
+    /// Older databases record no per-version creation time. Only the archived
+    /// object's own modification time is available, including for shared blobs.
+    pub fn archived_object_modified(&self, sha: Sha256Digest) -> Result<std::time::SystemTime> {
+        let path = self.blob_path(sha)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.is_file() && paths::allowed_entry(&path, &metadata)?,
+            "归档对象不可用"
+        );
+        Ok(metadata.modified()?)
+    }
     fn archive_blob(
         &self,
         source: impl Read,
@@ -288,13 +299,29 @@ impl FileCenter<'_> {
         self.conn.write_immediate(|db| {
             db.execute_batch(include_str!("history.sql"))?;
             db.execute("INSERT INTO file_backups VALUES(?,?) ON CONFLICT(file_id) DO UPDATE SET sha256=excluded.sha256", params![id.to_bytes(),sha])?;
+            db.execute("INSERT INTO file_backup_times(file_id,sha256,captured_at) VALUES(?,?,unixepoch())
+                ON CONFLICT(file_id,sha256) DO UPDATE SET captured_at=excluded.captured_at", params![id.to_bytes(),sha])?;
+            db.execute("DELETE FROM file_backup_times WHERE file_id=? AND sha256<>? AND NOT EXISTS(
+                SELECT 1 FROM file_backup_versions h WHERE h.file_id=file_backup_times.file_id AND h.sha256=file_backup_times.sha256)", params![id.to_bytes(),sha])?;
             Ok(())
         })
     }
     pub fn enable_backup_history(&self) -> Result<()> {
         let tx = self.write_transaction()?;
+        let migrated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_settings WHERE key='history_prefs_v1')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !migrated {
+            tx.execute_batch("DROP TRIGGER IF EXISTS capture_original_insert; DROP TRIGGER IF EXISTS capture_original_update;")?;
+            tx.execute(
+                "INSERT INTO file_settings(key,value) VALUES('history_prefs_v1','1')",
+                [],
+            )?;
+        }
         tx.execute_batch(include_str!("history.sql"))?;
-        tx.execute("INSERT OR IGNORE INTO file_backup_versions(file_id,sha256) SELECT file_id,sha256 FROM file_backups",[])?;
+        tx.execute("INSERT OR IGNORE INTO file_backup_versions(file_id,sha256) SELECT file_id,sha256 FROM file_backups WHERE COALESCE((SELECT value FROM file_settings WHERE key='keep_backup_history'),'1')='1'",[])?;
         tx.commit()?;
         Ok(())
     }

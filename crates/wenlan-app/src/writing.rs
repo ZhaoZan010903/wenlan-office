@@ -1,7 +1,9 @@
 //! Window-independent editing state for local Markdown and TXT tabs.
 //! Markdown positions address original UTF-8 bytes; TXT positions address its
 //! persistent LF projection in UTF-16. Only a bounded neighborhood crosses TSF.
+mod commands;
 mod input;
+pub use wenlan_model::drawing::ManuscriptTheme;
 mod jobs;
 mod scene;
 #[cfg(test)]
@@ -42,6 +44,21 @@ pub enum WritingMsg {
     Copy,
     Paste(String),
     CopyCode,
+    CopyExpired(std::time::Instant),
+    CopyHtml,
+    CopyPlain,
+    PastePlain(String),
+    ClearFormat,
+    Link,
+    Footnote,
+    Toc,
+    List(bool),
+    PageWidth(bool),
+    SetTheme(ManuscriptTheme),
+    ToggleEndings,
+    ExportWord,
+    ToggleCase,
+    ToggleRegex,
     ToggleFold,
     ToggleWrap,
     Focus,
@@ -83,7 +100,13 @@ pub enum Effect {
     None,
     FocusLanguage,
     Copy(String),
+    CopyRich {
+        source: String,
+        plain: String,
+        html: String,
+    },
     ExportPdf,
+    ExportWord,
     Task(Task<WritingMsg>),
 }
 pub enum WritingSnapshot {
@@ -151,6 +174,7 @@ enum Outcome {
     Replaced(TextDocument, usize),
     Exported(PathBuf),
     Printed,
+    Cancelled,
     Failed(String),
 }
 impl std::fmt::Debug for Outcome {
@@ -167,11 +191,36 @@ struct Panel {
     replacement: String,
     number: String,
     language: String,
+    case_sensitive: bool,
+    regex: bool,
     hits: Vec<Range<usize>>,
     limit: bool,
 }
 pub struct Writing {
     body: Body,
+    pub theme: ManuscriptTheme,
+    pub wide: bool,
+    pub text_wrap: bool,
+    wrap_start: usize,
+    visual_rows: Vec<(usize, usize)>,
+    flash: Option<(usize, std::time::Instant)>,
+    pub motion_enabled: bool,
+    hover_block: Option<usize>,
+    focus_opacity: BTreeMap<usize, crate::ui::motion::Tween>,
+    focus_transition: Option<std::time::Instant>,
+    typewriter_line: Option<usize>,
+    block_regions: Vec<(Range<f64>, usize)>,
+    pub caret_blink: bool,
+    caret_visible: bool,
+    last_animation: std::time::Instant,
+    caret_epoch: std::time::Instant,
+    typewriter_tween: Option<(std::time::Instant, f64)>,
+    fold_tween: Option<(usize, std::time::Instant, bool)>,
+    pub show_endings: bool,
+    pub ribbon_tab: usize,
+    inline_styles: Vec<markdown::InlineKind>,
+    style_selection: Option<(u64, Range<usize>)>,
+    copied_fence: Option<(usize, std::time::Instant)>,
     version: Arc<AtomicU64>,
     shaper: Option<Shaper>,
     pub(crate) top: usize,
@@ -199,7 +248,9 @@ pub struct Writing {
     txt_redo: Vec<(usize, usize)>,
     generation: u64,
     job: Option<Arc<AtomicBool>>,
+    progress: Arc<AtomicU64>,
     pub(crate) visible_rows: usize,
+    spare_rows: usize,
     active_fence: Option<usize>,
     resource_location: Option<(PathBuf, Vec<PathBuf>)>,
     last_images: Option<Vec<String>>,
@@ -210,13 +261,57 @@ fn invalid(s: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s.to_string())
 }
 fn markdown_inset(width: f64) -> f64 {
-    ((width - 800.) / 2.).max(if width > 620. { 40. } else { 20. })
+    ((width - 780.) / 2.).max(if width > 620. { 40. } else { 20. })
 }
 
 impl Writing {
+    pub fn copy_feedback(&self) -> Option<std::time::Instant> {
+        self.copied_fence.map(|(_, at)| at)
+    }
+    pub fn animation_remaining_ms(&self) -> u64 {
+        if !self.motion_enabled {
+            return 0;
+        }
+        let remaining =
+            |at: std::time::Instant, ms: u64| ms.saturating_sub(at.elapsed().as_millis() as u64);
+        self.flash
+            .map_or(0, |(_, at)| remaining(at, 900))
+            .max(self.focus_transition.map_or(0, |at| remaining(at, 230)))
+            .max(self.fold_tween.map_or(0, |(_, at, _)| remaining(at, 200)))
+            .max(
+                self.typewriter_tween
+                    .map_or(0, |(at, _)| remaining(at, 200)),
+            )
+    }
+    pub fn animation_due(&self) -> bool {
+        self.animation_remaining_ms() > 0 && self.last_animation.elapsed().as_millis() >= 30
+    }
     fn new(body: Body) -> Self {
         let mut out = Self {
             body,
+            theme: Default::default(),
+            wide: false,
+            text_wrap: false,
+            wrap_start: 0,
+            visual_rows: vec![],
+            flash: None,
+            motion_enabled: false,
+            hover_block: None,
+            focus_opacity: Default::default(),
+            focus_transition: None,
+            typewriter_line: None,
+            block_regions: vec![],
+            caret_blink: false,
+            caret_visible: false,
+            last_animation: std::time::Instant::now(),
+            caret_epoch: std::time::Instant::now(),
+            typewriter_tween: None,
+            fold_tween: None,
+            show_endings: false,
+            ribbon_tab: 0,
+            inline_styles: Vec::new(),
+            style_selection: None,
+            copied_fence: None,
             version: Arc::new(AtomicU64::new(0)),
             shaper: None,
             top: 0,
@@ -234,7 +329,10 @@ impl Writing {
             gutter: vec![],
             tools: vec![],
             preedit: None,
-            panel: Panel::default(),
+            panel: Panel {
+                case_sensitive: true,
+                ..Default::default()
+            },
             message: String::new(),
             stats: Default::default(),
             markdown_ending: "LF",
@@ -249,7 +347,9 @@ impl Writing {
             txt_redo: vec![],
             generation: 0,
             job: None,
+            progress: Default::default(),
             visible_rows: 1,
+            spare_rows: 0,
             active_fence: None,
             resource_location: None,
             last_images: None,
@@ -406,6 +506,7 @@ impl Writing {
         }
     }
     fn changed(&mut self) {
+        self.caret_epoch = std::time::Instant::now();
         self.cancel_job();
         self.version.fetch_add(1, Ordering::AcqRel);
         self.panel.hits.clear();
@@ -532,6 +633,28 @@ impl Writing {
         }
         Ok(text)
     }
+    pub fn jump_hit_utf16(&mut self, range: Range<usize>) -> io::Result<()> {
+        let (start, end) = if let Some(source) = self.source() {
+            let to_byte = |n: usize| {
+                let mut units = 0;
+                for (i, c) in source.char_indices() {
+                    if units + c.len_utf16() > n {
+                        return i;
+                    }
+                    units += c.len_utf16();
+                }
+                source.len()
+            };
+            (to_byte(range.start), to_byte(range.end))
+        } else {
+            (range.start.min(self.len()), range.end.min(self.len()))
+        };
+        self.select(start, end)?;
+        self.top = self.line_at(start);
+        self.reveal();
+        self.flash = Some((self.line_at(start), std::time::Instant::now()));
+        Ok(())
+    }
     pub fn jump_source_byte(&mut self, byte: usize) -> io::Result<()> {
         let at = match &self.body {
             Body::Markdown { doc, .. } => {
@@ -547,6 +670,7 @@ impl Writing {
         };
         self.select(at, at)?;
         self.top = self.line_at(at);
+        self.flash = Some((self.top, std::time::Instant::now()));
         self.sync_scroll();
         Ok(())
     }
@@ -573,12 +697,13 @@ impl Writing {
             Body::Text { doc, .. } => doc.line_at_utf16(h).unwrap_or(0),
         };
         let center = matches!(&self.body,Body::Markdown{doc,..} if doc.view.typewriter);
+        let capacity = (self.visible_rows + self.spare_rows).max(1);
         self.top = if center {
             pos.saturating_sub(self.visible_rows / 2)
         } else if pos < self.top {
             pos
-        } else if pos >= self.top + self.visible_rows.max(1) {
-            pos.saturating_sub(self.visible_rows.saturating_sub(1))
+        } else if pos >= self.top + capacity {
+            pos.saturating_sub(capacity - 1)
         } else {
             self.top
         };
@@ -586,7 +711,12 @@ impl Writing {
             if let Ok(line) = self.line(pos) {
                 let column = h - line.start;
                 let visible = (self.screen_width / 9.).max(8.) as usize;
-                if column < self.left {
+                if self.text_wrap {
+                    if self.top == pos && !self.boxes.iter().any(|b| b.lo <= h && h <= b.hi) {
+                        self.wrap_start = column.saturating_sub(visible / 2);
+                    }
+                    self.left = 0;
+                } else if column < self.left {
                     self.left = column;
                 } else if column >= self.left + visible {
                     self.left = column.saturating_sub(visible - 2);
@@ -604,6 +734,23 @@ impl Writing {
         }
     }
     pub fn scroll(&mut self, delta_lines: i32) {
+        if self.text_wrap {
+            let columns = ((self.screen_width - 60.) / 8.).max(1.) as usize;
+            if delta_lines >= 0
+                && let Some(&(line, offset)) = self.visual_rows.get(delta_lines as usize)
+            {
+                self.top = line;
+                self.wrap_start = offset;
+                return;
+            }
+            if delta_lines < 0 && self.wrap_start > 0 {
+                self.wrap_start = self
+                    .wrap_start
+                    .saturating_sub(columns * delta_lines.unsigned_abs() as usize);
+                return;
+            }
+            self.wrap_start = 0;
+        }
         self.top = self
             .top
             .saturating_add_signed(delta_lines as isize)
@@ -611,7 +758,9 @@ impl Writing {
         self.sync_scroll();
     }
     pub fn scroll_horizontal(&mut self, delta: i32) {
-        self.left = self.left.saturating_add_signed(delta as isize);
+        if !self.text_wrap {
+            self.left = self.left.saturating_add_signed(delta as isize);
+        }
     }
 }
 impl Drop for Writing {

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 pub const CAPTION_BUTTON_WIDTH: u32 = 40;
-pub const CAPTION_HEIGHT: u32 = 36;
+pub const CAPTION_HEIGHT: u32 = 38;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptionButton {
     Minimize,
@@ -15,9 +15,16 @@ pub struct CaptionState {
     pub hovered: Option<CaptionButton>,
     pub pressed: Option<CaptionButton>,
     pub maximized: bool,
+    pub settings_serial: u32,
 }
 #[cfg(windows)]
-pub use windows::{attach_caption, caption_state};
+pub use windows::{attach_caption, caption_state, computer_drives};
+#[cfg(windows)]
+pub use windows::{clipboard_markdown, copy_markdown_html};
+#[cfg(not(windows))]
+pub fn computer_drives() -> Vec<std::path::PathBuf> {
+    vec![std::path::PathBuf::from("/")]
+}
 #[cfg(not(windows))]
 pub fn caption_state() -> CaptionState {
     CaptionState::default()
@@ -178,4 +185,15 @@ fn replacement(
         suffix -= 1;
     }
     (start..before.len() - suffix, start..after.len() - suffix)
+}
+
+#[cfg(windows)]
+pub use windows::{client_animations, normal_placement, restore_placement};
+#[cfg(not(windows))]
+pub fn normal_placement(_: isize) -> Option<[i32; 4]> {
+    None
+}
+#[cfg(not(windows))]
+pub fn client_animations() -> bool {
+    true
 }

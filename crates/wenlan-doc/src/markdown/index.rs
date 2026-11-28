@@ -119,7 +119,7 @@ fn classify(s: &str) -> BlockKind {
         BlockKind::Table
     } else if t.starts_with('[') && t.contains("]:") {
         BlockKind::Definition
-    } else if t.starts_with('<') {
+    } else if t.starts_with('<') && !t.get(..3).is_some_and(|v| v.eq_ignore_ascii_case("<u>")) {
         BlockKind::Html
     } else {
         BlockKind::Paragraph

@@ -31,6 +31,7 @@ use wenlan_pdf::{
 };
 #[derive(Clone, Debug)]
 pub enum PdfEffect {
+    ContextMenu,
     SaveCopy,
     WriteOriginal,
     PickMerge,
@@ -52,6 +53,7 @@ pub enum PdfMessage {
     ScaleFactor(f64),
     Scroll(f64, f64),
     Goto(usize),
+    RevealText(TextHit),
     GoDestination(Destination),
     Zoom(Zoom),
     Down(f64, f64),
@@ -75,6 +77,10 @@ pub enum PdfMessage {
     Range(String),
     Extract,
     Merge,
+    ContextPage(usize),
+    Underline,
+    Strikeout,
+    InsertBlank,
     AddHighlight(Rgba),
     NoteMode,
     NoteText(String),
@@ -91,6 +97,7 @@ pub enum PdfMessage {
     JumpPage,
 }
 pub struct PdfView {
+    pub motion_enabled: bool,
     history: History,
     layout: Layout,
     zoom: Zoom,
@@ -110,6 +117,7 @@ pub struct PdfView {
     searching: bool,
     reveal_first_hit: bool,
     selection: Option<(usize, TextHit)>,
+    arrival: Option<std::time::Instant>,
     drag: Option<(usize, Point)>,
     pub status: String,
     show_find: bool,
@@ -130,11 +138,28 @@ pub struct PdfView {
     rendering: bool,
 }
 impl PdfView {
+    pub fn ribbon_active(&self, message: &PdfMessage) -> bool {
+        use PdfMessage as P;
+        match message {
+            P::ToggleSidebar => self.sidebar,
+            P::ShowOutlines(on) => self.sidebar && self.outlines == *on,
+            P::Find => self.show_find,
+            P::Tab(tab) => self.tab == *tab,
+            P::Comments => self.comments,
+            P::NoteMode => self.note_mode,
+            P::Zoom(zoom) => self.zoom == *zoom,
+            _ => false,
+        }
+    }
+    pub fn history_available(&self, redo: bool) -> bool {
+        self.history.available(redo)
+    }
     pub fn open(source: impl Read + Seek) -> io::Result<Self> {
         let history = History::new(Original::open(source)?);
         let mut layout = Layout::default();
         layout.arrange(&history.sheets, [800., 600.], Zoom::FitPage)?;
         Ok(Self {
+            motion_enabled: false,
             history,
             layout,
             zoom: Zoom::FitPage,
@@ -157,8 +182,9 @@ impl PdfView {
             searching: false,
             reveal_first_hit: false,
             selection: None,
+            arrival: None,
             drag: None,
-            status: "本地 PDF".into(),
+            status: "就绪".into(),
             show_find: false,
             tab: PdfTab::Read,
             comments: false,
@@ -228,7 +254,25 @@ impl PdfView {
         task
     }
     pub fn view<'a>(&'a self, theme: &'a UiTheme) -> Element<'a, PdfMessage> {
-        self.controls(theme)
+        self.controls(
+            theme,
+            if self.sidebar { 142. } else { 0. },
+            if self.comments { 180. } else { 0. },
+        )
+    }
+    pub fn sidebar_visible(&self) -> bool {
+        self.sidebar
+    }
+    pub fn comments_visible(&self) -> bool {
+        self.comments
+    }
+    pub fn view_with_panels<'a>(
+        &'a self,
+        theme: &'a UiTheme,
+        sidebar: f32,
+        drawer: f32,
+    ) -> Element<'a, PdfMessage> {
+        self.controls(theme, sidebar, drawer)
     }
     pub fn activate(&mut self) -> Task<PdfMessage> {
         self.active = true;
@@ -271,7 +315,7 @@ impl PdfView {
         self.search_cancel.store(true, Ordering::Release);
         self.searching = false;
         self.status = s.into();
-        self.page = self.page.min(self.page_count() - 1);
+        self.page = self.page.min(self.page_count().saturating_sub(1));
         self.jump = (self.page + 1).to_string();
         self.layout
             .arrange(&self.history.sheets, self.layout.viewport, self.zoom)?;
@@ -328,7 +372,7 @@ impl PdfView {
     }
     fn jump_to(&mut self, page: usize, pt: Option<Point>) -> Task<PdfMessage> {
         let previous = self.page;
-        self.page = page.min(self.page_count() - 1);
+        self.page = page.min(self.page_count().saturating_sub(1));
         self.jump = (self.page + 1).to_string();
         self.layout.goto(self.page);
         if let Some(pt) = pt
@@ -359,13 +403,17 @@ impl PdfView {
         }
     }
     fn destination(&mut self, d: Destination) -> io::Result<Task<PdfMessage>> {
-        let index = self
+        let (index, sheet) = self
             .history
             .sheets
             .iter()
-            .position(|s| s.id() == d.page)
+            .enumerate()
+            .find(|(_, s)| s.id() == Some(d.page))
             .ok_or_else(|| invalid("目录目标页面已删除"))?;
-        let crop = self.history.sheets[index].source.pdf.pages()[self.history.sheets[index].index]
+        let crop = sheet
+            .source
+            .pdf
+            .page(sheet.index)?
             .geometry
             .effective_crop()?;
         let default = Point {
@@ -447,7 +495,20 @@ impl PdfView {
                 if epoch == self.epoch && self.active {
                     self.rendering = false;
                     match r {
-                        Ok(scene) => self.scene = scene,
+                        Ok(mut scene) => {
+                            const MISSING_FONT: &str =
+                                "部分文字缺少东亚字体，安装相应语言字体后可重新打开";
+                            if scene.missing_cid_font {
+                                self.status = MISSING_FONT.into();
+                            } else if self.status == MISSING_FONT {
+                                self.status = "本地 PDF".into();
+                            }
+                            let now = std::time::Instant::now();
+                            for tile in &mut Arc::make_mut(&mut scene).tiles {
+                                tile.appeared.get_or_insert(now);
+                            }
+                            self.scene = scene;
+                        }
                         Err(e) => self.status = e,
                     }
                 }
@@ -492,6 +553,18 @@ impl PdfView {
                 }
             }
             Goto(p) => task = self.jump_to(p, None),
+            RevealText(hit) => {
+                if let Some(page) = self.history.sheets.iter().position(|s| {
+                    s.id() == Some(hit.page) && s.source.pdf.revision() == hit.revision
+                }) {
+                    let point = hit.quads.first().map(|q| q.points[0]);
+                    self.selection = Some((page, hit));
+                    self.arrival = Some(std::time::Instant::now());
+                    task = self.jump_to(page, point);
+                } else {
+                    self.status = "原文件已更改，请重新搜索".into();
+                }
+            }
             GoDestination(d) => task = self.destination(d)?,
             Zoom(z) => {
                 self.zoom = z;
@@ -531,7 +604,13 @@ impl PdfView {
                                 }
                             }
                         }
-                        for a in &self.history.sheets[i].marks {
+                        for a in self
+                            .history
+                            .sheets
+                            .get(i)
+                            .into_iter()
+                            .flat_map(|s| &s.marks)
+                        {
                             if let Mark::Note(at, s) = a
                                 && p.x >= at.x
                                 && p.x <= at.x + 18.
@@ -589,27 +668,33 @@ impl PdfView {
             OutlineOffset(start) => self.outline_offset = start,
             Rotate(d) => {
                 self.history.change(Change::Rotate(self.page, d))?;
-                task = self.changed("页面旋转已加入本地草稿")?
+                task = self.changed("已旋转页面")?
             }
             Move(d) => {
                 let to = self
                     .page
                     .saturating_add_signed(d as isize)
-                    .min(self.page_count() - 1);
+                    .min(self.page_count().saturating_sub(1));
                 if self.page != to {
                     self.history.change(Change::Move(self.page, to))?;
                     self.page = to;
                     task = self.changed("页序已更新")?
                 }
             }
+            Delete if self.page_count() <= 1 => {
+                self.status = "请至少保留一页".into();
+                self.delete_confirm = false;
+            }
             Delete => {
                 self.delete_confirm = true;
             }
             ConfirmDelete(yes) => {
                 self.delete_confirm = false;
-                if yes {
+                if yes && self.page_count() <= 1 {
+                    self.status = "请至少保留一页".into();
+                } else if yes {
                     self.history.change(Change::Delete(self.page))?;
-                    task = self.changed("页面已移出草稿，可撤销")?;
+                    task = self.changed("已移除页面，可撤销")?;
                 }
             }
             Range(s) => self.range = s,
@@ -618,6 +703,47 @@ impl PdfView {
                 fx = self.request_copy(PdfEffect::Extract(pages))
             }
             Merge => fx = Some(PdfEffect::PickMerge),
+            ContextPage(i) => {
+                if i < self.page_count() {
+                    self.page = i;
+                    self.jump = (i + 1).to_string();
+                    if self.selection.as_ref().is_some_and(|s| s.0 != i) {
+                        self.selection = None;
+                    }
+                    fx = Some(PdfEffect::ContextMenu);
+                }
+            }
+            InsertBlank => {
+                let sheet = self
+                    .history
+                    .sheets
+                    .get(self.page)
+                    .ok_or_else(|| invalid("页面不可用"))?;
+                let geometry = sheet.source.pdf.page(sheet.index)?.geometry.media;
+                let bytes = wenlan_pdf::pages::blank_page(geometry.width, geometry.height)?;
+                let i = self.page + 1;
+                self.history.change(Change::InsertBlank(
+                    i,
+                    Original::open(std::io::Cursor::new(bytes))?,
+                ))?;
+                self.page = i;
+                task = self.changed("已插入空白页")?;
+            }
+            Underline | Strikeout => {
+                let (i, hit) = self
+                    .selection
+                    .as_ref()
+                    .ok_or_else(|| invalid("请先拖选文字"))?;
+                let color = wenlan_model::drawing::Theme::corporate_clean_light()
+                    .color(wenlan_model::drawing::ColorToken::FilePdf);
+                self.history.change(Change::TextLine(
+                    *i,
+                    hit.quads.clone().into(),
+                    color,
+                    matches!(m, Strikeout),
+                ))?;
+                task = self.changed("已添加文字批注")?;
+            }
             AddHighlight(color) => {
                 let (i, hit) = self
                     .selection
@@ -625,7 +751,7 @@ impl PdfView {
                     .ok_or_else(|| invalid("先在文字层拖选文字"))?;
                 self.history
                     .change(Change::Highlight(*i, hit.quads.clone().into(), color))?;
-                task = self.changed("高亮批注已加入本地草稿")?;
+                task = self.changed("已添加高亮批注")?;
             }
             NoteMode => {
                 self.note_position = None;
@@ -640,7 +766,7 @@ impl PdfView {
                     && !self.note.trim().is_empty()
                 {
                     self.history.change(Change::Note(i, p, self.note.clone()))?;
-                    task = self.changed("文字便签已加入本地草稿")?
+                    task = self.changed("已添加便签")?
                 }
             }
             CancelNote => {
@@ -650,7 +776,7 @@ impl PdfView {
             }
             Undo | Redo => {
                 if self.history.undo(matches!(m, Redo)) {
-                    task = self.changed("草稿历史已更新")?
+                    task = self.changed("已更新页面")?
                 }
             }
             RequestOriginal => {

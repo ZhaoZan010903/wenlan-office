@@ -46,12 +46,79 @@ fn natural(a: &[u16], b: &[u16]) -> Cmp {
     (a.len() - i).cmp(&(b.len() - j))
 }
 impl TextDocument {
+    /// Finds Unicode matches within each logical line and reports original UTF-16 positions.
+    /// The default literal path streams across physical piece and newline boundaries.
+    pub fn search_options(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        regex: bool,
+        token: &AtomicBool,
+        mut progress: impl FnMut(usize),
+        mut hit: impl FnMut(Range<usize>) -> Result<bool>,
+    ) -> Result<usize> {
+        if !regex && case_sensitive {
+            return self.search_literal(query, token, progress, hit);
+        }
+        if query.is_empty() {
+            return Err(Error::EmptyNeedle);
+        }
+        let pattern = if regex {
+            query.to_owned()
+        } else {
+            query.chars().fold(String::new(), |mut s, c| {
+                if "\\\\.^$|?*+()[]{}#".contains(c) {
+                    s.push('\\');
+                }
+                s.push(c);
+                s
+            })
+        };
+        let re = regex_automata::meta::Regex::builder()
+            .syntax(regex_automata::util::syntax::Config::new().case_insensitive(!case_sensitive))
+            .build(&pattern)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("查找表达式无效 · {e}"),
+                )
+            })?;
+        let mut count = 0;
+        for i in 0..self.line_count() {
+            check(token)?;
+            let r = self.line_range(i)?;
+            let line =
+                String::from_utf16(&self.slice_utf16(r.clone())?).map_err(|_| Error::Offset)?;
+            let (mut byte, mut unit) = (0, r.start);
+            for m in re.find_iter(&line) {
+                check(token)?;
+                let start = unit + line[byte..m.start()].encode_utf16().count();
+                unit = start + line[m.start()..m.end()].encode_utf16().count();
+                byte = m.end();
+                count += 1;
+                if !hit(start..unit)? {
+                    return Ok(count);
+                }
+            }
+            progress(r.end);
+        }
+        Ok(count)
+    }
     /// Visits non-overlapping, literal matches without accumulating offsets in memory.
     /// The callback can stop after a viewport or result quota has been filled.
     pub fn search(
         &self,
         needle: &str,
         token: &AtomicBool,
+        hit: impl FnMut(Range<usize>) -> Result<bool>,
+    ) -> Result<usize> {
+        self.search_literal(needle, token, |_| {}, hit)
+    }
+    fn search_literal(
+        &self,
+        needle: &str,
+        token: &AtomicBool,
+        mut progress: impl FnMut(usize),
         mut hit: impl FnMut(Range<usize>) -> Result<bool>,
     ) -> Result<usize> {
         check(token)?;
@@ -79,6 +146,7 @@ impl TextDocument {
             check(token)?;
             for u in piece.view()? {
                 if pos % 1024 == 0 {
+                    progress(pos);
                     check(token)?
                 }
                 while matched > 0 && u != pattern[matched] {
@@ -100,6 +168,7 @@ impl TextDocument {
             Ok(())
         })?;
         check(token)?;
+        progress(pos);
         Ok(count)
     }
     /// Restore persisted one-based bookmarks; discard stale lines.

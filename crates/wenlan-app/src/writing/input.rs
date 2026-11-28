@@ -173,7 +173,9 @@ impl Writing {
                 })
             };
             carets.push((a, edge(h.rtl)));
-            carets.push((b, edge(!h.rtl)));
+            if a != b {
+                carets.push((b, edge(!h.rtl)));
+            }
         };
         for h in &self.boxes {
             if let (Some(mut a), Some(mut b)) = (
@@ -455,7 +457,8 @@ impl Writing {
     pub fn hit(&mut self, x: f32, y: f32, extend: bool) -> io::Result<()> {
         self.preedit = None;
         let (x, y) = (f64::from(x), f64::from(y));
-        let marker = markdown_inset(f64::from(self.screen_width));
+        let marker =
+            markdown_inset(f64::from(self.screen_width) - if self.wide { 180. } else { 0. });
         let in_gutter = if self.is_markdown() {
             (marker - 1. ..marker + 17.).contains(&x)
         } else {
@@ -475,20 +478,15 @@ impl Writing {
                 return self.update(WritingMsg::Bookmark).map(|_| ());
             }
         }
-        if self.boxes.is_empty() {
+        let Some(best) = self.boxes.iter().min_by(|a, b| {
+            let score2 = |r: Rect| {
+                (y - y.clamp(r.y, r.y + r.height)).abs() * 10000.
+                    + (x - x.clamp(r.x, r.x + r.width)).abs()
+            };
+            score2(a.rect).total_cmp(&score2(b.rect))
+        }) else {
             return Ok(());
-        }
-        let best = self
-            .boxes
-            .iter()
-            .min_by(|a, b| {
-                let score2 = |r: Rect| {
-                    (y - y.clamp(r.y, r.y + r.height)).abs() * 10000.
-                        + (x - x.clamp(r.x, r.x + r.width)).abs()
-                };
-                score2(a.rect).total_cmp(&score2(b.rect))
-            })
-            .unwrap();
+        };
         let at = if (x < best.rect.x + best.rect.width * 0.5) != best.rtl {
             best.lo
         } else {

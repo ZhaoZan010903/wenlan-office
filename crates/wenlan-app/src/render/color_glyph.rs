@@ -176,11 +176,14 @@ fn scratch_bounds(
 }
 fn crop(image: &Pixmap) -> Option<(Rect, Pixmap)> {
     let w = usize::from(image.width());
+    if w == 0 {
+        return None;
+    }
     let (mut x0, mut y0, mut x1, mut y1) = (w, usize::from(image.height()), 0, 0);
     for (y, row) in image.data().chunks_exact(w).enumerate() {
         if let Some(x) = row.iter().position(|p| p.a != 0) {
             x0 = x0.min(x);
-            x1 = x1.max(row.iter().rposition(|p| p.a != 0).unwrap() + 1);
+            x1 = x1.max(row.iter().rposition(|p| p.a != 0).unwrap_or(x) + 1);
             y0 = y0.min(y);
             y1 = y + 1;
         }

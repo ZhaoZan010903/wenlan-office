@@ -110,7 +110,9 @@ struct SheetState {
 }
 #[derive(Clone)]
 enum Entry {
-    Literal(Scalar),
+    Number(f64),
+    Boolean(bool),
+    Text(String),
     Formula(Formula),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -307,7 +309,7 @@ impl FormulaBook {
                 let entry = book.compile(sheet.id, value.clone());
                 book.sheets
                     .get_mut(&sheet.id)
-                    .unwrap()
+                    .ok_or_else(|| ModelError::new("cell sheet is missing"))?
                     .positions
                     .entry(r)
                     .or_default()
@@ -357,9 +359,9 @@ impl FormulaBook {
     }
     fn compile(&self, sheet: SheetId, input: CellInput) -> Entry {
         match input {
-            CellInput::Number(n) => Entry::Literal(Scalar::Number(n)),
-            CellInput::Boolean(b) => Entry::Literal(Scalar::Boolean(b)),
-            CellInput::Text(s) => Entry::Literal(Scalar::Text(s)),
+            CellInput::Number(n) => Entry::Number(n),
+            CellInput::Boolean(b) => Entry::Boolean(b),
+            CellInput::Text(s) => Entry::Text(s),
             CellInput::Formula(s) => {
                 let mut f = Formula::parse(s);
                 for r in &mut f.refs {
@@ -450,7 +452,9 @@ impl FormulaBook {
     }
     fn cached(&self, cell: Cell) -> Scalar {
         match self.entries.get(&cell) {
-            Some(Entry::Literal(v)) => v.clone(),
+            Some(Entry::Number(n)) => Scalar::Number(*n),
+            Some(Entry::Boolean(b)) => Scalar::Boolean(*b),
+            Some(Entry::Text(s)) => Scalar::Text(s.clone()),
             Some(Entry::Formula(_)) => self.cache.get(&cell).cloned().unwrap_or(Scalar::Blank),
             None => Scalar::Blank,
         }
@@ -543,10 +547,9 @@ impl FormulaBook {
     fn input(&self, e: &Entry, delta: (i64, i64)) -> CellInput {
         match e {
             Entry::Formula(f) => CellInput::Formula(self.render(f, delta)),
-            Entry::Literal(Scalar::Number(n)) => CellInput::Number(*n),
-            Entry::Literal(Scalar::Boolean(b)) => CellInput::Boolean(*b),
-            Entry::Literal(Scalar::Text(s)) => CellInput::Text(s.clone()),
-            _ => unreachable!(),
+            Entry::Number(n) => CellInput::Number(*n),
+            Entry::Boolean(b) => CellInput::Boolean(*b),
+            Entry::Text(s) => CellInput::Text(s.clone()),
         }
     }
     pub fn cell_input(&self, sheet: SheetId, row: u32, col: u32) -> Option<CellInput> {
@@ -611,6 +614,9 @@ impl FormulaBook {
         Ok(())
     }
     fn replace_entry(&mut self, k: Cell, r: u32, c: u32, entry: Option<Entry>) {
+        let Some(sheet) = self.sheets.get_mut(&k.0) else {
+            return;
+        };
         self.deps.remove(k);
         self.active_refs.remove(&k);
         self.dirty.remove(&k);
@@ -618,20 +624,14 @@ impl FormulaBook {
         if let Some(e) = entry {
             let formula = matches!(e, Entry::Formula(_));
             self.entries.insert(k, e);
-            self.sheets
-                .get_mut(&k.0)
-                .unwrap()
-                .positions
-                .entry(r)
-                .or_default()
-                .insert(c, k);
+            sheet.positions.entry(r).or_default().insert(c, k);
             if formula {
                 self.deps.register(k, self.watches(k));
                 self.dirty.insert(k);
             }
         } else {
             self.entries.remove(&k);
-            let rows = &mut self.sheets.get_mut(&k.0).unwrap().positions;
+            let rows = &mut sheet.positions;
             if let Some(cols) = rows.get_mut(&r) {
                 cols.remove(&c);
                 if cols.is_empty() {
@@ -738,7 +738,7 @@ impl FormulaBook {
                 check()?;
                 visiting.insert(cell);
                 let Some(Entry::Formula(f)) = self.entries.get(&cell) else {
-                    unreachable!()
+                    return Err(ModelError::new("missing dirty formula").into());
                 };
                 let active = RefCell::new(BTreeSet::new());
                 match (Runtime {

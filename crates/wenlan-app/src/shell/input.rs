@@ -5,6 +5,7 @@ impl Shell {
         let Some(i) = self.index(self.active) else {
             return Ok(());
         };
+        let motion = self.motion_enabled();
         let Body::Writing(w) = &mut self.tabs[i].body else {
             self.frame = None;
             self.bitmap = None;
@@ -14,7 +15,13 @@ impl Shell {
         if r.width <= 1. || r.height <= 1. {
             return Ok(());
         }
+        w.motion_enabled = motion;
+        w.caret_blink = motion && self.window_focus && self.text_focus;
         let f = w.frame(r.width, r.height, &self.ui.model)?;
+        let remaining = w.animation_remaining_ms();
+        if remaining > 0 {
+            self.desktop.animate_for(remaining);
+        }
         self.bitmap = if self.cpu {
             let width = (r.width * self.dpi).ceil().clamp(1., 65535.) as u16;
             let height = (r.height * self.dpi).ceil().clamp(1., 65535.) as u16;
@@ -84,11 +91,21 @@ impl Shell {
             }
             let mut changed = false;
             for e in events {
-                if !self.text_focus || !self.window_focus || !self.writer_present() {
+                if !self.text_focus || !self.window_focus {
                     continue;
                 }
+                let Some(i) = self.index(self.active) else {
+                    continue;
+                };
+                let Some(Tab {
+                    body: Body::Writing(w),
+                    ..
+                }) = self.tabs.get_mut(i)
+                else {
+                    continue;
+                };
                 if self.ime.is_none() {
-                    self.ime = Some(self.writer().unwrap().input_window()?)
+                    self.ime = Some(w.input_window()?)
                 }
                 let ctx = self.ime.clone().context("输入会话已结束")?;
                 if std::env::var_os("WENLAN_PROBE_MICROSOFT_PINYIN").is_some()
@@ -126,17 +143,16 @@ impl Shell {
                 }
                 match e {
                     platform::ImeEvent::Start { selection } => {
-                        self.writer().unwrap().ime_select(&ctx, selection, false)?;
+                        w.ime_select(&ctx, selection, false)?;
                         self.composing = true;
                         changed = true
                     }
                     platform::ImeEvent::Preedit { text, cursor } => {
-                        self.writer().unwrap().set_preedit(Some((text, cursor)));
+                        w.set_preedit(Some((text, cursor)));
                         self.composing = true;
                         changed = true
                     }
                     platform::ImeEvent::Commit { text, selection } => {
-                        let w = self.writer().unwrap();
                         w.set_preedit(None);
                         w.apply_ime(&ctx, selection, &text)?;
                         self.composing = false;
@@ -144,7 +160,7 @@ impl Shell {
                         changed = true
                     }
                     platform::ImeEvent::Cancel => {
-                        self.writer().unwrap().set_preedit(None);
+                        w.set_preedit(None);
                         self.composing = false;
                         self.ime = None;
                         changed = true
@@ -156,9 +172,7 @@ impl Shell {
                         range,
                         active_at_start,
                     } => {
-                        self.writer()
-                            .unwrap()
-                            .ime_select(&ctx, range, active_at_start)?;
+                        w.ime_select(&ctx, range, active_at_start)?;
                         changed = true
                     }
                     platform::ImeEvent::Trace(_) => {}
@@ -177,10 +191,14 @@ impl Shell {
         status: iced::event::Status,
     ) -> Result<Task<Msg>> {
         match e {
-            Event::Window(window::Event::Opened { size, .. }) => {
+            Event::Window(window::Event::Opened { size, position }) => {
                 self.width = size.width;
                 self.height = size.height;
                 self.window = Some(id);
+                if let Some(p) = position {
+                    self.desktop.position = Some([p.x, p.y]);
+                }
+                self.desktop.normal_size = Some([size.width, size.height]);
                 let handle = window::run(id, |h| {
                     use raw_window_handle::RawWindowHandle;
                     match h.window_handle().map_err(|e| e.to_string())?.as_raw() {
@@ -198,6 +216,9 @@ impl Shell {
             Event::Window(window::Event::Resized(s)) => {
                 self.width = s.width;
                 self.height = s.height;
+                if !platform::caption_state().maximized && s.width >= 510. && s.height >= 390. {
+                    self.desktop.normal_size = Some([s.width, s.height]);
+                }
             }
             Event::Window(window::Event::Rescaled(d)) => {
                 self.dpi = d;
@@ -206,8 +227,10 @@ impl Shell {
                     return self.pdf_msg(self.active, PdfMessage::ScaleFactor(f64::from(d)));
                 }
             }
-            Event::Window(window::Event::Moved(_)) =>
-            {
+            Event::Window(window::Event::Moved(p)) => {
+                if !platform::caption_state().maximized && p.x > -32000. && p.y > -32000. {
+                    self.desktop.position = Some([p.x, p.y]);
+                }
                 #[cfg(windows)]
                 if self.attached {
                     platform::layout_changed().map_err(anyhow::Error::msg)?
@@ -217,7 +240,24 @@ impl Shell {
                 self.window_focus = true;
                 self.focus(self.text_focus)?
             }
+            Event::Window(window::Event::FileHovered(_)) => {
+                self.desktop.dropped = true;
+            }
+            Event::Window(window::Event::FilesHoveredLeft) => {
+                self.desktop.dropped = false;
+            }
+            Event::Window(window::Event::FileDropped(path)) => {
+                self.desktop.dropped = false;
+                if path.is_file() {
+                    return self.drop_file(path);
+                }
+                if path.is_dir() {
+                    return self.browse_place(&path, center::FolderPlace::Picked);
+                }
+            }
             Event::Window(window::Event::Unfocused) => {
+                self.desktop.end_drag();
+                self.desktop.dropped = false;
                 self.window_focus = false;
                 let was = self.text_focus;
                 self.focus(false)?;
@@ -227,6 +267,9 @@ impl Shell {
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 self.mouse = Some(position);
+                if self.desktop.drag_to(position.x, self.width) {
+                    return Ok(Task::none());
+                }
                 let r = self.region;
                 if self
                     .writer()
@@ -249,22 +292,23 @@ impl Shell {
                     return Ok(window::drag_resize(id, dir));
                 }
                 if !self.menu
+                    && self.interactions.menu.is_none()
                     && self.modal.is_none()
                     && self.editor_menu.is_none()
-                    && self.mouse.is_some_and(|p| self.region.contains(p))
+                    && let Some(p) = self.mouse.filter(|p| self.region.contains(*p))
                     && self.writer_present()
                     && status != iced::event::Status::Captured
                 {
                     self.cancel_composition()?;
                     self.focus(true)?;
                     self.ribbon = None;
-                    let p = self.mouse.unwrap();
+
                     let r = self.region;
                     let shift = self.shift;
-                    let effect =
-                        self.writer()
-                            .unwrap()
-                            .pointer_down(p.x - r.x, p.y - r.y, shift)?;
+                    let Some(w) = self.writer() else {
+                        return Ok(Task::none());
+                    };
+                    let effect = w.pointer_down(p.x - r.x, p.y - r.y, shift)?;
                     if matches!(effect, writing::Effect::FocusLanguage) {
                         self.dragging = false;
                         return self.writing_effect(self.active, effect);
@@ -282,6 +326,7 @@ impl Shell {
             Event::Mouse(mouse::Event::ButtonReleased(_)) => self.dragging = false,
             Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if self.writer_present()
+                    && self.interactions.menu.is_none()
                     && self.modal.is_none()
                     && self.editor_menu.is_none()
                     && self.mouse.is_some_and(|p| self.region.contains(p)) =>
@@ -291,7 +336,9 @@ impl Shell {
                     mouse::ScrollDelta::Pixels { x, y } => (x / 14., y / 14.),
                 };
                 let shift = self.shift;
-                let w = self.writer().unwrap();
+                let Some(w) = self.writer() else {
+                    return Ok(Task::none());
+                };
                 if shift || x.abs() > y.abs() {
                     w.scroll_horizontal(-if shift { y } else { x }.round() as i32)
                 } else {
@@ -306,13 +353,22 @@ impl Shell {
                 },
             ) => {
                 self.shift = modifiers.shift();
+                if self.interactions.menu.is_some() {
+                    return self.context_key(key, modifiers);
+                }
                 if self.editor_menu.is_some() {
+                    if let Some(task) = self.overlay_key(key, modifiers)? {
+                        return Ok(task);
+                    }
                     if key == &Key::Named(Named::Escape) {
                         return self.dispatch(Msg::EditorMenu(None));
                     }
                     return Ok(Task::none());
                 }
                 if self.menu || self.modal.is_some() {
+                    if let Some(task) = self.overlay_key(key, modifiers)? {
+                        return Ok(task);
+                    }
                     if key == &Key::Named(Named::Escape) {
                         return self.dispatch(Msg::Cancel);
                     }
@@ -325,7 +381,19 @@ impl Shell {
                     }
                     return Ok(Task::none());
                 }
-                if let Some(c) = commands::shortcut(key, modifiers) {
+                if let Some(c) = commands::shortcut(self.scope(), key, modifiers) {
+                    if status == iced::event::Status::Captured
+                        && matches!(
+                            c,
+                            Command::OpenRow
+                                | Command::Recycle
+                                | Command::Up
+                                | Command::SelectRow(_)
+                                | Command::PastePlain
+                        )
+                    {
+                        return Ok(Task::none());
+                    }
                     if let Body::Pdf(p) = &self.tab().body
                         && let Some(m) = match c {
                             Command::Copy => Some(PdfMessage::CopySelection),
@@ -373,7 +441,9 @@ impl Shell {
                         Key::Named(Named::End) => self.ribbon = Some(cmds.len() - 1),
                         Key::Named(Named::Enter) => {
                             self.ribbon = None;
-                            return self.command(cmds[pos]);
+                            if let Some(cmd) = cmds.get(pos) {
+                                return self.command(*cmd);
+                            }
                         }
                         Key::Named(Named::Escape) => {
                             self.ribbon = None;

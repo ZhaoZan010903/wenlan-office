@@ -187,7 +187,12 @@ unsafe extern "system" fn caption_proc(
                         && target == Some(role)
                     {
                         let cmd = command(role, IsZoomed(hwnd).as_bool());
-                        SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(cmd as usize)), None);
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_SYSCOMMAND,
+                            WPARAM(cmd as usize),
+                            LPARAM(0),
+                        );
                     }
                 }
                 return LRESULT(0);
@@ -202,6 +207,7 @@ unsafe extern "system" fn caption_proc(
                     let _ = ReleaseCapture();
                 }
             }
+            WM_SETTINGCHANGE => update(|s| s.settings_serial = s.settings_serial.wrapping_add(1)),
             WM_SIZE => update(|s| s.maximized = IsZoomed(hwnd).as_bool()),
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(caption_proc), id);
@@ -343,6 +349,20 @@ mod tests {
             down(20)?;
             SendMessageW(hwnd, WM_CANCELMODE, None, None);
             up(20)?;
+            // An input callback must return before a system command can close or re-enter its HWND.
+            COMMANDS.with_borrow(|commands| assert!(commands.is_empty()));
+            let mut message = MSG::default();
+            while PeekMessageW(
+                &mut message,
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WM_SYSCOMMAND,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                DispatchMessageW(&message);
+            }
             COMMANDS.with_borrow(|commands| {
                 assert_eq!(commands, &[SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE, SC_RESTORE])
             });
@@ -353,13 +373,17 @@ mod tests {
     #[test]
     fn caption_targets_match_dpi_and_preserve_restored_resize_edges() {
         for dpi in [96, 120, 144, 192] {
-            let px = |dip: i32| dip * dpi as i32 / 96;
+            let px = |dip: i32| (f64::from(dip) * f64::from(dpi) / 96.).round() as i32;
             let target = |x, y, max| hit(px(900), px(x), px(y), dpi, max);
             assert_eq!(target(779, 15, false), None);
             assert_eq!(target(782, 15, false), Some(CaptionButton::Minimize));
             assert_eq!(target(821, 15, false), Some(CaptionButton::Maximize));
             assert_eq!(target(861, 15, false), Some(CaptionButton::Close));
-            assert_eq!(target(850, 36, false), None);
+            assert_eq!(
+                target(850, CAPTION_HEIGHT as i32 - 1, false),
+                Some(CaptionButton::Maximize)
+            );
+            assert_eq!(target(850, CAPTION_HEIGHT as i32, false), None);
             assert_eq!(target(899, 1, false), None);
             assert_eq!(target(899, 1, true), Some(CaptionButton::Close));
         }

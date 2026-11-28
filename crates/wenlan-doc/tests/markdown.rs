@@ -269,7 +269,7 @@ fn code_editing_fences_pairs_indentation_fold() -> io::Result<()> {
         assert!(d.extract_code(0)?.starts_with("if"));
         d.toggle_fold(0)?;
         let p = d.visible(0..1)?;
-        assert!(p[0].folded && p[0].text.contains("rs") && p[0].text.contains("2 lines"));
+        assert!(p[0].folded && p[0].text.contains("Rust") && p[0].text.contains("2 行"));
         d.toggle_fold(0)?;
         assert!(!d.visible(0..1)?[0].folded);
     }

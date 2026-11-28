@@ -219,6 +219,44 @@ pub fn normalize(input: &str) -> String {
     .to_owned()
 }
 
+pub fn display_name(language: &str) -> String {
+    let id = normalize(language);
+    match id.as_str() {
+        "" | "plaintext" => "Plain Text",
+        "typescript" => "TypeScript",
+        "javascript" => "JavaScript",
+        "cpp" => "C++",
+        "csharp" => "C#",
+        "fsharp" => "F#",
+        "objectivec" => "Objective-C",
+        "powershell" => "PowerShell",
+        "graphql" => "GraphQL",
+        "latex" => "LaTeX",
+        "cmake" => "CMake",
+        "ocaml" => "OCaml",
+        "matlab" => "MATLAB",
+        "coffeescript" => "CoffeeScript",
+        "applescript" => "AppleScript",
+        "actionscript" => "ActionScript",
+        "vbnet" => "VB.NET",
+        "vbscript" => "VBScript",
+        "xquery" => "XQuery",
+        "gcode" => "G-code",
+        "pgsql" => "PostgreSQL",
+        "xml" | "json" | "sql" | "yaml" | "css" | "php" | "vhdl" | "scss" | "http" | "ini"
+        | "llvm" | "glsl" | "dos" | "dts" | "bnf" | "abnf" | "awk" | "qml" | "gml" | "sas"
+        | "nsis" => return id.to_ascii_uppercase(),
+        _ => {
+            let mut chars = id.chars();
+            return chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default();
+        }
+    }
+    .into()
+}
+
 pub fn suggestions(q: &str) -> Vec<&'static str> {
     let q = normalize(q);
     let mut hits: Vec<_> = LANGUAGES

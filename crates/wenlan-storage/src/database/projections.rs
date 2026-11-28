@@ -303,7 +303,7 @@ pub(super) fn put(tx: &Transaction<'_>, doc: &Id, p: &ProjectionRow) -> Result<(
             }
             tx.execute("INSERT INTO formula_defs VALUES(?,?,?,?,?) ON CONFLICT(formula_id) DO UPDATE SET source=excluded.source,syntax_version=excluded.syntax_version,bindings=excluded.bindings",params![p.id,p.sheet,p.text,p.syntax,p.payload])?;
         }
-        _ => unreachable!(),
+        _ => bail!("unknown projection kind"),
     }
     tx.execute("DELETE FROM axis_pins WHERE owner_id=?", [p.id])?;
     if p.unclassified {

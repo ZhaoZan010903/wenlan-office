@@ -131,7 +131,7 @@ impl<Rd: Read + Seek> Presentation<Rd> {
             .iter()
             .find(|(s, _, k, _)| s == &main && is_rel(k, "notesMaster"))
             .map(|(_, _, _, p)| p.clone());
-        let existing = one_rel(&self.base, &main, "notesMaster", false)?.or(new_master);
+        let existing = one_rel(&self.base, &main, "notesMaster")?.or(new_master);
         let mut main_edit = None;
         let master = if let Some(name) = existing {
             name

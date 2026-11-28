@@ -1,15 +1,20 @@
 //! Desktop commands over the recoverable SQLite/file center. Native dialogs are
 //! injected; all file mutation paths go through the storage boundary.
+mod center;
+pub use center::{BackupPreview, SourceLocation, SourceMatch};
 mod dialog;
 mod disk;
+mod export;
+pub use export::ExportDestination;
 mod pages;
 mod spaces;
+mod targets;
 #[cfg(windows)]
 pub use crate::platform::known_folder;
 use anyhow::{Context, Result, ensure};
 #[cfg(not(windows))]
 pub use dialog::known_folder;
-pub use dialog::{Dialogs, NativeDialogs};
+pub use dialog::{DialogKind, Dialogs, NativeDialogs, Selection};
 pub use disk::{BackupRow, DirectoryRow, DiskBinding, TrashRow};
 pub use pages::{NoteMeta, PageRow, SearchRow};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -20,8 +25,10 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use targets::{file_name_with_extension, path_with_extension};
 use uuid::Uuid;
 use wenlan_model::id::{BlockId, DocumentId, FileId};
+pub use wenlan_storage::files::SaveTarget;
 use wenlan_storage::{
     database::{Change, Database, Id, ImmediateWrite},
     files::{DiskFile, OpenFile},
@@ -64,13 +71,20 @@ impl Local {
         let tx = db
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let migrate_roots: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='desktop_roots')", [], |r| r.get(0))?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS desktop_roots(
             path TEXT PRIMARY KEY COLLATE NOCASE);
+            CREATE TABLE IF NOT EXISTS desktop_pins(
+            path TEXT PRIMARY KEY COLLATE NOCASE, file_id BLOB REFERENCES files(file_id));
+            CREATE TRIGGER IF NOT EXISTS bind_desktop_pin AFTER INSERT ON files
+            BEGIN UPDATE desktop_pins SET file_id=NEW.file_id WHERE path=NEW.path COLLATE NOCASE AND file_id IS NULL; END;
             CREATE TABLE IF NOT EXISTS desktop_disk_drafts(
             file_id BLOB PRIMARY KEY REFERENCES files(file_id), doc_id BLOB NOT NULL UNIQUE REFERENCES documents(doc_id));
             CREATE TABLE IF NOT EXISTS desktop_draft_chunks(file_id BLOB NOT NULL REFERENCES desktop_disk_drafts(file_id), ordinal INTEGER NOT NULL,
-            data BLOB NOT NULL, PRIMARY KEY(file_id,ordinal)) WITHOUT ROWID;
-            INSERT OR IGNORE INTO desktop_roots SELECT value FROM file_settings WHERE key='root';")?;
+            data BLOB NOT NULL, PRIMARY KEY(file_id,ordinal)) WITHOUT ROWID;")?;
+        if migrate_roots {
+            tx.execute("INSERT OR IGNORE INTO desktop_roots SELECT value FROM file_settings WHERE key='root'", [])?;
+        }
         // Two launches against a fresh profile must choose the same visible
         // workspace before either window creates its first page.
         tx.execute("INSERT INTO workspaces(ws_id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE ws_id<>?2)",params![new_id(),DISK_WS])?;
@@ -143,7 +157,30 @@ impl Local {
             "INSERT OR IGNORE INTO desktop_roots VALUES(?)",
             [path.to_str().context("invalid directory path")?],
         )?;
+        tx.execute(
+            "DELETE FROM file_settings WHERE key='desktop_browse_root'",
+            [],
+        )?;
         tx.commit()?;
+        Ok(())
+    }
+    pub fn browse_root(&self, path: &Path) -> Result<()> {
+        self.db.connection().write_immediate(|tx| {
+            self.db.file_center()?.select_root(path)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO file_settings(key,value)
+                SELECT 'desktop_browse_root',value FROM file_settings WHERE key='root'",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+    pub fn favorite_root(&self, path: &Path) -> Result<()> {
+        let path = self.db.file_center()?.validated_root(path)?;
+        self.db.connection().execute_immediate(
+            "INSERT OR IGNORE INTO desktop_roots VALUES(?)",
+            [path.to_str().context("无效的目录路径")?],
+        )?;
         Ok(())
     }
     pub fn remove_root(&self, path: &Path) -> Result<()> {
@@ -154,7 +191,8 @@ impl Local {
         )?;
         tx.execute("DELETE FROM desktop_roots WHERE path=?", [name])?;
         tx.execute(
-            "DELETE FROM file_settings WHERE key='root' AND value=? COLLATE NOCASE",
+            "DELETE FROM file_settings WHERE key='root' AND value=?1 COLLATE NOCASE AND NOT EXISTS
+               (SELECT 1 FROM file_settings WHERE key='desktop_browse_root' AND value=?1 COLLATE NOCASE)",
             [name],
         )?;
         tx.commit()?;

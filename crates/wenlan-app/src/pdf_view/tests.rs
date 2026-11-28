@@ -10,6 +10,29 @@ fn sample() -> &'static [u8] {
 fn desk() -> PdfView {
     PdfView::open(Cursor::new(sample())).unwrap()
 }
+#[test]
+fn ribbon_and_quick_history_follow_current_pdf_state() {
+    use PdfMessage as M;
+    let mut p = desk();
+    assert!(p.ribbon_active(&M::Zoom(Zoom::FitPage)));
+    let _ = p.update(M::Zoom(Zoom::FitWidth));
+    assert!(p.ribbon_active(&M::Zoom(Zoom::FitWidth)));
+    assert!(!p.ribbon_active(&M::Zoom(Zoom::FitPage)));
+    for m in [M::ToggleSidebar, M::Comments, M::NoteMode, M::Find] {
+        let initial = p.ribbon_active(&m);
+        let _ = p.update(m.clone());
+        assert_ne!(initial, p.ribbon_active(&m));
+    }
+    assert!(!p.history_available(false));
+    assert!(!p.history_available(true));
+    let _ = p.update(M::Rotate(90));
+    assert!(p.history_available(false));
+    let _ = p.update(M::Undo);
+    assert!(p.history_available(true));
+    assert!(!p.history_available(false));
+    let _ = p.update(M::Redo);
+    assert!(!p.history_available(true));
+}
 fn prepare(view: &mut PdfView) -> io::Result<()> {
     let job = RenderJob::new(
         &view.history.sheets,
@@ -22,11 +45,201 @@ fn prepare(view: &mut PdfView) -> io::Result<()> {
     view.scene = Arc::new(job.run(&AtomicBool::new(false))?);
     Ok(())
 }
+#[test]
+fn copy_and_extraction_report_real_work_and_cancel_before_publication() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = desk();
+    let selection = [0, 1];
+    for (index, pages) in [None, Some(selection.as_slice()), None]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 2 {
+            let _ = p.update(PdfMessage::Rotate(90));
+        }
+        let snap = p.snapshot();
+        let destination = dir.path().join(format!("copy-{index}.pdf"));
+        let cancel = AtomicBool::new(false);
+        let mut observed = vec![];
+        let err = snap
+            .export_copy(pages, &destination, false, &cancel, &mut |done, total| {
+                observed.push((done, total));
+                cancel.store(true, Ordering::Release);
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!destination.exists());
+        assert!(
+            observed
+                .first()
+                .is_some_and(|&(n, total)| n > 0 && n <= total)
+        );
+        let mut completed = vec![];
+        snap.export_copy(
+            pages,
+            &destination,
+            false,
+            &AtomicBool::new(false),
+            &mut |done, total| completed.push((done, total)),
+        )?;
+        assert!(
+            completed
+                .windows(2)
+                .all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1)
+        );
+        assert!(
+            completed
+                .last()
+                .is_some_and(|&(done, total)| done == total && done > 0)
+        );
+        let original = std::fs::read(&destination)?;
+        assert!(
+            snap.export_copy(
+                pages,
+                &destination,
+                false,
+                &AtomicBool::new(false),
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&destination)?, original);
+        assert_eq!(
+            PdfDocument::open(
+                Cursor::new(original),
+                Limits::default(),
+                &AtomicBool::new(false)
+            )?
+            .pages()
+            .len(),
+            pages.map_or(p.page_count(), |v| v.len())
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn global_search_reveals_the_matching_glyphs_after_a_page_moves() -> io::Result<()> {
+    let mut view = desk();
+    let layer = view.history.sheets[0]
+        .source
+        .pdf
+        .text_layer(0, &AtomicBool::new(false))?;
+    let hit = layer.find("阅读与批注", &AtomicBool::new(false))?.remove(0);
+    let _ = view.update(PdfMessage::Move(1));
+    let _ = view.update(PdfMessage::RevealText(hit));
+    assert_eq!(view.visible_page(), 2);
+    prepare(&mut view)?;
+    let (_, effect) = view.update(PdfMessage::CopySelection);
+    assert!(matches!(effect,Some(PdfEffect::CopyText(text)) if text=="阅读与批注"));
+    Ok(())
+}
+#[test]
+fn text_lines_and_inserted_blank_survive_copy_and_undo() -> io::Result<()> {
+    let mut p = desk();
+    prepare(&mut p)?;
+    let hit = p.scene.layers[&0]
+        .find("阅读与批注", &AtomicBool::new(false))?
+        .remove(0);
+    for m in [PdfMessage::Underline, PdfMessage::Strikeout] {
+        p.selection = Some((0, hit.clone()));
+        let _ = p.update(m);
+    }
+    let n = p.page_count();
+    let _ = p.update(PdfMessage::InsertBlank);
+    assert_eq!(p.page_count(), n + 1);
+    let _ = p.update(PdfMessage::Undo);
+    assert_eq!(p.page_count(), n);
+    let _ = p.update(PdfMessage::Redo);
+    assert_eq!(p.page_count(), n + 1);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("批注与空白页.pdf");
+    let cancel = AtomicBool::new(false);
+    p.snapshot().save_copy(&path, false, &cancel)?;
+    let out = PdfDocument::open(File::open(path)?, Limits::default(), &cancel)?;
+    let marks = out.annotations(0)?;
+    for strike in [false, true] {
+        assert!(
+            marks
+                .iter()
+                .any(|a| matches!(a,Annotation::TextLine{strike:s,..} if *s==strike))
+        );
+    }
+    assert!(out.text_layer(1, &cancel)?.glyphs.is_empty());
+    Ok(())
+}
 fn point_center(q: wenlan_pdf::Quad) -> Point {
     Point {
         x: q.points.iter().map(|p| p.x).sum::<f64>() / 4.,
         y: q.points.iter().map(|p| p.y).sum::<f64>() / 4.,
     }
+}
+
+#[test]
+fn layer_annotation_and_neighbor_thumbnail_failures_keep_visible_page_ink() -> io::Result<()> {
+    let token = AtomicBool::new(false);
+    let source = |bytes: &[u8], limits| -> io::Result<Arc<Original>> {
+        let pdf = PdfDocument::open(Cursor::new(bytes), limits, &token)?;
+        let nav = pdf.navigation(&token)?;
+        Ok(Arc::new(Original { pdf, nav }))
+    };
+    let mut bytes = synthetic(false);
+    // Preserve object offsets while replacing an optional page entry with an invalid annotation list.
+    let start = bytes.windows(10).position(|s| s == b"/Rotate 90").unwrap();
+    bytes[start..start + 10].copy_from_slice(b"/Annots 42");
+    let mut view = PdfView::open(Cursor::new(&bytes))?;
+    view.history.sheets[0].source = source(
+        &bytes,
+        Limits {
+            max_glyphs: 1,
+            ..Default::default()
+        },
+    )?;
+    let mut neighbor = view.history.sheets[0].clone();
+    neighbor.source = source(
+        &synthetic(false),
+        Limits {
+            max_tile_pixels: 1,
+            ..Default::default()
+        },
+    )?;
+    view.history.sheets.push(neighbor);
+    prepare(&mut view)?;
+    let (summary, details) = view.scene.warning_text().expect("visible diagnostics");
+    for (part, page) in [("文字层", 1), ("批注", 1), ("缩略图", 2)] {
+        assert!(summary.contains(part), "{summary}");
+        assert!(
+            details.contains(&format!("第 {page} 页{part}")),
+            "{details}"
+        );
+    }
+    assert!(view.scene.layers.get(&0).is_none());
+    assert!(view.scene.notes.get(&0).is_none());
+    assert_eq!(
+        view.scene
+            .thumbs
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    assert!(view.scene.tiles.iter().any(|tile| matches!(&tile.handle,
+        iced::widget::image::Handle::Rgba { pixels, .. } if pixels.chunks_exact(4).any(|p| p[0] < 180)
+    )));
+    let job = RenderJob::new(
+        &view.history.sheets,
+        &view.layout,
+        0,
+        1.,
+        &view.scene,
+        view.cache.clone(),
+    );
+    assert_eq!(
+        job.run(&AtomicBool::new(true)).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    Ok(())
 }
 #[test]
 fn local_chinese_pdf_draws_only_visible_tiles_and_neighbor_thumbnails_and_releases_on_suspend()
@@ -283,5 +496,23 @@ fn signed_copy_keeps_original_bytes_and_signed_edits_require_disclosure() -> io:
         edit.stage_writeback(edit.expected, Vec::new(), &flags)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn deleting_the_final_page_keeps_its_preview_and_original_revision() -> io::Result<()> {
+    let bytes = wenlan_pdf::pages::blank_page(420., 595.)?;
+    let mut view = PdfView::open(Cursor::new(bytes))?;
+    let original = view.revision();
+    let _ = view.update(PdfMessage::Delete);
+    assert!(!view.delete_confirm);
+    let _ = view.update(PdfMessage::ConfirmDelete(true));
+    assert_eq!(view.status, "请至少保留一页");
+    assert_eq!(view.revision(), original);
+    assert_eq!(view.page_count(), 1);
+    let _ = view.update(PdfMessage::Goto(usize::MAX));
+    assert_eq!(view.visible_page(), 1);
+    prepare(&mut view)?;
+    assert!(!view.scene.tiles.is_empty());
     Ok(())
 }

@@ -503,7 +503,12 @@ pub fn blocks(
                     r,
                     anchor,
                 )?,
-                _ => unreachable!(),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing text runs for document block",
+                    ));
+                }
             }
         };
         if y >= page.y + page.height {

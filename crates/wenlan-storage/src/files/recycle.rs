@@ -71,6 +71,44 @@ impl FileCenter<'_> {
             [], |row| row.get(0),
         )?)
     }
+    pub fn purge_recycled(&self, receipt: &str) -> Result<()> {
+        let root = self.root()?.context("请先选择原来的文件夹")?;
+        let _parent = DirectoryGuard::acquire(&root)?;
+        let _lock = self.location_lock()?;
+        self.recover_locations_locked()?;
+        let (parked, expected): (String, Vec<u8>) = self.conn.query_row(
+            "SELECT parked,identity FROM library_recycle WHERE receipt=? AND root=?",
+            params![receipt, text(&root)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let path = Path::new(&parked);
+        let uuid = Uuid::parse_str(receipt)?;
+        ensure!(
+            path.parent() == Some(root.as_path())
+                && path.file_stem().and_then(|s| s.to_str())
+                    == Some(&format!(".wenlan-recycled-{uuid}")),
+            "回收站记录无效"
+        );
+        self.check_external(path)?;
+        ensure!(
+            paths::object_identity(path)?.as_ref() == Some(&expected),
+            "文件已被替换"
+        );
+        self.record_location(path, None)?;
+        let deleted = if fs::symlink_metadata(path)?.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        if let Err(error) = deleted {
+            self.recover_locations_locked()?;
+            return Err(error.into());
+        }
+        self.apply_location(path, None)?;
+        self.conn
+            .execute_immediate("DELETE FROM library_recycle WHERE receipt=?", [receipt])?;
+        Ok(())
+    }
     pub fn restore_recycled(&self, receipt: &str) -> Result<()> {
         ensure!(self.has_recycle_receipts()?, "unknown recycle receipt");
         let root = self.root()?.context("choose a local directory first")?;

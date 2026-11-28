@@ -209,7 +209,9 @@ pub(super) fn editable(t: &Tree) -> io::Result<bool> {
     {
         return Ok(false);
     }
-    let timing = t.direct(0, P, "timing").unwrap();
+    let Some(timing) = t.direct(0, P, "timing") else {
+        return Ok(false);
+    };
     // A new timeline can only replace the exact authoring vocabulary. Native properties not
     // represented by Effect (direction, speed curves, media, triggers, etc.) remain opaque.
     for id in t.descendants(timing) {

@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Cursor;
+use wenlan_app::local::SaveTarget;
 pub(super) enum Loaded {
     Disk { binding: DiskBinding, body: Body },
     Encoding(PathBuf, EncodingPreview, Vec<TextEncoding>),
@@ -21,12 +21,22 @@ impl Shell {
         path: PathBuf,
         encoding: Option<TextEncoding>,
     ) -> Result<Task<Msg>> {
-        if let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|t| matches!(&t.origin,Origin::Disk(b) if b.file.path==path))
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(FileFormat::from_extension)
+            .is_none()
         {
-            return self.select(tab.id);
+            return self.show_modal(Modal::Info {
+                title: "暂不支持打开此格式".into(),
+                detail: format!(
+                    "「{}」可以在资源管理器中使用相应的应用打开。",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            });
+        }
+        if let Some(id) = self.open_copy_target(&path) {
+            return self.select(id);
         }
         let profile = self.profile.clone();
         self.notice = format!(
@@ -34,7 +44,12 @@ impl Shell {
             path.file_name().unwrap_or_default().to_string_lossy()
         );
         Ok(Task::perform(
-            async move { Delivery::new(load(&profile, &path, encoding).map_err(|e| format!("{e:#}"))) },
+            async move {
+                Delivery::new(
+                    load(&profile, &path, encoding)
+                        .map_err(|e| format!("无法打开「{}」\n{e:#}", path.display())),
+                )
+            },
             Msg::Loaded,
         ))
     }
@@ -57,6 +72,9 @@ impl Shell {
                 {
                     return self.select(tab.id);
                 }
+                if let Some(id) = self.open_copy_target(&binding.file.path) {
+                    return self.select(id);
+                }
                 let title = binding
                     .file
                     .path
@@ -64,7 +82,8 @@ impl Shell {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                self.new_tab(title, Origin::Disk(binding), body)
+                let tab = self.new_tab(title, Origin::Disk(binding), body)?;
+                Ok(Task::batch([tab, self.finish_source_jump()?]))
             }
         }
     }
@@ -72,8 +91,13 @@ impl Shell {
         &mut self,
         title: String,
         origin: Origin,
-        body: Body,
+        mut body: Body,
     ) -> Result<Task<Msg>> {
+        if let Body::Writing(w) = &mut body
+            && w.is_markdown()
+        {
+            w.theme = self.desktop.prefs.manuscript_theme();
+        }
         let id = self.next;
         self.next += 1;
         let mut t = Tab {
@@ -92,9 +116,12 @@ impl Shell {
             close_after: false,
         };
         t.checkpoint = t.revision();
+        let refresh = !matches!(t.origin, Origin::Untitled { .. });
         self.tabs.push(t);
         self.notice.clear();
-        self.refresh()?;
+        if refresh {
+            self.refresh()?;
+        }
         self.select(id)
     }
     pub(super) fn select(&mut self, id: TabId) -> Result<Task<Msg>> {
@@ -102,6 +129,7 @@ impl Shell {
             return Ok(Task::none());
         };
         self.menu = false;
+        self.interactions.menu = None;
         self.modal = None;
         self.editor_menu = None;
         self.narrow_outline = false;
@@ -136,7 +164,7 @@ impl Shell {
         self.focus(self.writer_present())?;
         self.reframe()?;
         let pending = self.autosave(old)?;
-        Ok(Task::batch([pdf, pending]))
+        Ok(Task::batch([pdf, pending, self.reveal_tab(next)]))
     }
     pub(super) fn open_note(&mut self, id: DocumentId) -> Result<Task<Msg>> {
         self.db()?.record_page_open(id)?;
@@ -157,7 +185,7 @@ impl Shell {
         if p.kind != "document" || !self.db()?.editable_note(id)? {
             return self.show_modal(Modal::Info {
                 title: p.title.clone(),
-                detail: format!("{} · 已保存在澜阁", manuscript_label(&p.kind)),
+                detail: format!("{} · 已保存到本机", manuscript_label(&p.kind)),
             });
         }
         let source = self.db()?.note(id)?;
@@ -175,16 +203,25 @@ impl Shell {
         let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
-        if !self.tabs[i].pending() || self.tabs[i].working {
-            return Ok(Task::none());
-        }
-        if matches!(self.tabs[i].body, Body::Pdf(_)) {
+        if !self.tabs[i].needs_autosave() {
             return Ok(Task::none());
         }
         self.persist(id, false)
     }
     pub(super) fn persist(&mut self, id: TabId, publish: bool) -> Result<Task<Msg>> {
+        self.persist_to(id, publish, None)
+    }
+    pub(super) fn persist_to(
+        &mut self,
+        id: TabId,
+        publish: bool,
+        target: Option<SaveTarget>,
+    ) -> Result<Task<Msg>> {
         let i = self.index(id).context("标签已关闭")?;
+        anyhow::ensure!(
+            !(self.tabs[i].working && target.is_some()),
+            "文稿正在保存，请稍后再试"
+        );
         if self.tabs[i].working {
             self.tabs[i].publish_after |= publish;
             return Ok(Task::none());
@@ -200,7 +237,7 @@ impl Shell {
                 let Body::Writing(w) = &self.tabs[i].body else {
                     bail!("文稿类型不匹配")
                 };
-                let source = w.source().context("工作区文稿缺少源码")?.to_owned();
+                let source = w.source().context("无法读取文稿内容")?.to_owned();
                 let space = self.tabs[i].space.context("找不到文稿所属空间")?;
                 let saved = if self.db()?.workspace_id() == space {
                     self.db_mut()?.commit_note_at(did, expected, &source)?
@@ -216,6 +253,13 @@ impl Shell {
                 self.refresh()?;
                 return Ok(Task::none());
             }
+            Origin::Untitled { .. } => {
+                return if publish {
+                    self.pick_first_save(id, false)
+                } else {
+                    Ok(Task::none())
+                };
+            }
             Origin::Disk(b) => b.clone(),
             Origin::Home => return Ok(Task::none()),
         };
@@ -227,7 +271,7 @@ impl Shell {
                 }
                 Payload::Pdf(p.snapshot())
             }
-            _ => bail!("此格式提供元数据预览，可另存原件副本"),
+            _ => bail!("此文件可预览，也可另存一份副本"),
         };
         self.tabs[i].working = true;
         let profile = self.profile.clone();
@@ -244,7 +288,9 @@ impl Shell {
                         }
                     }
                     stage.rewind()?;
-                    if publish {
+                    if let Some(target) = target {
+                        local.save_bound_to_target(&mut b, &target, stage)?;
+                    } else if publish {
                         local.save(&mut b, stage)?;
                     } else {
                         local.store_draft(&mut b, stage)?;
@@ -268,13 +314,19 @@ impl Shell {
         };
         self.tabs[i].working = false;
         let b = c.binding;
+        if self.interactions.discard_after == Some(c.tab) {
+            self.interactions.discard_after = None;
+            self.tabs[i].origin = Origin::Disk(b);
+            return self.discard_tab(c.tab);
+        }
         if let Err(e) = c.result {
+            self.interactions.close_queue.clear();
             self.tabs[i].close_after = false;
             self.tabs[i].publish_after = false;
             self.closing = false;
             let detail = if e.is::<wenlan_storage::files::OriginalChanged>() {
                 self.tabs[i].checkpoint = c.revision;
-                "磁盘原件已更改。已保留本次保存的草稿，可以另存为新文件。".to_owned()
+                "文件已被其他程序修改。可以保存一份副本，重新打开原件，或继续编辑。".to_owned()
             } else {
                 format!("可以将当前编辑另存为新文件。\n{e:#}")
             };
@@ -301,6 +353,9 @@ impl Shell {
         {
             return self.persist(c.tab, true);
         }
+        if self.tabs[i].close_after && self.tabs[i].pending() {
+            return self.persist(c.tab, true);
+        }
         if self.tabs[i].pending() {
             return Ok(self.debounce());
         }
@@ -311,6 +366,9 @@ impl Shell {
     }
     pub(super) fn save_as(&mut self, id: TabId) -> Result<Task<Msg>> {
         let i = self.index(id).context("标签已关闭")?;
+        if matches!(self.tabs[i].origin, Origin::Untitled { .. }) {
+            return self.persist(id, true);
+        }
         if let Body::Pdf(_) = &self.tabs[i].body {
             return self.pdf_msg(id, PdfMessage::SaveCopy);
         }
@@ -323,16 +381,31 @@ impl Shell {
         } else {
             tab.title.clone()
         };
-        let Some(target) = self.dialogs.save_file(&name)? else {
+        self.pick_save(name, move |s, target| s.save_as_to(id, target))
+    }
+    fn save_as_to(&mut self, id: TabId, target: SaveTarget) -> Result<Task<Msg>> {
+        let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
+        let tab = &self.tabs[i];
+        if let Some(other) = self.open_copy_target(target.path()) {
+            anyhow::ensure!(
+                other == id,
+                "目标文件已在另一个标签打开，请先关闭该标签再替换"
+            );
+            if matches!(tab.body, Body::Writing(_)) {
+                return self.persist_to(id, true, Some(target));
+            }
+        }
         let expected = match &tab.origin {
             Origin::Disk(b) => b.file.format,
             Origin::Note { .. } => FileFormat::Md,
+            Origin::Untitled { .. } => return self.first_save_to(id, false, target),
             Origin::Home => return Ok(Task::none()),
         };
         anyhow::ensure!(
             target
+                .path()
                 .extension()
                 .and_then(|s| s.to_str())
                 .and_then(FileFormat::from_extension)
@@ -356,40 +429,257 @@ impl Shell {
                         let mut stage = tempfile::tempfile()?;
                         s.write_to(&mut stage)?;
                         stage.rewind()?;
-                        db.save_as(&target, stage)?;
+                        db.save_to_target(&target, stage)?;
                     } else {
                         let f = original.context("原件不可用")?;
                         let current = db.inspect(&f.path)?;
                         anyhow::ensure!(current.metadata.sha256 == f.sha256, "原件已在外部改变");
-                        db.save_as(&target, current.reader)?;
+                        db.save_to_target(&target, current.reader)?;
                     }
-                    load(&profile, &target, None)
+                    load(&profile, target.path(), None)
                 })();
                 Delivery::new(r.map_err(|e| format!("{e:#}")))
             },
             Msg::Loaded,
         ))
     }
+    pub(super) fn open_copy_target(&self, path: &Path) -> Option<TabId> {
+        let canonical = std::fs::canonicalize(path).ok();
+        self.tabs.iter().find_map(|t| {
+            let file = match &t.origin {
+                Origin::Disk(b) => &b.file.path,
+                Origin::Untitled {
+                    saving_to: Some(path),
+                    ..
+                } => path,
+                _ => return None,
+            };
+            let same = file == path
+                || canonical
+                    .as_ref()
+                    .is_some_and(|dest| std::fs::canonicalize(file).ok().as_ref() == Some(dest));
+            same.then_some(t.id)
+        })
+    }
     pub(super) fn new_file(&mut self, ext: &str) -> Result<Task<Msg>> {
-        let Some(path) = self.dialogs.save_file(&format!("未命名.{ext}"))? else {
+        let format = FileFormat::from_extension(ext).context("未知文件类型")?;
+        let writing = match format {
+            FileFormat::Md => Writing::markdown(String::new())?,
+            FileFormat::Txt => {
+                Writing::txt(&mut std::io::Cursor::new([]), Some(TextEncoding::Utf8))?
+            }
+            FileFormat::Pdf => return self.create_untitled_in(self.dialogs.documents()?, ext),
+            _ => bail!("此格式支持打开已有文件进行预览"),
+        };
+        let mut title = format!("未命名.{ext}");
+        let mut number = 1;
+        while self.tabs.iter().any(|tab| tab.title == title) {
+            number += 1;
+            title = format!("未命名 ({number}).{ext}");
+        }
+        self.new_tab(
+            title,
+            Origin::Untitled {
+                format,
+                saving_to: None,
+            },
+            Body::Writing(Box::new(writing)),
+        )
+    }
+    pub(super) fn pick_first_save(&mut self, id: TabId, close: bool) -> Result<Task<Msg>> {
+        let i = self.index(id).context("标签已关闭")?;
+        self.pick_save(self.tabs[i].title.clone(), move |s, target| {
+            s.first_save_to(id, close, target)
+        })
+    }
+    pub(super) fn first_save_to(
+        &mut self,
+        id: TabId,
+        close: bool,
+        target: SaveTarget,
+    ) -> Result<Task<Msg>> {
+        let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
         anyhow::ensure!(
-            path.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
-            "文件扩展名须为 .{ext}"
+            self.open_copy_target(target.path()).is_none(),
+            "目标文件已在其他标签中打开或保存，请选择其他文件名"
         );
-        let file = self.db()?.save_as(&path, Cursor::new(blank_file(ext)?))?;
-        self.open_file(file.metadata.path, Some(TextEncoding::Utf8))
+        let tab = &mut self.tabs[i];
+        let Origin::Untitled { format, saving_to } = &mut tab.origin else {
+            bail!("此标签已经保存，请重试");
+        };
+        anyhow::ensure!(
+            target
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(FileFormat::from_extension)
+                == Some(*format),
+            "所选文件格式与当前文稿不一致"
+        );
+        let Body::Writing(w) = &tab.body else {
+            bail!("文稿类型不匹配");
+        };
+        let snapshot = w.file_snapshot();
+        let revision = w.revision();
+        *saving_to = Some(target.path().to_owned());
+        tab.working = true;
+        tab.close_after = close;
+        let profile = self.profile.clone();
+        Ok(Task::perform(
+            async move {
+                let result = (|| -> Result<DiskBinding> {
+                    let mut local = Local::worker(&profile)?;
+                    let mut stage = tempfile::tempfile()?;
+                    snapshot.write_to(&mut stage)?;
+                    stage.rewind()?;
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut stage, &mut hash)?;
+                    let expected: [u8; 32] = hash.finalize().into();
+                    stage.rewind()?;
+                    let file = local.save_to_target(&target, stage)?;
+                    anyhow::ensure!(
+                        file.metadata.sha256 == expected,
+                        "保存后文件已在其他窗口改变，请选择其他文件名"
+                    );
+                    let binding = local
+                        .bind(&file.metadata)
+                        .context("文件已经写入，未能关联当前标签")?;
+                    anyhow::ensure!(
+                        !binding.dirty && binding.file.sha256 == file.metadata.sha256,
+                        "文件已写入，但另一窗口有独立修改。请保存为其他文件名"
+                    );
+                    Ok(binding)
+                })();
+                Delivery::new(result.map_err(|e| format!("「{}」\n{e:#}", target.path().display())))
+            },
+            move |reply| Msg::FirstSaved(id, revision, reply),
+        ))
+    }
+    pub(super) fn first_saved(
+        &mut self,
+        id: TabId,
+        revision: u64,
+        result: JobResult<DiskBinding>,
+    ) -> Result<Task<Msg>> {
+        let Some(i) = self.index(id) else {
+            return Ok(Task::none());
+        };
+        let binding = match result {
+            Ok(binding) => binding,
+            Err(error) => {
+                let tab = &mut self.tabs[i];
+                tab.working = false;
+                tab.close_after = false;
+                tab.publish_after = false;
+                if let Origin::Untitled { saving_to, .. } = &mut tab.origin {
+                    *saving_to = None;
+                }
+                self.closing = false;
+                self.interactions.close_queue.clear();
+                self.interactions.discard_after = None;
+                return self.show_modal(Modal::Info {
+                    title: "未能完成保存".into(),
+                    detail: error,
+                });
+            }
+        };
+        let path = binding.file.path.clone();
+        self.tabs[i].title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if self.closing
+            && let Some(session) = &mut self.desktop.exit_session
+        {
+            if !session.tabs.contains(&path) {
+                session.tabs.push(path.clone());
+            }
+            if self.active == id {
+                session.active = Some(path.clone());
+            }
+        }
+        // Finish the save before reloading resources: a missing linked image
+        // must never leave a published file marked as an in-flight first save.
+        let task = self.saved(Completion {
+            tab: id,
+            revision,
+            published: true,
+            binding,
+            result: Ok(()),
+        })?;
+        if let Some(i) = self.index(id)
+            && let Body::Writing(w) = &mut self.tabs[i].body
+            && w.is_markdown()
+        {
+            let resources = w
+                .bind_resources(&path, &self.roots)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    if id == self.active {
+                        self.load_markdown_siblings()?;
+                        self.reframe()?;
+                    }
+                    Ok(())
+                });
+            if let Err(e) = resources {
+                self.report_error(format!("文稿已保存，关联内容未能刷新。\n{e:#}"));
+            }
+        }
+        Ok(task)
+    }
+    pub(super) fn create_at_target(
+        &mut self,
+        ext: String,
+        target: SaveTarget,
+    ) -> Result<Task<Msg>> {
+        anyhow::ensure!(
+            self.open_copy_target(target.path()).is_none(),
+            "请先关闭同名文件的标签，再替换它"
+        );
+        let profile = self.profile.clone();
+        Ok(Task::perform(
+            async move {
+                let result = (|| -> Result<Loaded> {
+                    let db = Local::worker(&profile)?;
+                    let data = blank_file(&ext)?;
+                    let file = db.save_to_target(&target, data.as_slice())?;
+                    load(&profile, &file.metadata.path, Some(TextEncoding::Utf8))
+                })();
+                Delivery::new(
+                    result.map_err(|e| format!("无法新建「{}」\n{e:#}", target.path().display())),
+                )
+            },
+            Msg::Loaded,
+        ))
+    }
+    pub(super) fn create_untitled_in(
+        &mut self,
+        directory: PathBuf,
+        ext: &str,
+    ) -> Result<Task<Msg>> {
+        let profile = self.profile.clone();
+        let ext = ext.to_owned();
+        Ok(Task::perform(
+            async move {
+                let result = (|| -> Result<Loaded> {
+                    let local = Local::worker(&profile)?;
+                    let data = blank_file(&ext)?;
+                    let f = local.create_untitled(&directory, &ext, &data)?;
+                    load(&profile, &f.metadata.path, Some(TextEncoding::Utf8))
+                })();
+                Delivery::new(
+                    result.map_err(|e| format!("无法在「{}」新建文件\n{e:#}", directory.display())),
+                )
+            },
+            Msg::Loaded,
+        ))
     }
     pub(super) fn debounce(&mut self) -> Task<Msg> {
-        if self.debouncing
-            || !self
-                .tabs
-                .iter()
-                .any(|t| t.pending() && !t.working && matches!(t.body, Body::Writing(_)))
-        {
+        if self.debouncing || !self.tabs.iter().any(Tab::needs_autosave) {
             return Task::none();
         }
         self.debouncing = true;
@@ -404,7 +694,7 @@ impl Shell {
         for id in self
             .tabs
             .iter()
-            .filter(|t| t.pending() && !t.working && matches!(t.body, Body::Writing(_)))
+            .filter(|t| t.needs_autosave())
             .map(|t| t.id)
             .collect::<Vec<_>>()
         {
@@ -419,10 +709,95 @@ impl Shell {
         if id == 0 {
             return self.select(0);
         }
-        if self.tabs[i].disk_dirty() && matches!(self.tabs[i].origin, Origin::Disk(_)) {
-            return self.show_modal(Modal::Confirm{title:"关闭文稿".into(),detail:if matches!(&self.tabs[i].body,Body::Pdf(p) if p.signed()) {"原件含数字签名。输出的编辑副本将无法保留原签名效力，原件仍有效。继续另存并关闭？"}else if matches!(self.tabs[i].body,Body::Pdf(_)){"将编辑后的 PDF 另存为独立副本，再关闭标签。"}else{"将当前版本保留为本地草稿。下次打开时可继续编辑，磁盘原件保留当前版本。"}.into(),action:Confirm::Close(id)});
+        if self.tabs[i].disk_dirty()
+            && matches!(
+                self.tabs[i].origin,
+                Origin::Disk(_) | Origin::Untitled { .. }
+            )
+        {
+            return self.show_modal(Modal::Confirm {
+                title: format!("保存对「{}」的更改？", self.tabs[i].title),
+                detail: if matches!(&self.tabs[i].body, Body::Pdf(p) if p.signed()) {
+                    "保存时将创建新副本，原件上的数字签名会保留。"
+                } else if matches!(self.tabs[i].body, Body::Pdf(_)) {
+                    "保存时将创建 PDF 副本。"
+                } else {
+                    "关闭前可将本次修改保存到文件。"
+                }
+                .into(),
+                action: Confirm::Close(id),
+            });
         }
         self.close_now(id)
+    }
+    pub(super) fn discard_tab(&mut self, id: TabId) -> Result<Task<Msg>> {
+        self.modal = None;
+        let Some(i) = self.index(id) else {
+            return self.next_close();
+        };
+        if self.tabs[i].working {
+            self.interactions.discard_after = Some(id);
+            return Ok(Task::none());
+        }
+        if let Origin::Disk(binding) = &self.tabs[i].origin {
+            self.db()?.discard_draft(binding)?;
+        }
+        self.tabs[i].checkpoint = self.tabs[i].revision();
+        self.close_now(id)
+    }
+    pub(super) fn reload_disk(
+        &mut self,
+        id: TabId,
+        encoding: Option<TextEncoding>,
+    ) -> Result<Task<Msg>> {
+        let i = self.index(id).context("标签已关闭")?;
+        let Origin::Disk(old) = self.tabs[i].origin.clone() else {
+            return Ok(Task::none());
+        };
+        anyhow::ensure!(!self.tabs[i].working, "文件正在保存，请稍候");
+        let mut local = Local::worker(&self.profile)?;
+        let file = local.inspect(&old.file.path)?;
+        // Decode before discarding anything. An unsupported or damaged disk
+        // version must leave both the live document and its recovery draft available.
+        let decoded = finish_open(
+            &mut local,
+            file.metadata.clone(),
+            file.reader,
+            Some(old.clone()),
+            encoding,
+        )?;
+        match decoded {
+            Loaded::Encoding(path, preview, choices) => {
+                self.interactions.reload_encoding = Some(id);
+                let chosen = *choices.first().context("未能识别编码")?;
+                self.show_modal(Modal::Encoding {
+                    path,
+                    preview,
+                    choices,
+                    chosen,
+                })
+            }
+            Loaded::Disk { body, .. } => {
+                local.discard_draft(&old)?;
+                let binding = local.bind(&file.metadata)?;
+                anyhow::ensure!(!binding.dirty, "另一窗口有更新的修改，请先另存当前文稿");
+                self.modal = None;
+                let selection = self.select(id)?;
+                self.focus(false)?;
+                self.tabs[i].origin = Origin::Disk(binding);
+                self.tabs[i].body = body;
+                self.tabs[i].checkpoint = self.tabs[i].revision();
+                let task = if let Body::Pdf(p) = &mut self.tabs[i].body {
+                    p.activate().map(move |m| Msg::Pdf(id, m))
+                } else {
+                    Task::none()
+                };
+                self.focus(self.writer_present())?;
+                self.reframe()?;
+                self.refresh()?;
+                Ok(Task::batch([selection, task]))
+            }
+        }
     }
     pub(super) fn close_now(&mut self, id: TabId) -> Result<Task<Msg>> {
         if id == 0 {
@@ -435,7 +810,7 @@ impl Shell {
             self.tabs[i].close_after = true;
             return Ok(Task::none());
         }
-        if self.tabs[i].pending() && matches!(self.tabs[i].body, Body::Writing(_)) {
+        if self.tabs[i].needs_autosave() {
             self.tabs[i].close_after = true;
             let t = self.autosave(id)?;
             if self.tabs[i].working {
@@ -447,30 +822,57 @@ impl Shell {
             let next = self.tabs[i.saturating_sub(1)].id;
             t = self.select(next)?;
         }
+        if self.motion_enabled() && !self.closing {
+            let width = self
+                .desktop
+                .locked_width
+                .unwrap_or_else(|| Self::normal_tab_width(self.width, self.tabs.len()));
+            self.desktop.closed = Some((i, width, std::time::Instant::now()));
+            self.desktop.animate_for(190);
+        }
+        if let Some(job) = self.pdf_exports.get(&id) {
+            job.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.tabs.remove(i);
+        if !self.interactions.close_queue.is_empty() {
+            return Ok(Task::batch([t, self.next_close()?]));
+        }
         if self.closing {
             return self.exit_request();
         }
         Ok(t)
     }
     pub(super) fn exit_request(&mut self) -> Result<Task<Msg>> {
+        if self.on_selection.is_some() {
+            return Ok(Task::none());
+        }
         if self.external_busy > 0 {
             self.notice = "后台副本操作正在进行，请稍候".into();
             return Ok(Task::none());
+        }
+        if !self.closing && self.capture.is_none() && self.desktop.prefs.remember_session {
+            self.desktop.exit_session = Some(self.snapshot_session());
         }
         self.closing = true;
         if let Some(id) = self
             .tabs
             .iter()
-            .find(|t| t.id != 0 && (t.working || t.pending()))
+            .find(|t| t.id != 0 && (t.working || t.disk_dirty()))
             .map(|t| t.id)
         {
             return self.request_close(id);
         }
+        if self.capture.is_none() && self.desktop.prefs.remember_session {
+            self.desktop
+                .exit_session
+                .take()
+                .unwrap_or_else(|| self.snapshot_session())
+                .save(&self.profile)?;
+        }
         Ok(iced::exit())
     }
 }
-fn load(profile: &Path, path: &Path, encoding: Option<TextEncoding>) -> Result<Loaded> {
+pub(super) fn load(profile: &Path, path: &Path, encoding: Option<TextEncoding>) -> Result<Loaded> {
     let mut local = Local::worker(profile)?;
     let file = local.inspect(path)?;
     let metadata = file.metadata;
@@ -498,7 +900,7 @@ fn finish_open(
                 w.bind_resources(&metadata.path, &local.roots()?)?;
                 Body::Writing(Box::new(w))
             }
-            FileFormat::Txt => match Writing::txt(&mut input, encoding) {
+            FileFormat::Txt | FileFormat::Csv => match Writing::txt(&mut input, encoding) {
                 Ok(w) => Body::Writing(Box::new(w)),
                 Err(wenlan_doc::text::Error::EncodingChoice(d)) => {
                     input.rewind()?;
@@ -511,7 +913,28 @@ fn finish_open(
                 Err(e) => return Err(e.into()),
             },
             FileFormat::Pdf => Body::Pdf(Box::new(PdfView::open(input)?)),
-            _ => Body::Office,
+            format => {
+                let preview = if let Some(modern) = format.conversion_target() {
+                    let converter = wenlan_storage::conversion::Converter::discover()
+                        .with_context(|| {
+                            format!(
+                                "预览 .{} 需要本机 LibreOffice，也可以用原应用另存为 .{} 后打开",
+                                format.extension(),
+                                modern.extension()
+                            )
+                        })?;
+                    let converted = converter.convert_reader(
+                        &mut input,
+                        format,
+                        modern,
+                        &AtomicBool::new(false),
+                    )?;
+                    wenlan_app::office::Preview::open(modern, converted)?
+                } else {
+                    wenlan_app::office::Preview::open(format, &mut input)?
+                };
+                Body::Office(Box::new(preview))
+            }
         };
         let binding = match previous {
             Some(b) => b,
@@ -520,7 +943,7 @@ fn finish_open(
                 if binding.dirty {
                     // Another editor created a draft while we were decoding the
                     // original. Open the exact bytes associated with its revision.
-                    input = local.load_draft(&binding)?.context("找不到已保存的草稿")?;
+                    input = local.load_draft(&binding)?.context("无法找回上次的修改")?;
                     previous = Some(binding);
                     continue;
                 }
@@ -582,34 +1005,7 @@ pub(super) fn blank_file(ext: &str) -> Result<Vec<u8>> {
             Spreadsheet::new(sheet).write(&mut bytes)?;
         }
         "pptx" => DeckBuilder::default().write(&mut bytes)?,
-        "pdf" => {
-            use wenlan_doc::output::{self, ExportOptions, Page};
-            use wenlan_model::drawing::{DisplayList, Rect};
-            let temp = tempfile::tempdir()?;
-            let target = temp.path().join("blank.pdf");
-            let page = Page {
-                display: DisplayList {
-                    page: Rect {
-                        x: 0.,
-                        y: 0.,
-                        width: 595.28,
-                        height: 841.89,
-                    },
-                    items: vec![],
-                },
-                links: vec![],
-            };
-            output::export(
-                &[page],
-                &Default::default(),
-                &[],
-                &ExportOptions::new(0),
-                &std::sync::atomic::AtomicU64::new(0),
-                &AtomicBool::new(false),
-                &target,
-            )?;
-            bytes = std::fs::read(target)?;
-        }
+        "pdf" => bytes = wenlan_pdf::pages::blank_page(595.28, 841.89)?,
         _ => bail!("无法新建这种文件"),
     }
     Ok(bytes)

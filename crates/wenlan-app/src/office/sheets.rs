@@ -1,0 +1,304 @@
+use super::*;
+use std::collections::BTreeSet;
+use wenlan_calc::{
+    FormulaBook, Rect as Area, Scalar,
+    axis::AxisIndex,
+    print::{self, Band, Scale},
+    style::CellStyle,
+};
+use wenlan_doc::{
+    display::{self, PrintCell},
+    shaping::{Shaper, TextStyle},
+};
+use wenlan_model::drawing::{CellAnchor, DrawItem, PaintedPath, Rect, Stroke};
+use wenlan_ooxml::{
+    opc::Package,
+    xlsx::{Spreadsheet, Worksheet},
+};
+
+fn column_name(mut rank: u32) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push((b'A' + (rank % 26) as u8) as char);
+        if rank < 26 {
+            break;
+        }
+        rank = rank / 26 - 1;
+    }
+    letters.into_iter().rev().collect()
+}
+struct Entry {
+    rank: u32,
+    origin: f64,
+    extent: f64,
+}
+fn entries(axis: &AxisIndex, band: Band, mut origin: f64, scale: f64) -> io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for (first, last) in band.repeated.into_iter().chain([(band.first, band.last)]) {
+        let mut rank = first;
+        while rank <= last {
+            let start = axis
+                .pixel_at(rank)
+                .ok_or_else(|| invalid("工作表坐标超出范围"))?;
+            let end = axis
+                .pixel_at(rank + 1)
+                .ok_or_else(|| invalid("工作表行列尺寸无效"))?;
+            if end == start {
+                let Some(next) = axis.rank_at_pixel(start) else {
+                    break;
+                };
+                rank = next.max(rank + 1);
+                continue;
+            }
+            let extent = (end - start) as f64 * 0.75 * scale;
+            out.push(Entry {
+                rank,
+                origin,
+                extent,
+            });
+            origin += extent;
+            rank += 1;
+        }
+    }
+    Ok(out)
+}
+fn cell_value(cell: &wenlan_ooxml::xlsx::Cell, style: &CellStyle) -> String {
+    match (&cell.value, style.number) {
+        (Scalar::Number(n), Some(fmt)) => fmt.format(*n),
+        (Scalar::Blank, _) => cell.formula.clone().unwrap_or_default(),
+        (v, _) => v.to_string(),
+    }
+}
+fn sheet_page(
+    sh: &mut Shaper,
+    book: &Spreadsheet,
+    grid: &FormulaBook,
+    sheet: &Worksheet,
+    p: print::Page,
+    paper: Rect,
+) -> io::Result<DisplayList> {
+    let m = sheet.print.margins_inches;
+    let x = m.left * 72.;
+    let y = m.top * 72.;
+    let head_x = 34. * p.scale;
+    let head_y = 15. * p.scale;
+    let rows = entries(
+        grid.rows(sheet.id).ok_or_else(|| invalid("缺少行索引"))?,
+        p.rows,
+        y + head_y,
+        p.scale,
+    )?;
+    let cols = entries(
+        grid.columns(sheet.id)
+            .ok_or_else(|| invalid("缺少列索引"))?,
+        p.columns,
+        x + head_x,
+        p.scale,
+    )?;
+    let mut list = DisplayList {
+        page: paper,
+        items: vec![],
+    };
+    let header = TextStyle {
+        size_pt: (9. * p.scale).max(1.),
+        paint: Paint::Theme(T::SecondaryText),
+        ..Default::default()
+    };
+    for col in &cols {
+        display::shaped_text(
+            &mut list,
+            sh,
+            &column_name(col.rank),
+            &header,
+            Rect {
+                x: col.origin + 2.,
+                y,
+                width: col.extent,
+                height: head_y,
+            },
+            None,
+        )?;
+    }
+    let default_style = CellStyle::default();
+    let mut cells = Vec::new();
+    for row in &rows {
+        display::shaped_text(
+            &mut list,
+            sh,
+            &(row.rank + 1).to_string(),
+            &header,
+            Rect {
+                x,
+                y: row.origin,
+                width: head_x,
+                height: row.extent,
+            },
+            None,
+        )?;
+        for col in &cols {
+            let mut bounds = Rect {
+                x: col.origin,
+                y: row.origin,
+                width: col.extent,
+                height: row.extent,
+            };
+            if let Some(merge) = sheet.merges.iter().find(|m| m.contains(row.rank, col.rank)) {
+                if (row.rank, col.rank) != (merge.top, merge.left) {
+                    continue;
+                }
+                bounds.width = cols
+                    .iter()
+                    .filter(|c| (merge.left..=merge.right).contains(&c.rank))
+                    .map(|c| c.extent)
+                    .sum();
+                bounds.height = rows
+                    .iter()
+                    .filter(|r| (merge.top..=merge.bottom).contains(&r.rank))
+                    .map(|r| r.extent)
+                    .sum();
+            }
+            let Some(cell) = sheet.cells.get(&(row.rank, col.rank)) else {
+                list.items.push(DrawItem {
+                    command: DrawCommand::Path(PaintedPath {
+                        path: display::rect_path(bounds),
+                        fill: None,
+                        stroke: Some(Stroke {
+                            width: 0.5,
+                            paint: Paint::Theme(T::Border),
+                        }),
+                    }),
+                    anchor: None,
+                });
+                continue;
+            };
+            let (rid, cid) = grid
+                .ids_at(sheet.id, row.rank, col.rank)
+                .ok_or_else(|| invalid("缺少单元格标识"))?;
+            let s = book
+                .styles
+                .get(cell.style)
+                .map(|xf| &xf.style)
+                .unwrap_or(&default_style);
+            let mut style = TextStyle {
+                size_pt: s.size.unwrap_or(11.).clamp(1., 409.) * p.scale,
+                bold: s.bold.unwrap_or(false),
+                italic: s.italic.unwrap_or(false),
+                ..Default::default()
+            };
+            if let Some(name) = &s.font {
+                style.family = name.clone();
+            }
+            if let Some(color) = s.color {
+                style.paint = paint(color);
+            }
+            cells.push(PrintCell {
+                bounds,
+                anchor: CellAnchor {
+                    document: document_id(),
+                    sheet: sheet.id,
+                    row: rid,
+                    col: cid,
+                },
+                value: cell_value(cell, s),
+                style,
+                fill: s.fill.map(paint),
+            });
+        }
+    }
+    list.items
+        .extend(display::print_page(sh, paper, cells)?.items);
+    Ok(list)
+}
+pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
+    let mut pkg = Package::open(reader, Default::default())?;
+    let book = Spreadsheet::read(&mut pkg)?;
+    let grid = book.preview_axes()?;
+    let mut doc = Document::default();
+    if !book.objects.charts.is_empty() || !book.objects.unsupported.is_empty() {
+        doc.warn("工作表中部分图表或嵌入对象暂未显示");
+    }
+    let mut sh = Shaper::new();
+    for (idx, sheet) in book.sheets.iter().enumerate() {
+        if idx == book.active {
+            doc.initial_page = doc.pages.len();
+        }
+        let (mut bottom, mut right) = (0, 0);
+        for &(r, c) in sheet.cells.keys() {
+            bottom = bottom.max(r);
+            right = right.max(c);
+        }
+        for m in &sheet.merges {
+            bottom = bottom.max(m.bottom);
+            right = right.max(m.right);
+        }
+        let mut setup = sheet.print.clone();
+        // Preview exposes every authored cell, including data outside a saved print area.
+        setup.areas.clear();
+        setup.binding = None;
+        setup.show_axis_headers = true;
+        // Avoid expanding empty rank gaps or fitting a million-row worksheet on a single page.
+        if u64::from(bottom + 1) * u64::from(right + 1) > 50_000 {
+            let mut tiles = BTreeSet::from([(0, 0)]);
+            for &(r, c) in sheet.cells.keys() {
+                tiles.insert((r / 30, c / 8));
+            }
+            setup.areas = tiles
+                .into_iter()
+                .map(|(r, c)| {
+                    Area::new(
+                        r * 30,
+                        c * 8,
+                        (r * 30 + 29).min(bottom),
+                        (c * 8 + 7).min(right),
+                    )
+                })
+                .collect::<Result<_, _>>()
+                .map_err(invalid)?;
+            setup.scale = Scale::Percent(100);
+        }
+        let rows = grid.rows(sheet.id).ok_or_else(|| invalid("缺少工作表行"))?;
+        let cols = grid
+            .columns(sheet.id)
+            .ok_or_else(|| invalid("缺少工作表列"))?;
+        // Provide a usable empty grid without adding empty pages when a
+        // workbook uses narrower stock, wider columns or custom margins.
+        if setup.areas.is_empty() && (bottom < 17 || right < 6) {
+            let desired = Area::new(0, 0, 17, 6).map_err(invalid)?;
+            if let Some(first) = setup
+                .paginate(rows, cols, desired)
+                .ok()
+                .and_then(|p| p.page(0))
+            {
+                bottom = bottom.max(first.rows.last.min(17));
+                right = right.max(first.columns.last.min(6));
+            }
+        }
+        let used = Area::new(0, 0, bottom, right).map_err(invalid)?;
+        let plan = setup
+            .paginate_with_merges(rows, cols, used, &sheet.merges)
+            .map_err(invalid)?;
+        let paper = Rect {
+            x: 0.,
+            y: 0.,
+            width: plan.paper_mm.0 * 72. / 25.4,
+            height: plan.paper_mm.1 * 72. / 25.4,
+        };
+        for i in 0..plan.page_count {
+            let page = plan.page(i).ok_or_else(|| invalid("无效的工作表分页"))?;
+            let label = format!(
+                "{} · {}{}–{}{}",
+                sheet.name,
+                column_name(page.columns.first),
+                page.rows.first + 1,
+                column_name(page.columns.last),
+                page.rows.last + 1
+            );
+            doc.push(
+                label,
+                sheet_page(&mut sh, &book, &grid, sheet, page, paper)?,
+            );
+        }
+    }
+    doc.fonts = sh.fonts().clone();
+    Ok(doc)
+}

@@ -76,10 +76,13 @@ fn public_setting(manifest: &str, key: &str, expected: &[u8]) -> bool {
     {
         return false;
     }
-    let bytes = (0..s.len())
+    let Ok(bytes) = (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>();
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
     if bytes.len() < 3 {
         return false;
     }

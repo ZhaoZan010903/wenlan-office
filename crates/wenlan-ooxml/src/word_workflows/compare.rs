@@ -404,7 +404,10 @@ fn segments(node: &Element) -> io::Result<Vec<Vec<&Element>>> {
             continue;
         }
         if field == 0 && plain_run(element) {
-            groups.last_mut().unwrap().push(element);
+            groups
+                .last_mut()
+                .ok_or_else(|| invalid("missing paragraph text segment"))?
+                .push(element);
             continue;
         }
         if !element.descendants("w", "fldChar").is_empty() && element.is("w", "r") {

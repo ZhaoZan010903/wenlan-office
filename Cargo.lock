@@ -4476,6 +4476,7 @@ name = "wenlan-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clipboard-win",
  "fontique",
  "iced",
  "iced_runtime",
@@ -4496,6 +4497,7 @@ dependencies = [
  "vello_common 0.0.5",
  "vello_cpu 0.0.5",
  "vello_hybrid",
+ "wenlan-calc",
  "wenlan-canvas",
  "wenlan-doc",
  "wenlan-model",
@@ -4543,6 +4545,7 @@ dependencies = [
  "parley",
  "pulldown-cmark",
  "quick-xml",
+ "regex-automata",
  "sha2 0.10.9",
  "skrifa 0.37.0",
  "syntect",
@@ -4578,6 +4581,7 @@ name = "wenlan-pdf"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "fontique",
  "hayro",
  "hayro-ccitt",
  "hayro-interpret",

@@ -160,7 +160,10 @@ impl Drag<'_> {
         let report = self
             .motion
             .route(self.routes, &self.editor.scene, RouteMode::Final)?;
-        let start = self.before.take().unwrap();
+        let start = self
+            .before
+            .take()
+            .ok_or_else(|| invalid("closed canvas gesture"))?;
         if start != self.editor.scene {
             self.routes.accept_gesture();
             self.editor

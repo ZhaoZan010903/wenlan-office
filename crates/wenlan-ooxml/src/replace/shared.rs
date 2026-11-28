@@ -66,9 +66,21 @@ impl Shared {
         let mut b = [0; 25];
         self.index.read_exact(&mut b)?;
         Ok(Record {
-            at: u64::from_le_bytes(b[..8].try_into().unwrap()),
-            len: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-            split: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            at: u64::from_le_bytes(
+                b[..8]
+                    .try_into()
+                    .map_err(|_| invalid("invalid shared string index record"))?,
+            ),
+            len: u64::from_le_bytes(
+                b[8..16]
+                    .try_into()
+                    .map_err(|_| invalid("invalid shared string index record"))?,
+            ),
+            split: u64::from_le_bytes(
+                b[16..24]
+                    .try_into()
+                    .map_err(|_| invalid("invalid shared string index record"))?,
+            ),
             flags: b[24],
         })
     }

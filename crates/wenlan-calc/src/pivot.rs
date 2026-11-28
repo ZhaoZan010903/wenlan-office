@@ -939,7 +939,9 @@ impl Reports {
         }
         self.outputs = staged;
         for (id, slicers) in normalized {
-            self.specs.get_mut(&id).unwrap().pivot.slicers = slicers;
+            if let Some(spec) = self.specs.get_mut(&id) {
+                spec.pivot.slicers = slicers;
+            }
         }
         Ok(())
     }

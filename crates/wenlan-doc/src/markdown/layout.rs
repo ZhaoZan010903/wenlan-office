@@ -304,6 +304,14 @@ impl Document {
                             )?;
                         }
                         style.paint = Paint::Theme(span.color);
+                        style.bold = matches!(
+                            span.color,
+                            ColorToken::SyntaxKeyword
+                                | ColorToken::SyntaxFunction
+                                | ColorToken::SyntaxType
+                                | ColorToken::SyntaxNumber
+                        );
+                        style.italic = span.color == ColorToken::SyntaxComment;
                         flow.text(
                             &self.source[start..end],
                             start..end,
@@ -415,7 +423,9 @@ impl Document {
                     };
                     let first = flow.items.len();
                     flow.text(&piece.text, piece.source.clone(), logical, &style, true)?;
-                    if piece.marks.contains(&InlineKind::Strike) {
+                    let underline = piece.marks.contains(&InlineKind::Underline);
+                    let highlight = piece.marks.contains(&InlineKind::Highlight);
+                    if underline || highlight || piece.marks.contains(&InlineKind::Strike) {
                         let strikes: Vec<_> = flow.items[first..]
                             .iter()
                             .filter_map(|item| {
@@ -439,18 +449,38 @@ impl Document {
                                         wenlan_model::drawing::PaintedPath {
                                             path: crate::display::rect_path(Rect {
                                                 x: start,
-                                                y: glyph.position.y - run.size_pt * 0.3,
+                                                y: glyph.position.y
+                                                    + run.size_pt
+                                                        * if highlight {
+                                                            -0.92
+                                                        } else if underline {
+                                                            0.10
+                                                        } else {
+                                                            -0.3
+                                                        },
                                                 width: end - start,
-                                                height: (run.size_pt / 16.).max(0.4),
+                                                height: if highlight {
+                                                    run.size_pt * 1.16
+                                                } else {
+                                                    (run.size_pt / 16.).max(0.4)
+                                                },
                                             }),
-                                            fill: Some(run.paint),
+                                            fill: Some(if highlight {
+                                                Paint::Theme(ColorToken::HighlightYellow)
+                                            } else {
+                                                run.paint
+                                            }),
                                             stroke: None,
                                         },
                                     ),
                                 })
                             })
                             .collect();
-                        flow.items.extend(strikes);
+                        if highlight {
+                            flow.items.splice(first..first, strikes);
+                        } else {
+                            flow.items.extend(strikes);
+                        }
                     }
                 }
                 flow.newline(b.lines.start);

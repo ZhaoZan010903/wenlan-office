@@ -21,7 +21,7 @@ fn soft_wrapped_code_keeps_logical_numbers_and_color_unicode_anchors() -> io::Re
     assert!(wrapped.logical_lines.iter().filter(|&&n| n == 1).count() > 1);
     assert!(wrapped.logical_lines.contains(&2));
     let source = doc.source();
-    assert!(wrapped.list.items.iter().any(|i|matches!(&i.command,DrawCommand::Glyphs(g) if g.paint==Paint::Theme(ColorToken::FileMarkdown))));
+    assert!(wrapped.list.items.iter().any(|i|matches!(&i.command,DrawCommand::Glyphs(g) if g.paint==Paint::Theme(ColorToken::SyntaxKeyword))));
     assert!(wrapped.list.items.iter().all(|i|matches!(&i.anchor,Some(SourceAnchor::Text(t)) if t.document==id && t.block==block && source.get(t.start as usize..t.end as usize).is_some())));
     doc.view.soft_wrap = false;
     let plain = doc.layout_block(0, id, block, &mut s, 48., true)?;

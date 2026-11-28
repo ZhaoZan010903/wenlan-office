@@ -219,8 +219,7 @@ fn timestamp(raw: &str) -> Result<i64> {
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         return Ok(date
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
+            .and_time(chrono::NaiveTime::MIN)
             .and_utc()
             .timestamp_millis());
     }
@@ -408,10 +407,21 @@ fn install(
         )?;
         resources::format_draft(&tx, p, id, &scope, &mut ids)?;
     }
-    for id in data.metadata["collapsedIds"].as_array().unwrap() {
+    for id in data.metadata["collapsedIds"]
+        .as_array()
+        .context("invalid collapsedIds array")?
+    {
         tx.execute(
             "INSERT INTO tree_state VALUES(?,?)",
-            params![ws, ids.get("page", "", id.as_str().unwrap()).to_be_bytes()],
+            params![
+                ws,
+                ids.get(
+                    "page",
+                    "",
+                    id.as_str().context("invalid collapsed page identifier")?
+                )
+                .to_be_bytes()
+            ],
         )?;
     }
     for (r, op, hash) in &data.commits {

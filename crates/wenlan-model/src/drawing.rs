@@ -75,13 +75,106 @@ palette! {
     Primary = 15 => 0x1e40afff, Action = 16 => 0x1e40afff, Link = 17 => 0x1e40afff,
     Focus = 18 => 0x1e40afff, Interaction = 19 => 0x3b82f6ff, Success = 20 => 0x10b981ff,
     Warning = 21 => 0xf59e0bff, Danger = 22 => 0xdc2626ff,
-    FileWord = 23 => 0x185abdff, FileExcel = 24 => 0x107c41ff, FilePpt = 25 => 0xb7472aff,
-    FilePdf = 26 => 0xb42318ff, FileMarkdown = 27 => 0x6941c6ff, FileTxt = 28 => 0x475569ff,
+    FileWord = 23 => 0x234b7aff, FileExcel = 24 => 0x1e6146ff, FilePpt = 25 => 0xb54a2eff,
+    FilePdf = 26 => 0x9e2a2bff, FileMarkdown = 27 => 0x593e8aff, FileTxt = 28 => 0x49535eff,
     WorkspaceDocument = 29 => 0x185abdff, WorkspaceSheet = 30 => 0x107c41ff,
     WorkspaceDeck = 31 => 0xb7472aff, WorkspaceBase = 32 => 0x7e3aa1ff, Whiteboard = 33 => 0x0f766eff,
     OnPrimary = 34 => 0xffffffff, OnInteraction = 35 => 0x0f172aff,
     OnSuccess = 36 => 0x0f172aff, OnWarning = 37 => 0x0f172aff, OnDanger = 38 => 0xffffffff,
     Active = 39 => 0x1e40afff,
+    CodeSurface = 40 => 0xf6f8faff,
+    CodeGutter = 41 => 0xeef2f6ff,
+    SyntaxKeyword = 42 => 0xcf222eff,
+    SyntaxFunction = 43 => 0x8250dfff,
+    SyntaxType = 44 => 0x0a6c74ff,
+    SyntaxString = 45 => 0x116329ff,
+    SyntaxNumber = 46 => 0x0550aeff,
+    SyntaxMacro = 47 => 0x953800ff,
+    SyntaxComment = 48 => 0x6e7781ff,
+    HighlightYellow = 49 => 0xffdf66ff,
+    HighlightGreen = 50 => 0x8de5a1ff,
+    HighlightBlue = 51 => 0x81c8fcff,
+    HighlightPink = 52 => 0xf9a8c5ff,
+    FileMarkdownHover = 53 => 0x422d6bff,
+    FileTxtHover = 54 => 0x333b44ff,
+    FilePdfHover = 55 => 0x7d1e1fff,
+    BrandInk = 56 => 0x1e252bff,
+}
+
+/// Paper and syntax appearance within a manuscript.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ManuscriptTheme {
+    #[default]
+    Clear,
+    Paper,
+    Academic,
+    Night,
+}
+impl ManuscriptTheme {
+    pub const ALL: [Self; 4] = [Self::Clear, Self::Paper, Self::Academic, Self::Night];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "清朗白",
+            Self::Paper => "宣纸墨韵",
+            Self::Academic => "学术稿纸",
+            Self::Night => "静夜墨蓝",
+        }
+    }
+    pub fn apply(self, base: &Theme) -> Theme {
+        use ColorToken::*;
+        let mut result = base.clone();
+        let colors: &[(ColorToken, u32)] = match self {
+            Self::Clear => &[],
+            Self::Paper => &[(Paper, 0xf9f5eaff), (Text, 0x37332dff)],
+            Self::Academic => &[(Paper, 0xf3f6edff), (Text, 0x26382fff)],
+            Self::Night => &[
+                (Paper, 0x101722ff),
+                (AppShell, 0x182231ff),
+                (Card, 0x212b38ff),
+                (Text, 0xe6edf3ff),
+                (ImportantText, 0xb6c5d4ff),
+                (SecondaryText, 0x9aa8b7ff),
+                (Primary, 0x99c8ffff),
+                (Selected, 0x29425eff),
+                (Link, 0x99c8ffff),
+                (Border, 0x384452ff),
+                (CodeSurface, 0x161b22ff),
+                (CodeGutter, 0x0d1117ff),
+                (SyntaxKeyword, 0xff7b72ff),
+                (SyntaxFunction, 0xd2a8ffff),
+                (SyntaxType, 0x79c0ffff),
+                (SyntaxString, 0xa5d6ffff),
+                (SyntaxNumber, 0xffa657ff),
+                (SyntaxMacro, 0xf2cc60ff),
+                (SyntaxComment, 0x8b949eff),
+            ],
+        };
+        for &(role, color) in colors {
+            result.colors[role as usize] = Rgba::from_rgba32(color);
+        }
+        // The reference gray has only 4.27:1 on the reference code paper.
+        // Adjust rendered comments just enough for AA, preserving the nominal token in custom themes.
+        let background = result.color(CodeSurface);
+        let mut comment = result.color(SyntaxComment);
+        if comment.contrast_ratio(background).is_some_and(|v| v < 4.5) {
+            let toward_white = background
+                .contrast_ratio(Rgba::rgb(255, 255, 255))
+                .unwrap_or(1.)
+                > background.contrast_ratio(Rgba::rgb(0, 0, 0)).unwrap_or(1.);
+            while comment.contrast_ratio(background).is_some_and(|v| v < 4.5) {
+                let adjust = |c: u8| {
+                    if toward_white {
+                        c.saturating_add(1)
+                    } else {
+                        c.saturating_sub(1)
+                    }
+                };
+                comment = Rgba::rgb(adjust(comment.r), adjust(comment.g), adjust(comment.b));
+            }
+            result.colors[SyntaxComment as usize] = comment;
+        }
+        result
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,13 +214,17 @@ impl Wire for Theme {
     }
 
     fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
-        if usize::from(u16::read_from(r)?) != ColorToken::ALL.len() {
+        let count = usize::from(u16::read_from(r)?);
+        if count != 40 && count != ColorToken::ALL.len() {
             return Err(invalid("incomplete theme role table"));
         }
-        let mut colors = [Rgba::rgb(0, 0, 0); ColorToken::ALL.len()];
+        let mut colors = Self::corporate_clean_light().colors;
         let mut seen = [false; ColorToken::ALL.len()];
-        for _ in ColorToken::ALL {
+        for _ in 0..count {
             let index = ColorToken::read_from(r)? as usize;
+            if index >= count {
+                return Err(invalid("invalid theme role table"));
+            }
             if std::mem::replace(&mut seen[index], true) {
                 return Err(invalid("duplicate theme role"));
             }
@@ -751,17 +848,38 @@ mod tests {
             (0xd1d5dbff, &[StrongBorder, InputBorder]),
             (0x0f172aff, &[Text, OnInteraction, OnSuccess, OnWarning]),
             (0x64748bff, &[SecondaryText]),
-            (0x475569ff, &[ImportantText, FileTxt]),
+            (0x475569ff, &[ImportantText]),
+            (0x49535eff, &[FileTxt]),
             (0x1e40afff, &[Primary, Action, Link, Focus, Active]),
             (0x3b82f6ff, &[Interaction]),
             (0x10b981ff, &[Success]),
             (0xf59e0bff, &[Warning]),
             (0xdc2626ff, &[Danger]),
-            (0x185abdff, &[FileWord, WorkspaceDocument]),
-            (0x107c41ff, &[FileExcel, WorkspaceSheet]),
-            (0xb7472aff, &[FilePpt, WorkspaceDeck]),
-            (0xb42318ff, &[FilePdf]),
-            (0x6941c6ff, &[FileMarkdown]),
+            (0x234b7aff, &[FileWord]),
+            (0x185abdff, &[WorkspaceDocument]),
+            (0x1e6146ff, &[FileExcel]),
+            (0x107c41ff, &[WorkspaceSheet]),
+            (0xb54a2eff, &[FilePpt]),
+            (0xb7472aff, &[WorkspaceDeck]),
+            (0x9e2a2bff, &[FilePdf]),
+            (0x593e8aff, &[FileMarkdown]),
+            (0xf6f8faff, &[CodeSurface]),
+            (0xeef2f6ff, &[CodeGutter]),
+            (0xcf222eff, &[SyntaxKeyword]),
+            (0x8250dfff, &[SyntaxFunction]),
+            (0x0a6c74ff, &[SyntaxType]),
+            (0x116329ff, &[SyntaxString]),
+            (0x0550aeff, &[SyntaxNumber]),
+            (0x953800ff, &[SyntaxMacro]),
+            (0x6e7781ff, &[SyntaxComment]),
+            (0xffdf66ff, &[HighlightYellow]),
+            (0x8de5a1ff, &[HighlightGreen]),
+            (0x81c8fcff, &[HighlightBlue]),
+            (0xf9a8c5ff, &[HighlightPink]),
+            (0x422d6bff, &[FileMarkdownHover]),
+            (0x333b44ff, &[FileTxtHover]),
+            (0x7d1e1fff, &[FilePdfHover]),
+            (0x1e252bff, &[BrandInk]),
             (0x0f766eff, &[Whiteboard]),
             (0x7e3aa1ff, &[WorkspaceBase]),
         ];

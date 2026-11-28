@@ -126,18 +126,21 @@ fn paragraphs(input: &str, baseline: &Value, runs: &[Value]) -> Result<Vec<Vec<T
                     .or_else(|| baseline.get(k))
                     .unwrap_or(&Value::Null)
             };
-            parts.last_mut().unwrap().push(TextRun {
-                text: part.into(),
-                bold: prop("bold") == true,
-                italic: prop("italic") == true,
-                underline: prop("underline") == true,
-                font: prop("fontFace").as_str().map(str::to_owned),
-                size_millipoints: prop("fontSize")
-                    .as_f64()
-                    .map(|n| (n * 1000.).round() as u32),
-                foreground: color(prop("color")),
-                link: None,
-            });
+            parts
+                .last_mut()
+                .context("missing text paragraph")?
+                .push(TextRun {
+                    text: part.into(),
+                    bold: prop("bold") == true,
+                    italic: prop("italic") == true,
+                    underline: prop("underline") == true,
+                    font: prop("fontFace").as_str().map(str::to_owned),
+                    size_millipoints: prop("fontSize")
+                        .as_f64()
+                        .map(|n| (n * 1000.).round() as u32),
+                    foreground: color(prop("color")),
+                    link: None,
+                });
         }
         Ok(())
     };
@@ -248,10 +251,10 @@ pub(super) fn deck(c: &Value, scope: &str, ids: &mut IdMap) -> Result<Deck> {
             objects,
         });
     }
-    let blank = json!([{"id":"first","layout":"cover","title":"","body":"","side":"","notes":""}]);
+    let blank = [json!({"id":"first","layout":"cover","title":"","body":"","side":"","notes":""})];
     let mut slides = array(c, "slides")?;
     if slides.is_empty() {
-        slides = blank.as_array().unwrap();
+        slides = &blank;
     }
     for s in slides {
         let id = SlideId::from_u128(ids.get("slide", scope, required(s, "id")?))?;
