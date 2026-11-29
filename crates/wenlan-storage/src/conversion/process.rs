@@ -23,16 +23,17 @@ pub(super) fn run(
 ) -> Result<()> {
     use std::{
         ffi::OsStr,
+        fs::{self, File},
         io,
         mem::size_of,
         os::windows::{
             ffi::OsStrExt,
             io::{AsRawHandle, FromRawHandle, OwnedHandle},
         },
-        ptr::null,
+        ptr::{null, null_mut},
     };
     use windows_sys::Win32::{
-        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::{JobObjects::*, Threading::*},
     };
 
@@ -98,8 +99,30 @@ pub(super) fn run(
     {
         return Err(io::Error::last_os_error().into());
     }
+    let diag_path = cwd.join("conversion-stderr.log");
+    let diag_file = File::create(&diag_path)?;
+    // SAFETY: diag_file is a valid owned file handle created for child stderr/stdout capture.
+    let inherit_ok = unsafe {
+        SetHandleInformation(
+            diag_file.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } != 0;
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: if inherit_ok { STARTF_USESTDHANDLES } else { 0 },
+        hStdInput: null_mut(),
+        hStdOutput: if inherit_ok {
+            diag_file.as_raw_handle()
+        } else {
+            null_mut()
+        },
+        hStdError: if inherit_ok {
+            diag_file.as_raw_handle()
+        } else {
+            null_mut()
+        },
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
@@ -111,7 +134,7 @@ pub(super) fn run(
             command.as_mut_ptr(),
             null(),
             null(),
-            0,
+            if inherit_ok { 1 } else { 0 },
             CREATE_NO_WINDOW | CREATE_SUSPENDED,
             null(),
             directory.as_ptr(),
@@ -122,6 +145,7 @@ pub(super) fn run(
     {
         return Err(io::Error::last_os_error().into());
     }
+    drop(diag_file);
     // SAFETY: CreateProcessW succeeded and transferred these two distinct handles.
     let (process, main_thread) = unsafe {
         (
@@ -165,7 +189,21 @@ pub(super) fn run(
     if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    ensure!(code == 0, "conversion process exited with {code}");
+    if code != 0 {
+        let diag = fs::read(&diag_path)
+            .ok()
+            .map(|b| {
+                let s = String::from_utf8_lossy(&b[..b.len().min(4096)]);
+                s.trim().replace('\r', "")
+            })
+            .filter(|s| !s.is_empty());
+        let _ = fs::remove_file(&diag_path);
+        match diag {
+            Some(detail) => anyhow::bail!("conversion process exited with {code}: {detail}"),
+            None => anyhow::bail!("conversion process exited with {code}"),
+        }
+    }
+    let _ = fs::remove_file(&diag_path);
     Ok(())
 }
 

@@ -90,8 +90,24 @@ struct Expanded {
     notes: Vec<(usize, BlockId)>,
     marks: Vec<(Range<usize>, bool)>,
     segments: Vec<(Range<usize>, Range<usize>, bool)>,
+    styled: Vec<(Range<usize>, RunStyle)>,
 }
 impl Expanded {
+    fn styled_from(&self, base: usize) -> Vec<(Range<usize>, RunStyle)> {
+        if self.styled.is_empty() {
+            return vec![];
+        }
+        self.styled
+            .iter()
+            .filter(|(r, _)| r.end > base)
+            .map(|(r, st)| {
+                (
+                    r.start.saturating_sub(base)..r.end.saturating_sub(base),
+                    st.clone(),
+                )
+            })
+            .collect()
+    }
     /// A field/note occupies one U+FFFC in the editable story. Hidden revisions
     /// keep their source bytes, even when their projected width is zero.
     fn source_range(&self, display: Range<usize>) -> Range<usize> {
@@ -132,16 +148,24 @@ fn expand(
         notes: vec![],
         marks: vec![],
         segments: vec![],
+        styled: vec![],
     };
     let mut source = 0;
     for span in story {
         let from = x.text.len();
         let (length, object) = match span {
             Span::Text(s) | Span::Inserted(s) | Span::Deleted(s) => (s.len(), false),
+            Span::Styled { text, .. } => (text.len(), false),
             Span::Field(_) | Span::Note(_) => ('\u{fffc}'.len_utf8(), true),
         };
         match span {
             Span::Text(s) => x.text.push_str(s),
+            Span::Styled { text, style } => {
+                x.text.push_str(text);
+                if !text.is_empty() {
+                    x.styled.push((from..x.text.len(), style.clone()));
+                }
+            }
             Span::Deleted(s) | Span::Inserted(s) => {
                 let del = matches!(span, Span::Deleted(_));
                 if !del || doc.view == View::Markup {
@@ -404,9 +428,13 @@ impl Frame<'_, '_> {
             &mut self.cache.fields,
         );
         let col = self.column();
+        let left_indent = p.indent_left.clamp(0, (col.width - pt(16)).max(0));
+        let eff_col_width = (col.width - left_indent).max(pt(12));
         let estimated = leading(p, pt(i64::from(p.size_half_points)) / 2);
         if first {
-            let full = self.types.paragraph_lines(&x.text, p, col.width)?;
+            let full = self
+                .types
+                .rich_paragraph_lines(&x.text, p, eff_col_width, &x.styled)?;
             let mut need = if p.keep_lines || p.keep_next {
                 full.iter().map(|l| leading(p, l.height)).sum()
             } else {
@@ -428,7 +456,12 @@ impl Frame<'_, '_> {
                         self.doc,
                         &mut self.cache.fields,
                     );
-                    let ls = self.types.paragraph_lines(&rest.text, next, col.width)?;
+                    let ls = self.types.rich_paragraph_lines(
+                        &rest.text,
+                        next,
+                        col.width,
+                        &rest.styled,
+                    )?;
                     let keep = if next.keep_lines || next.keep_next {
                         ls.len()
                     } else if next.widow_control {
@@ -447,7 +480,7 @@ impl Frame<'_, '_> {
                     need += next.after;
                     n += 1;
                 }
-                if matches!(next, Some(Block::Table(_))) {
+                if matches!(next, Some(Block::Table(_) | Block::RichTable(_))) {
                     need += pt(16);
                     self.observe(self.c.block + 1)
                 }
@@ -476,13 +509,22 @@ impl Frame<'_, '_> {
                 Step::More
             });
         }
-        let w = width.max(1);
+        let line_indent = if self.c.byte == 0 {
+            (left_indent + p.first_line_indent).clamp(0, (width - pt(12)).max(0))
+        } else {
+            left_indent.min((width - pt(12)).max(0))
+        };
+        let eff_left = left + line_indent;
+        let w = (width - line_indent).max(1);
         if self.c.shape_width != w {
             self.c.shape_base = self.c.byte;
             self.c.shape_width = w
         }
         let base = self.c.shape_base;
-        let lines = self.types.paragraph_lines(&x.text[base..], p, w)?;
+        let rel_styled = x.styled_from(base);
+        let lines = self
+            .types
+            .rich_paragraph_lines(&x.text[base..], p, w, &rel_styled)?;
         let i = lines.partition_point(|l| l.range.start + base < self.c.byte);
         let l = lines
             .get(i)
@@ -577,6 +619,32 @@ impl Frame<'_, '_> {
                 16,
             )?;
         }
+        let draw_x = match p.alignment {
+            ParagraphAlignment::Left | ParagraphAlignment::Justify => eff_left,
+            ParagraphAlignment::Center => eff_left + (w - l.width).max(0) / 2,
+            ParagraphAlignment::Right => eff_left + (w - l.width).max(0),
+        };
+        if start == 0 {
+            if let Some(marker) = &p.list_marker {
+                let marker_w = pt(22).min(line_indent.max(pt(18)));
+                let marker_x = (eff_left - marker_w).max(left);
+                plain(
+                    &mut self.page,
+                    self.types,
+                    self.doc.id,
+                    Some(p.id),
+                    marker,
+                    BoxEmu {
+                        x: marker_x,
+                        y: self.y,
+                        width: marker_w,
+                        height: height.max(pt(16)),
+                    },
+                    Role::Body,
+                    p.size_half_points,
+                )?;
+            }
+        }
         place(
             &mut self.page,
             l,
@@ -584,7 +652,7 @@ impl Frame<'_, '_> {
                 doc: self.doc.id,
                 block: Some(p.id),
                 role: Role::Body,
-                x: left,
+                x: draw_x,
                 y: self.y,
                 height,
                 text: &x.text[start..end],
@@ -743,6 +811,235 @@ impl Frame<'_, '_> {
         }
         Ok(Step::More)
     }
+    fn rich_table_col_edges(t: &RichTable, col: BoxEmu) -> Vec<i64> {
+        let max_cols = t
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.col_span.max(1)).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .max(t.column_widths.len())
+            .max(1);
+        let widths: Vec<i64> = if t.column_widths.len() == max_cols {
+            let sum: i64 = t.column_widths.iter().copied().sum();
+            if sum > 0 {
+                let mut acc = 0i64;
+                let mut out = Vec::with_capacity(max_cols);
+                for (i, &w) in t.column_widths.iter().enumerate() {
+                    let next = if i + 1 == max_cols {
+                        col.width
+                    } else {
+                        ((acc + w) as i128 * col.width as i128 / sum as i128) as i64
+                    };
+                    let prev = (acc as i128 * col.width as i128 / sum as i128) as i64;
+                    out.push((next - prev).max(pt(4)));
+                    acc += w;
+                }
+                out
+            } else {
+                vec![col.width / max_cols as i64; max_cols]
+            }
+        } else {
+            let n = max_cols as i64;
+            (0..n)
+                .map(|j| col.width * (j + 1) / n - col.width * j / n)
+                .collect()
+        };
+        let mut edges = Vec::with_capacity(widths.len() + 1);
+        let mut x = col.x;
+        edges.push(x);
+        for w in widths {
+            x += w;
+            edges.push(x);
+        }
+        edges
+    }
+
+    fn rich_table_row(
+        &mut self,
+        t: &RichTable,
+        index: usize,
+        repeat: bool,
+        after_header: bool,
+    ) -> io::Result<Step> {
+        let col = self.column();
+        let edges = Self::rich_table_col_edges(t, col);
+        let row = &t.rows[index];
+        let mut spans_x = Vec::with_capacity(row.len());
+        let mut logical_col = 0usize;
+        for cell in row {
+            let c0 = logical_col.min(edges.len() - 2);
+            let c1 = (logical_col + cell.col_span.max(1)).min(edges.len() - 1);
+            let x = edges[c0];
+            let w = (edges[c1] - x).max(pt(6));
+            spans_x.push((x, w, logical_col));
+            logical_col += cell.col_span.max(1);
+        }
+
+        let mut all = Vec::with_capacity(row.len());
+        for (idx, cell) in row.iter().enumerate() {
+            let (_, w, _) = spans_x[idx];
+            if cell.covered || cell.text.is_empty() {
+                all.push(Arc::new(vec![]));
+            } else {
+                all.push(self.types.styled_lines(
+                    &cell.text,
+                    "SimSun, serif",
+                    20,
+                    (w - pt(6)).max(pt(4)),
+                    cell.bold,
+                )?);
+            }
+        }
+        let max_lines = all.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
+        let row_h: i64 = (0..max_lines)
+            .map(|k| {
+                all.iter()
+                    .filter_map(|v| v.get(k))
+                    .map(|l| l.height)
+                    .max()
+                    .unwrap_or(pt(11))
+                    + twip(30)
+            })
+            .sum::<i64>()
+            .max(pt(16));
+
+        if (repeat || row_h <= col.height)
+            && self.y + row_h > self.ceiling()
+            && !self.empty_column()
+            && !after_header
+        {
+            return Ok(Step::Column);
+        }
+        if self.y + row_h > self.ceiling() && self.empty_column() && self.note_h == 0 {
+            return Err(bad("rich table row taller than writable column"));
+        }
+
+        // Check if next row has a covered continuation cell for each logical column.
+        let next_row_covered = |target_col: usize| -> bool {
+            let Some(next) = t.rows.get(index + 1) else {
+                return false;
+            };
+            let mut lc = 0usize;
+            for c in next {
+                if lc == target_col {
+                    return c.covered;
+                }
+                lc += c.col_span.max(1);
+            }
+            false
+        };
+
+        let y0 = self.y;
+        let y1 = y0 + row_h;
+        for (idx, cell) in row.iter().enumerate() {
+            let (x, w, lcol) = spans_x[idx];
+            let box_r = BoxEmu {
+                x,
+                y: y0,
+                width: w,
+                height: row_h,
+            };
+            if let Some(fill) = cell.fill {
+                rect(&mut self.page, box_r, Some(fill), None);
+            }
+            let (b_paint, b_width) = cell
+                .border
+                .unwrap_or((Paint::Theme(ColorToken::StrongBorder), twip(8)));
+            // Draw individual edges so vertically merged cells omit internal horizontal seams.
+            let draw_edge = |page: &mut LaidPage, ax: i64, ay: i64, bx: i64, by: i64| {
+                use wenlan_model::drawing::{
+                    DrawCommand, DrawItem, FillRule, PaintedPath, Path, PathElement, Point, Stroke,
+                };
+                page.display.items.push(DrawItem {
+                    anchor: None,
+                    command: DrawCommand::Path(PaintedPath {
+                        path: Path {
+                            rule: FillRule::NonZero,
+                            elements: vec![
+                                PathElement::Move(Point {
+                                    x: points(ax),
+                                    y: points(ay),
+                                }),
+                                PathElement::Line(Point {
+                                    x: points(bx),
+                                    y: points(by),
+                                }),
+                            ],
+                        },
+                        fill: None,
+                        stroke: Some(Stroke {
+                            paint: b_paint,
+                            width: points(b_width),
+                        }),
+                    }),
+                });
+            };
+            if !cell.covered {
+                draw_edge(&mut self.page, x, y0, x + w, y0);
+            }
+            if !next_row_covered(lcol) {
+                draw_edge(&mut self.page, x, y1, x + w, y1);
+            }
+            draw_edge(&mut self.page, x, y0, x, y1);
+            draw_edge(&mut self.page, x + w, y0, x + w, y1);
+
+            if !cell.covered {
+                let mut cy = y0 + twip(15);
+                for l in all[idx].iter() {
+                    let inner_w = (w - pt(6)).max(1);
+                    let tx = match cell.alignment {
+                        ParagraphAlignment::Left | ParagraphAlignment::Justify => x + pt(3),
+                        ParagraphAlignment::Center => x + pt(3) + (inner_w - l.width).max(0) / 2,
+                        ParagraphAlignment::Right => x + pt(3) + (inner_w - l.width).max(0),
+                    };
+                    let r = l.range.clone();
+                    place(
+                        &mut self.page,
+                        l,
+                        LineAt {
+                            doc: self.doc.id,
+                            block: Some(t.id),
+                            role: if repeat {
+                                Role::RepeatedHeader
+                            } else {
+                                Role::TableCell
+                            },
+                            x: tx,
+                            y: cy,
+                            height: l.height,
+                            text: &cell.text[r.clone()],
+                            source: r,
+                            marks: &[],
+                        },
+                    );
+                    cy += l.height + twip(15);
+                }
+            }
+        }
+        self.y = y1;
+        self.body_floor = self.body_floor.max(self.y);
+        if !repeat {
+            self.c.row += 1;
+            if self.c.row == t.rows.len() {
+                self.c.advance();
+            }
+        }
+        Ok(Step::More)
+    }
+
+    fn rich_table(&mut self, t: &RichTable) -> io::Result<Step> {
+        let repeated = self.empty_column() && t.header_rows > 0 && self.c.row >= t.header_rows;
+        if repeated {
+            for r in 0..t.header_rows {
+                if !matches!(self.rich_table_row(t, r, true, false)?, Step::More) {
+                    return Err(bad("repeating rich table header does not fit"));
+                }
+            }
+        }
+        self.rich_table_row(t, self.c.row, false, repeated)
+    }
+
     fn table(&mut self, t: &Table) -> io::Result<Step> {
         let repeated = self.empty_column() && t.header_rows > 0 && self.c.row >= t.header_rows;
         let begin = self.y;
@@ -1009,6 +1306,7 @@ pub(super) fn page(
                 step
             }
             Some(Block::Table(t)) => f.table(t)?,
+            Some(Block::RichTable(t)) => f.rich_table(t)?,
             Some(Block::Math {
                 id,
                 omath,

@@ -138,7 +138,7 @@ impl Shell {
                 floating_scroll(c).height(Length::Shrink),
                 T::Popover,
                 Some(T::Border),
-                4.,
+                8.,
                 true,
             )
             .width(218)
@@ -302,13 +302,10 @@ impl Shell {
         } else {
             paper
         };
-        let paper = if let Some((anchor, picker)) = w.language_picker(&self.ui) {
-            let x = (anchor.x as f32).clamp(0., (self.region.width - 192.).max(0.));
-            let y = if anchor.y as f32 + 236. < self.region.height {
-                anchor.y as f32 + 22.
-            } else {
-                (anchor.y as f32 - 208.).max(0.)
-            };
+        let paper = if let Some((bounds, picker)) = w.language_picker(&self.ui, self.region.size())
+        {
+            let x = bounds.x as f32;
+            let y = bounds.y as f32;
             let overlay = column![
                 Space::new().height(y),
                 row![

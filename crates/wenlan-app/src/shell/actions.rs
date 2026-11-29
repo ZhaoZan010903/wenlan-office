@@ -33,8 +33,8 @@ impl Shell {
                 let i = self.index(self.active).context("未找到当前文稿")?;
                 if let Body::Writing(w) = &mut self.tabs[i].body {
                     w.ribbon_tab = index;
-                    self.collapsed = false;
                 }
+                self.collapsed = false;
             }
             Act::InsertPicture => {
                 let id = self.active;

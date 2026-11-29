@@ -220,6 +220,9 @@ pub fn normalize(input: &str) -> String {
 }
 
 pub fn display_name(language: &str) -> String {
+    if language.trim().eq_ignore_ascii_case("html") {
+        return "HTML".into();
+    }
     let id = normalize(language);
     match id.as_str() {
         "" | "plaintext" => "Plain Text",
@@ -257,11 +260,49 @@ pub fn display_name(language: &str) -> String {
     .into()
 }
 
+const FREQUENT: &[&str] = &[
+    "plaintext",
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "cpp",
+    "c",
+    "java",
+    "go",
+    "sql",
+    "json",
+    "yaml",
+    "bash",
+    "html",
+    "css",
+];
+
 pub fn suggestions(q: &str) -> Vec<&'static str> {
-    let q = normalize(q);
+    let q = q.trim();
+    if q.is_empty() {
+        return FREQUENT
+            .iter()
+            .copied()
+            .chain(
+                LANGUAGES
+                    .iter()
+                    .chain(FIGURE_LANGUAGES)
+                    .copied()
+                    .filter(|name| !FREQUENT.contains(name)),
+            )
+            .collect();
+    }
+    // HTML has a distinct author-facing name but uses the XML highlighter.
+    let q = if q.eq_ignore_ascii_case("html") {
+        "html".into()
+    } else {
+        normalize(q)
+    };
     let mut hits: Vec<_> = LANGUAGES
         .iter()
         .chain(FIGURE_LANGUAGES)
+        .chain([&"html"])
         .copied()
         .filter_map(|name| {
             let mut letters = name.chars();
@@ -279,4 +320,22 @@ pub fn suggestions(q: &str) -> Vec<&'static str> {
         .collect();
     hits.sort_unstable();
     hits.into_iter().map(|(_, _, n)| n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frequent_choices_lead_the_complete_unique_registry() {
+        let all = suggestions(" ");
+        assert!(all.starts_with(FREQUENT));
+        assert_eq!(all.len(), LANGUAGES.len() + FIGURE_LANGUAGES.len() + 1);
+        assert_eq!(
+            all.iter().collect::<std::collections::HashSet<_>>().len(),
+            all.len()
+        );
+        for name in ["HTML", "XML", "C++", "TypeScript"] {
+            assert_eq!(display_name(suggestions(name)[0]), name);
+        }
+    }
 }

@@ -811,7 +811,7 @@ impl Shell {
             }
             _ => return None,
         }
-        let style = self.ui.panel(T::Popover, Some(T::Border), 5., true);
+        let style = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         Some(container(row![bar].padding(3)).style(move |_| style).into())
     }
     pub(super) fn context_layer<'a>(&'a self, menu: &Menu) -> iced::Element<'a, Msg> {
@@ -846,7 +846,7 @@ impl Shell {
         let child_left = !right && menu.anchor.x >= width;
         let x = menu.anchor.x.clamp(4., (self.width - width - 4.).max(4.));
         let y = menu.anchor.y.clamp(4., (self.height - height - 4.).max(4.));
-        let style = self.ui.panel(T::Popover, Some(T::Border), 5., true);
+        let style = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         let list = |items: Vec<Item>, child: bool| {
             let mut col = Column::new();
             for (i, entry) in items.into_iter().enumerate() {

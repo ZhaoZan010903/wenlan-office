@@ -7,11 +7,11 @@ mod word;
 
 use crate::{
     render::{Assets, Frame},
-    ui::{Button, UiTheme},
+    ui::UiTheme,
 };
 use iced::{
-    Alignment, Element, Fill,
-    widget::{column, container, image, pick_list, row, scrollable},
+    Element, Fill,
+    widget::{container, image, pick_list, scrollable},
 };
 use std::{
     collections::BTreeMap,
@@ -209,7 +209,7 @@ impl Preview {
         let rgba = frame.cpu(w, h, scale).map_err(invalid)?;
         Ok(image::Handle::from_rgba(w.into(), h.into(), rgba))
     }
-    fn requested(&self) -> usize {
+    pub fn requested(&self) -> usize {
         self.pending.as_ref().map_or(self.current, |p| p.0)
     }
     pub fn status(&self) -> String {
@@ -325,9 +325,12 @@ impl Preview {
         )
         .map(|_| ())
     }
-    pub fn view<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, Message> {
-        let handle = &self.handle;
-        let selector = pick_list(
+    pub fn actual_size(&self) -> bool {
+        self.zoomed
+    }
+
+    pub fn page_selector(&self) -> Element<'_, Message> {
+        pick_list(
             self.doc.labels.as_slice(),
             self.doc.labels.get(self.requested()).cloned(),
             |label| {
@@ -340,26 +343,17 @@ impl Preview {
                 )
             },
         )
-        .text_size(13);
-        let mut nav = row![ui.label("只读预览", 13., T::SecondaryText)]
-            .align_y(Alignment::Center)
-            .spacing(8);
-        if self.requested() > 0 {
-            nav = nav.push(ui.action("上一页", Message::Page(self.requested() - 1), Button::Plain));
-        }
-        nav = nav.push(selector);
-        if self.requested() + 1 < self.page_count() {
-            nav = nav.push(ui.action("下一页", Message::Page(self.requested() + 1), Button::Plain));
-        }
-        nav = nav.push(ui.action(
-            if self.zoomed {
-                "适合窗口"
-            } else {
-                "实际大小"
-            },
-            Message::Zoom(!self.zoomed),
-            Button::Plain,
-        ));
+        .text_size(13)
+        .style(|theme, status| {
+            let mut style = iced::widget::pick_list::default(theme, status);
+            style.border.radius = 6.into();
+            style
+        })
+        .into()
+    }
+
+    pub fn view<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, Message> {
+        let handle = &self.handle;
         let dims = self.doc.pages[self.current].display.page;
         let sheet: Element<_> = if self.zoomed {
             let page = image(handle.clone())
@@ -385,7 +379,7 @@ impl Preview {
             })
             .into()
         };
-        let mut body = column![nav.padding([4, 10])];
+        let mut body = iced::widget::Column::new();
         if !self.doc.warnings.is_empty() {
             body = body.push(
                 container(ui.label(self.doc.warnings.join(" · "), 12., T::SecondaryText))
@@ -403,7 +397,7 @@ impl Preview {
                 container(sheet)
                     .center(Fill)
                     .padding(10)
-                    .style(move |_| ui.panel(T::AppShell, None, 0., false)),
+                    .style(move |_| ui.panel(T::Canvas, None, 0., false)),
             )
             .on_scroll(Message::Wheel),
         )

@@ -33,21 +33,61 @@ fn update(edit: impl FnOnce(&mut CaptionState)) {
         crate::wake_ui();
     }
 }
-fn hit(width: i32, x: i32, y: i32, dpi: u32, maximized: bool) -> Option<CaptionButton> {
-    let scale = |dip: u32| (f64::from(dip) * f64::from(dpi) / 96.).round() as i32;
-    let right = width - x;
-    if x < 0 || right <= 0 || y < 0 || y >= scale(CAPTION_HEIGHT) {
+// The SDK exposes these two desktop-composition calls in dwmapi.dll.
+#[allow(unsafe_code, reason = "Narrow bindings to the two DWM frame APIs")]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const i32, bytes: u32) -> i32;
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const [i32; 4]) -> i32;
+}
+
+#[allow(unsafe_code, reason = "The owning thread configures its live HWND")]
+fn apply_frame(hwnd: HWND) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: i32 = 2;
+    // SAFETY: DWM copies the preference and the four MARGINS integers during the calls.
+    // Older compositors can reject the preference and still draw a normal window.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_ROUND,
+            size_of::<i32>() as u32,
+        );
+        DwmExtendFrameIntoClientArea(hwnd, &[1; 4]);
+    }
+}
+
+fn hit(width: i32, height: i32, x: i32, y: i32, dpi: u32, maximized: bool) -> Option<u32> {
+    if !(0..width).contains(&x) || !(0..height).contains(&y) {
         return None;
     }
-    if !maximized && (y < scale(4) || right <= scale(4)) {
-        return None; // Keep the existing resize affordance on the outer edges.
+    let scale = |dip: u32| (f64::from(dip) * f64::from(dpi) / 96.).round() as i32;
+    let right = width - x;
+    if !maximized {
+        let edge = scale(6);
+        let horizontal = (x < edge, right <= edge);
+        let vertical = (y < edge, height - y <= edge);
+        match (horizontal, vertical) {
+            ((true, _), (true, _)) => return Some(HTTOPLEFT),
+            ((_, true), (true, _)) => return Some(HTTOPRIGHT),
+            ((true, _), (_, true)) => return Some(HTBOTTOMLEFT),
+            ((_, true), (_, true)) => return Some(HTBOTTOMRIGHT),
+            ((true, _), _) => return Some(HTLEFT),
+            ((_, true), _) => return Some(HTRIGHT),
+            (_, (true, _)) => return Some(HTTOP),
+            (_, (_, true)) => return Some(HTBOTTOM),
+            _ => {}
+        }
     }
-    if right <= scale(CAPTION_BUTTON_WIDTH) {
-        Some(CaptionButton::Close)
+    if y >= scale(CAPTION_HEIGHT) {
+        None
+    } else if right <= scale(CAPTION_BUTTON_WIDTH) {
+        Some(HTCLOSE)
     } else if right <= scale(CAPTION_BUTTON_WIDTH * 2) {
-        Some(CaptionButton::Maximize)
+        Some(HTMAXBUTTON)
     } else if right <= scale(CAPTION_BUTTON_WIDTH * 3) {
-        Some(CaptionButton::Minimize)
+        Some(HTMINBUTTON)
     } else {
         None
     }
@@ -74,7 +114,7 @@ fn command(role: CaptionButton, maximized: bool) -> u32 {
     unsafe_code,
     reason = "Translate Win32 mouse message coordinates on the live subclassed HWND"
 )]
-fn button_at(hwnd: HWND, lp: LPARAM, screen_coordinates: bool) -> Option<CaptionButton> {
+fn hit_at(hwnd: HWND, lp: LPARAM, screen_coordinates: bool) -> Option<u32> {
     let mut point = POINT {
         x: i32::from(lp.0 as i16),
         y: i32::from((lp.0 >> 16) as i16),
@@ -89,6 +129,7 @@ fn button_at(hwnd: HWND, lp: LPARAM, screen_coordinates: bool) -> Option<Caption
         GetClientRect(hwnd, &mut client).ok()?;
         hit(
             client.right,
+            client.bottom,
             point.x,
             point.y,
             GetDpiForWindow(hwnd),
@@ -109,6 +150,7 @@ pub fn attach_caption(raw: isize) -> Result<()> {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
         SetWindowSubclass(hwnd, Some(caption_proc), 1, 0).ok()?;
+        apply_frame(hwnd);
         update(|s| s.maximized = IsZoomed(hwnd).as_bool());
     }
     Ok(())
@@ -132,14 +174,11 @@ unsafe extern "system" fn caption_proc(
     unsafe {
         match msg {
             WM_NCHITTEST => {
-                if let Some(b) = button_at(hwnd, lp, true) {
-                    return LRESULT(match b {
-                        CaptionButton::Minimize => HTMINBUTTON,
-                        CaptionButton::Maximize => HTMAXBUTTON,
-                        CaptionButton::Close => HTCLOSE,
-                    } as isize);
+                if let Some(code) = hit_at(hwnd, lp, true) {
+                    return LRESULT(code as isize);
                 }
             }
+            WM_DWMCOMPOSITIONCHANGED => apply_frame(hwnd),
             WM_NCMOUSEMOVE => {
                 let hovered = button(wp.0);
                 if hovered.is_some() && caption_state().hovered.is_none() {
@@ -154,7 +193,9 @@ unsafe extern "system" fn caption_proc(
                 update(|s| s.hovered = hovered);
             }
             WM_MOUSEMOVE if caption_state().pressed.is_some() => {
-                update(|s| s.hovered = button_at(hwnd, lp, false));
+                update(|s| {
+                    s.hovered = hit_at(hwnd, lp, false).and_then(|code| button(code as usize))
+                });
                 return LRESULT(0);
             }
             WM_NCMOUSELEAVE | WM_MOUSEMOVE => {
@@ -173,7 +214,8 @@ unsafe extern "system" fn caption_proc(
             }
             WM_LBUTTONUP | WM_NCLBUTTONUP if caption_state().pressed.is_some() => {
                 let pressed = caption_state().pressed;
-                let target = button_at(hwnd, lp, msg == WM_NCLBUTTONUP);
+                let target =
+                    hit_at(hwnd, lp, msg == WM_NCLBUTTONUP).and_then(|code| button(code as usize));
                 let owned = GetCapture() == hwnd;
                 // ReleaseCapture synchronously sends WM_CAPTURECHANGED. Clear
                 // the original target before re-entering this window procedure.
@@ -303,6 +345,24 @@ mod tests {
             let route = |right, top| -> Result<isize> {
                 Ok(SendMessageW(hwnd, WM_NCHITTEST, None, Some(position(right, top, true)?)).0)
             };
+            for (x, y, code) in [
+                (1, 1, HTTOPLEFT),
+                (client.right - 2, 1, HTTOPRIGHT),
+                (1, client.bottom - 2, HTBOTTOMLEFT),
+                (client.right - 2, client.bottom - 2, HTBOTTOMRIGHT),
+                (1, client.bottom / 2, HTLEFT),
+                (client.right - 2, client.bottom / 2, HTRIGHT),
+                (client.right / 2, 1, HTTOP),
+                (client.right / 2, client.bottom - 2, HTBOTTOM),
+            ] {
+                let mut point = POINT { x, y };
+                ClientToScreen(hwnd, &mut point).ok()?;
+                let packed = u32::from(point.x as u16) | (u32::from(point.y as u16) << 16);
+                assert_eq!(
+                    SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(packed as isize))).0,
+                    code as isize
+                );
+            }
             assert_eq!(route(100, 18)?, HTMINBUTTON as isize);
             assert_eq!(route(60, 18)?, HTMAXBUTTON as isize);
             assert_eq!(route(20, 18)?, HTCLOSE as isize);
@@ -374,18 +434,30 @@ mod tests {
     fn caption_targets_match_dpi_and_preserve_restored_resize_edges() {
         for dpi in [96, 120, 144, 192] {
             let px = |dip: i32| (f64::from(dip) * f64::from(dpi) / 96.).round() as i32;
-            let target = |x, y, max| hit(px(900), px(x), px(y), dpi, max);
+            let target = |x, y, max| hit(px(900), px(500), px(x), px(y), dpi, max);
             assert_eq!(target(779, 15, false), None);
-            assert_eq!(target(782, 15, false), Some(CaptionButton::Minimize));
-            assert_eq!(target(821, 15, false), Some(CaptionButton::Maximize));
-            assert_eq!(target(861, 15, false), Some(CaptionButton::Close));
+            assert_eq!(target(782, 15, false), Some(HTMINBUTTON));
+            assert_eq!(target(821, 15, false), Some(HTMAXBUTTON));
+            assert_eq!(target(861, 15, false), Some(HTCLOSE));
             assert_eq!(
                 target(850, CAPTION_HEIGHT as i32 - 1, false),
-                Some(CaptionButton::Maximize)
+                Some(HTMAXBUTTON)
             );
             assert_eq!(target(850, CAPTION_HEIGHT as i32, false), None);
-            assert_eq!(target(899, 1, false), None);
-            assert_eq!(target(899, 1, true), Some(CaptionButton::Close));
+            for (x, y, code) in [
+                (1, 1, HTTOPLEFT),
+                (899, 1, HTTOPRIGHT),
+                (899, 499, HTBOTTOMRIGHT),
+                (1, 499, HTBOTTOMLEFT),
+                (1, 250, HTLEFT),
+                (899, 250, HTRIGHT),
+                (450, 1, HTTOP),
+                (450, 499, HTBOTTOM),
+            ] {
+                assert_eq!(target(x, y, false), Some(code));
+                assert_ne!(target(x, y, true), Some(code));
+            }
+            assert_eq!(target(899, 1, true), Some(HTCLOSE));
         }
     }
 }

@@ -103,7 +103,7 @@ impl Desktop {
             files_visible: true,
             rail: Tween::fixed(56., now),
             indicator: Tween::fixed(20.5, now),
-            ribbon: Tween::fixed(76., now),
+            ribbon: Tween::fixed(84., now),
             drawer: Tween::fixed(0., now),
             sides: [
                 Tween::fixed(208., now),
@@ -330,7 +330,7 @@ impl Shell {
             .target(if drawer_open { 180. } else { 0. }, now, motion);
         changing |= d
             .ribbon
-            .target(if self.collapsed { 0. } else { 76. }, now, motion);
+            .target(if self.collapsed { 0. } else { 84. }, now, motion);
         for (pane, show) in [
             (Pane::Files, d.files_visible),
             (Pane::Markdown, md_open),

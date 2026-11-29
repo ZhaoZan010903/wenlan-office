@@ -61,6 +61,121 @@ fn checks_actual_container_type_macros_and_binary_sheet_limits() -> Result<()> {
 }
 
 #[test]
+fn sniffs_and_extracts_disguised_doc_rtf_html_xml_odf_and_encrypted_containers() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+
+    // 1. Disguised `.doc` containing RTF with Chinese Unicode escapes and metadata groups
+    let rtf_doc = temp.path().join("oa-notice.doc");
+    fs::write(
+        &rtf_doc,
+        r"{\rtf1\ansi\uc1{\fonttbl{\f0 SimSun;}}\u25991?\u28572? Office\par Hello\tab World!}",
+    )?;
+    assert_eq!(sniff_legacy_file(&rtf_doc)?, DetectedLegacy::Rtf);
+    assert!(!has_vba(&rtf_doc, FileFormat::Doc)?);
+    let fb = extract_fallback_document(&rtf_doc, FileFormat::Doc)?;
+    assert_eq!(fb.paragraphs, vec!["文澜 Office", "Hello\tWorld!"]);
+
+    // 2. Disguised `.doc` containing renamed modern DOCX (short-circuits without LibreOffice)
+    let fake_doc = temp.path().join("renamed.doc");
+    package(
+        &fake_doc,
+        &[
+            (
+                "[Content_Types].xml",
+                r#"<Types><Override PartName="/Word/Document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            ("word/document.xml", "<w:document xmlns:w='urn:test'/>"),
+        ],
+    )?;
+    assert_eq!(
+        sniff_legacy_file(&fake_doc)?,
+        DetectedLegacy::ModernOoxml(FileFormat::Docx)
+    );
+    assert!(!has_vba(&fake_doc, FileFormat::Doc)?);
+    let fb_docx = extract_fallback_document(&fake_doc, FileFormat::Doc)?;
+    assert_eq!(fb_docx.native_ooxml, Some(FileFormat::Docx));
+    assert!(!fb_docx.is_lossy_fallback);
+    // Case-insensitive OOXML validation passes
+    validate_format(&fake_doc, FileFormat::Docx)?;
+
+    // 3. Disguised `.doc` containing HTML
+    let html_doc = temp.path().join("web-export.doc");
+    fs::write(
+        &html_doc,
+        "<!DOCTYPE html><html><head><title>Ignored</title></head><body><h1>通知</h1><p>第一段 &amp; 正文</p></body></html>",
+    )?;
+    assert_eq!(sniff_legacy_file(&html_doc)?, DetectedLegacy::HtmlDocument);
+    let fb_html = extract_fallback_document(&html_doc, FileFormat::Doc)?;
+    assert_eq!(fb_html.paragraphs, vec!["通知", "第一段 & 正文"]);
+
+    // 4. Disguised `.xls` containing Excel 2003 SpreadsheetML
+    let xml_xls = temp.path().join("erp-report.xls");
+    fs::write(
+        &xml_xls,
+        r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook><Worksheet><Table><Row><Cell><Data>项目</Data></Cell><Cell><Data>金额</Data></Cell></Row><Row><Cell><Data>研发</Data></Cell><Cell><Data>100</Data></Cell></Row></Table></Worksheet></Workbook>"#,
+    )?;
+    assert_eq!(sniff_legacy_file(&xml_xls)?, DetectedLegacy::ExcelXml);
+    let fb_xls = extract_fallback_document(&xml_xls, FileFormat::Xls)?;
+    assert_eq!(
+        fb_xls.tables,
+        vec![vec![vec!["项目", "金额"], vec!["研发", "100"]]]
+    );
+
+    // 5. ODT fallback extraction (paragraphs + table)
+    let odt = temp.path().join("sample.odt");
+    package(
+        &odt,
+        &[
+            ("mimetype", "application/vnd.oasis.opendocument.text"),
+            (
+                "content.xml",
+                r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:text><text:h>标题一</text:h><text:p>正文段落</text:p><table:table><table:table-row><table:table-cell><text:p>甲</text:p></table:table-cell><table:table-cell><text:p>乙</text:p></table:table-cell></table:table-row></table:table></office:text></office:body></office:document-content>"#,
+            ),
+        ],
+    )?;
+    assert_eq!(
+        sniff_legacy_file(&odt)?,
+        DetectedLegacy::OpenDocument(FileFormat::Odt)
+    );
+    let fb_odt = extract_fallback_document(&odt, FileFormat::Odt)?;
+    assert_eq!(fb_odt.paragraphs, vec!["标题一", "正文段落"]);
+    assert_eq!(fb_odt.tables, vec![vec![vec!["甲", "乙"]]]);
+
+    // 6. Encrypted OLE2 container gives clear password-protected error
+    let enc = temp.path().join("secret.doc");
+    {
+        let mut cfb = cfb::create(&enc)?;
+        cfb.create_stream("EncryptionInfo")?.write_all(b"enc")?;
+        cfb.create_stream("EncryptedPackage")?.write_all(b"pkg")?;
+    }
+    assert_eq!(sniff_legacy_file(&enc)?, DetectedLegacy::EncryptedContainer);
+    let err = extract_fallback_document(&enc, FileFormat::Doc)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("密码保护"), "unexpected error: {err}");
+
+    // 7. Binary `.doc` UTF-16LE fallback text salvage
+    let bin_doc = temp.path().join("legacy97.doc");
+    {
+        let mut cfb = cfb::create(&bin_doc)?;
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0] = 0xEC;
+        bytes[1] = 0xA5;
+        for ch in "文澜旧版文档测试\r第二行内容\r".encode_utf16() {
+            bytes.extend_from_slice(&ch.to_le_bytes());
+        }
+        cfb.create_stream("WordDocument")?.write_all(&bytes)?;
+    }
+    assert_eq!(
+        sniff_legacy_file(&bin_doc)?,
+        DetectedLegacy::CompoundBinary(FileFormat::Doc)
+    );
+    let fb_bin = extract_fallback_document(&bin_doc, FileFormat::Doc)?;
+    assert_eq!(fb_bin.paragraphs, vec!["文澜旧版文档测试", "第二行内容"]);
+    Ok(())
+}
+
+#[test]
 fn injectable_native_engine_rejects_bad_output_and_reaps_descendants() -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("文澜 converter ")

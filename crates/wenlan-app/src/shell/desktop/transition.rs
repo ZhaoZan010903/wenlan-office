@@ -107,7 +107,7 @@ impl Widget<Msg, Theme, Renderer> for Entrance<'_> {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds,
-                    border: iced::border::rounded(4),
+                    border: iced::border::rounded(8),
                     ..renderer::Quad::default()
                 },
                 self.surface.scale_alpha(1. - self.progress),

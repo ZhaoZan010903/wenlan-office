@@ -104,7 +104,7 @@ fn closing_tab_keeps_pointer_target_and_software_mode_skips_tweens() -> Result<(
     send(&mut s, Msg::Act(Act::EditorTab(2)))?;
     s.sync_desktop();
     assert!(!s.collapsed);
-    assert_eq!(s.desktop.ribbon_height(), 76.);
+    assert_eq!(s.desktop.ribbon_height(), 84.);
     assert!(matches!(&s.tab().body,Body::Writing(w) if w.ribbon_tab == 2));
     Ok(())
 }

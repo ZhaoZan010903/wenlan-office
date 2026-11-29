@@ -1,13 +1,32 @@
 use super::*;
-use crate::ui::floating_scroll;
 use crate::ui::{Button, UiTheme};
+use crate::ui::{floating_scroll, text_input};
 use iced::{
     Element, Length,
-    widget::{Column, column, container, row, text_input},
+    widget::{Column, column, container, row},
 };
 use wenlan_model::drawing::ColorToken as T;
 
 type E<'a> = Element<'a, WritingMsg>;
+fn picker_bounds(anchor: Rect, viewport: iced::Size) -> Rect {
+    let w = f64::from(viewport.width.max(0.));
+    let h = f64::from(viewport.height.max(0.));
+    let width = 222_f64.min(w);
+    let below = (anchor.y + anchor.height + 4.).clamp(0., h);
+    let above = (anchor.y - 4.).clamp(0., h);
+    let open_down = h - below >= 240. || h - below >= above;
+    let space = if open_down { h - below } else { above };
+    // On a short viewport allow overlap with the trigger so the search row and results fit.
+    let height = space.clamp(106., 240.).min(h);
+    let y = if open_down { below } else { above - height };
+    Rect {
+        x: anchor.x.clamp(0., w - width),
+        y: y.clamp(0., h - height),
+        width,
+        height,
+    }
+}
+
 struct Caret {
     rect: Rect,
     color: iced::Color,
@@ -260,7 +279,7 @@ impl Writing {
                 .spacing(5),
             );
         }
-        let panel = ui.panel(T::Popover, Some(T::Border), 6., true);
+        let panel = ui.panel(T::Popover, Some(T::Border), 8., true);
         Some(
             container(out)
                 .width(340)
@@ -383,15 +402,24 @@ impl Writing {
         &self.message
     }
 
-    pub fn language_picker<'a>(&'a self, ui: &'a UiTheme) -> Option<(Rect, E<'a>)> {
+    pub fn language_picker<'a>(
+        &'a self,
+        ui: &'a UiTheme,
+        viewport: iced::Size,
+    ) -> Option<(Rect, E<'a>)> {
         if !self.panel.languages {
             return None;
         }
         let &(anchor, _, _) = self.tools.iter().find(|(_, i, msg)| {
             self.fence() == Some(*i) && matches!(msg, WritingMsg::LanguagePicker)
         })?;
-        let mut options = Column::new();
-        for language in markdown::languages::suggestions(&self.panel.language) {
+        let bounds = picker_bounds(anchor, viewport);
+        let matches = markdown::languages::suggestions(&self.panel.language);
+        let mut options = Column::new().width(Length::Fill);
+        if matches.is_empty() {
+            options = options.push(ui.label("没有匹配的语言", 12., T::SecondaryText));
+        }
+        for language in matches {
             options = options.push(
                 ui.action(
                     markdown::languages::display_name(language),
@@ -401,22 +429,35 @@ impl Writing {
                 .width(Length::Fill),
             );
         }
-        let style = ui.panel(T::Popover, Some(T::Border), 5., true);
+        let style = ui.panel(T::Popover, Some(T::Border), 8., true);
         Some((
-            anchor,
+            bounds,
             container(
                 column![
-                    text_input("搜索语言", &self.panel.language)
-                        .id("writing-language")
-                        .on_input(WritingMsg::LanguageQuery)
-                        .size(13),
-                    floating_scroll(options).height(136),
-                    ui.action("关闭", WritingMsg::ClosePanel, Button::Plain)
+                    row![
+                        text_input("搜索语言", &self.panel.language)
+                            .id("writing-language")
+                            .on_input(WritingMsg::LanguageQuery)
+                            .padding([5, 7])
+                            .size(13)
+                            .width(Length::Fill),
+                        ui.action("关闭", WritingMsg::ClosePanel, Button::Plain)
+                            .padding([4, 6])
+                    ]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center),
+                    ui.rule(),
+                    floating_scroll(options)
+                        .height(Length::Fill)
+                        .width(Length::Fill)
                 ]
-                .spacing(3),
+                .height(Length::Fill)
+                .spacing(5),
             )
             .padding(6)
-            .width(190)
+            .width(bounds.width as f32)
+            .height(bounds.height as f32)
+            .clip(true)
             .style(move |_| style)
             .into(),
         ))

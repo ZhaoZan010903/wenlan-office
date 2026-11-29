@@ -440,7 +440,10 @@ impl Writing {
         {
             self.active_fence = Some(i);
             if let Body::Markdown { doc, .. } = &mut self.body {
-                let head = doc.blocks()[i].body.start;
+                let Some(block) = doc.blocks().get(i) else {
+                    return Ok(Effect::None);
+                };
+                let head = block.body.start;
                 doc.select(head, head)?;
             }
             let language = matches!(msg, WritingMsg::LanguagePicker);

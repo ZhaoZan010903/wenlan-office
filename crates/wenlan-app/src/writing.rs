@@ -591,10 +591,32 @@ impl Writing {
     fn replace(&mut self, r: Range<usize>, t: &str) -> io::Result<()> {
         let old = self.selection();
         let timed = t.chars().take(2).count() == 1
-            && matches!(&self.body, Body::Markdown{doc,..} if matches!(doc.blocks()[doc.block_at(r.start)].kind,BlockKind::Fence{..}));
+            && matches!(&self.body, Body::Markdown{doc,..} if matches!(doc.blocks().get(doc.block_at(r.start)).map(|b| &b.kind),Some(BlockKind::Fence{..})));
         let started = timed.then(std::time::Instant::now);
         match &mut self.body {
-            Body::Markdown { doc, .. } => doc.replace(r, t)?,
+            Body::Markdown { doc, .. } => {
+                // A fence with no physical body line still exposes one editable preview row.
+                if !t.is_empty()
+                    && r.is_empty()
+                    && doc.view.mode == Mode::Preview
+                    && let Some(b) = doc.blocks().get(doc.block_at(r.start))
+                    && b.body == r
+                    && let BlockKind::Fence { closed, .. } = b.kind
+                {
+                    let eol = commands::markdown_eol(doc);
+                    let prefix = if doc.source()[..r.start].ends_with(['\r', '\n']) {
+                        ""
+                    } else {
+                        eol
+                    };
+                    let caret = r.start + prefix.len() + t.len();
+                    let suffix = if closed { eol } else { "" };
+                    let text = [prefix, t, suffix].concat();
+                    doc.transaction(vec![markdown::Patch { range: r, text }], caret, caret)?;
+                } else {
+                    doc.replace(r, t)?;
+                }
+            }
             Body::Text { doc, anchor, head } => {
                 let pos = r.start;
                 doc.edit(r, t).map_err(invalid)?;

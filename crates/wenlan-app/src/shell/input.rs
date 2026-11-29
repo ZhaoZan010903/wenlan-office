@@ -286,6 +286,7 @@ impl Shell {
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                #[cfg(not(windows))]
                 if let Some(p) = self.mouse
                     && let Some(dir) = resize_edge(p, Size::new(self.width, self.height))
                 {
@@ -326,6 +327,7 @@ impl Shell {
             Event::Mouse(mouse::Event::ButtonReleased(_)) => self.dragging = false,
             Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if self.writer_present()
+                    && status != iced::event::Status::Captured
                     && self.interactions.menu.is_none()
                     && self.modal.is_none()
                     && self.editor_menu.is_none()
@@ -483,6 +485,7 @@ impl Shell {
         Ok(Task::none())
     }
 }
+#[cfg(not(windows))]
 fn resize_edge(p: Point, size: Size) -> Option<window::Direction> {
     use window::Direction::*;
     let left = p.x < 4.;

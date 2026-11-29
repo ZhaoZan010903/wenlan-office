@@ -2,7 +2,8 @@ use super::*;
 use PdfMessage as P;
 use WritingMsg as W;
 use iced::widget::column;
-use wenlan_app::ui::floating_scroll;
+use wenlan_app::office::{Message as O, Preview};
+use wenlan_app::ui::{UiIcon as U, floating_scroll};
 use wenlan_app::{pdf_view::Zoom, writing::ManuscriptTheme};
 
 impl Shell {
@@ -20,6 +21,7 @@ impl Shell {
             (Msg::Command(Command::Find), Body::Writing(w)) => w.ribbon_active(&W::OpenFind),
             (Msg::Command(Command::Goto), Body::Writing(w)) => w.ribbon_active(&W::OpenGoto),
             (Msg::Pdf(_, m), Body::Pdf(p)) => p.ribbon_active(m),
+            (Msg::Office(_, O::Zoom(actual)), Body::Office(p)) => p.actual_size() == *actual,
             _ => false,
         }
     }
@@ -28,7 +30,7 @@ impl Shell {
         row![
             column![
                 container(controls.spacing(3).align_y(Alignment::Center))
-                    .height(43)
+                    .height(50)
                     .align_y(Alignment::Center),
                 self.ui.label(label, 11., T::SecondaryText)
             ]
@@ -36,42 +38,146 @@ impl Shell {
             .spacing(2)
             .padding([0, 7]),
             container(Space::new())
-                .height(48)
+                .height(58)
                 .width(1)
                 .style(move |_| divider)
         ]
         .align_y(Alignment::Center)
         .into()
     }
+    fn ribbon_button<'a>(
+        &'a self,
+        icon: U,
+        label: &'static str,
+        message: Msg,
+        large: bool,
+    ) -> E<'a> {
+        let active = self.ribbon_active(&message);
+        let accent = self.tab().token();
+        let enabled = !matches!((&message, &self.tab().body),
+            (Msg::Office(_, O::Page(page)), Body::Office(p)) if *page == p.requested());
+        let fg = if !enabled {
+            T::SecondaryText
+        } else if active {
+            accent
+        } else {
+            T::ImportantText
+        };
+        let (detail, key) = match &message {
+            Msg::Writing(_, W::Mark("**")) => ("加粗", "Ctrl+B"),
+            Msg::Writing(_, W::Mark("*")) => ("斜体", "Ctrl+I"),
+            Msg::Writing(_, W::Mark("<u>")) => ("下划线", "Ctrl+U"),
+            Msg::Writing(_, W::Mark("~~")) => ("删除线", ""),
+            Msg::Writing(_, W::Mark("`")) => ("行内代码", ""),
+            Msg::Writing(_, W::InsertBlock(InsertBlock::Code)) => (label, "Ctrl+Shift+K"),
+            Msg::Writing(_, W::InsertBlock(InsertBlock::Table)) => (label, "Ctrl+T"),
+            Msg::Writing(_, W::InsertBlock(InsertBlock::Math)) => (label, "Ctrl+Shift+M"),
+            Msg::Writing(_, W::ClearFormat) => (label, "Ctrl+\\"),
+            Msg::Pdf(_, P::Rotate(90)) => (label, "Ctrl+Shift+R"),
+            Msg::Command(Command::SaveAs) => (label, "Ctrl+Shift+S"),
+            Msg::Writing(_, W::ToggleMode) => ("源代码模式", "Ctrl+/"),
+            Msg::Writing(_, W::Focus) => ("专注模式", "F8"),
+            Msg::Writing(_, W::Typewriter) => ("打字机模式", "F9"),
+            Msg::Command(Command::Find) => (label, "Ctrl+F"),
+            Msg::Command(Command::Goto) => (label, "Ctrl+G"),
+            Msg::Command(Command::Paste) => (label, "Ctrl+V"),
+            Msg::Command(Command::Copy) => (label, "Ctrl+C"),
+            Msg::Command(Command::Cut) => (label, "Ctrl+X"),
+            Msg::Writing(_, W::Bookmark) => (label, "Ctrl+F2"),
+            Msg::Pdf(_, P::Find) => (label, "Ctrl+F"),
+            Msg::Pdf(_, P::CopySelection) => (label, "Ctrl+C"),
+            Msg::Pdf(_, P::AddHighlight(_)) => (label, "Alt+H"),
+            Msg::Pdf(_, P::NoteMode) => (label, "Alt+N"),
+            _ => (label, ""),
+        };
+        let graphic = icon.view(if large { 20. } else { 14. }, self.ui.color(fg));
+        let title = self.ui.label(label, 11., fg);
+        let content: E<'_> = if large {
+            column![graphic, title]
+                .align_x(Alignment::Center)
+                .spacing(3)
+                .into()
+        } else if matches!(
+            &message,
+            Msg::Writing(_, W::Mark("**" | "*" | "<u>" | "~~" | "`"))
+        ) {
+            container(graphic).center_x(21).into()
+        } else {
+            row![graphic, title]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let ui = self.ui.clone();
+        let control = button(container(content).center_y(if large { 47 } else { 21 }))
+            .on_press_maybe(enabled.then_some(message))
+            .padding([0, if large { 7 } else { 4 }])
+            .style(move |_, status| {
+                let bg = match status {
+                    button::Status::Pressed => Some(T::Selected),
+                    button::Status::Hovered => Some(T::SurfaceMuted),
+                    _ if active => Some(T::Selected),
+                    _ => None,
+                };
+                button::Style {
+                    background: bg.map(|t| ui.color(t).into()),
+                    text_color: ui.color(fg),
+                    border: iced::Border {
+                        color: ui.color(accent),
+                        width: if active { 1. } else { 0. },
+                        radius: 6.into(),
+                    },
+                    ..Default::default()
+                }
+            });
+        self.smart_tip(control, detail, key)
+    }
+
     fn ribbon_actions<'a>(
         &'a self,
         label: &'static str,
-        controls: impl IntoIterator<Item = (&'static str, Msg)>,
+        controls: impl IntoIterator<Item = (U, &'static str, Msg)>,
     ) -> E<'a> {
-        self.ribbon_group(
-            label,
-            controls.into_iter().fold(Row::new(), |r, (s, m)| {
-                let active = self.ribbon_active(&m);
-                let (detail, key) = match &m {
-                    Msg::Writing(_, W::Mark("**")) => ("加粗", "Ctrl+B"),
-                    Msg::Writing(_, W::Mark("*")) => ("斜体", "Ctrl+I"),
-                    Msg::Writing(_, W::Mark("<u>")) => ("下划线", "Ctrl+U"),
-                    Msg::Writing(_, W::Mark("~~")) => ("删除线", ""),
-                    Msg::Writing(_, W::Mark("`")) => ("行内代码", ""),
-                    Msg::Writing(_, W::ToggleMode) => ("源代码模式", "Ctrl+/"),
-                    Msg::Writing(_, W::Focus) => ("专注模式", "F8"),
-                    Msg::Writing(_, W::Typewriter) => ("打字机模式", "F9"),
-                    Msg::Command(Command::Find) => (s, "Ctrl+F"),
-                    Msg::Command(Command::Goto) => (s, "Ctrl+G"),
-                    Msg::Command(Command::Paste) => (s, "Ctrl+V"),
-                    Msg::Command(Command::Copy) => (s, "Ctrl+C"),
-                    Msg::Command(Command::Cut) => (s, "Ctrl+X"),
-                    _ => (s, ""),
-                };
-                let button = self.small_button(s, m, active).padding([5, 5]);
-                r.push(self.smart_tip(button, detail, key))
-            }),
-        )
+        let mut group = Row::new();
+        let mut compact = Vec::new();
+        for (icon, name, msg) in controls {
+            if matches!(
+                icon,
+                U::Paste
+                    | U::CodeBlock
+                    | U::Table
+                    | U::Formula
+                    | U::Mermaid
+                    | U::Image
+                    | U::ExportPdf
+                    | U::ExportWord
+                    | U::RotateLeft
+                    | U::RotateRight
+                    | U::Note
+                    | U::Source
+                    | U::Focus
+                    | U::Typewriter
+                    | U::Outline
+                    | U::Find
+                    | U::Encoding
+                    | U::Bookmark
+            ) {
+                group = group.push(self.ribbon_button(icon, name, msg, true));
+            } else {
+                compact.push(self.ribbon_button(icon, name, msg, false));
+            }
+        }
+        if !compact.is_empty() {
+            let lower = compact.split_off(compact.len().div_ceil(2));
+            group = group.push(
+                column![
+                    Row::with_children(compact).spacing(2),
+                    Row::with_children(lower).spacing(2)
+                ]
+                .spacing(2),
+            );
+        }
+        self.ribbon_group(label, group)
     }
     fn writing_groups<'a>(&'a self, w: &Writing) -> Row<'a, Msg> {
         let id = self.active;
@@ -81,24 +187,27 @@ impl Shell {
             self.ribbon_actions(
                 "剪贴板",
                 [
-                    ("粘贴", cmd(Command::Paste)),
-                    ("剪切", cmd(Command::Cut)),
-                    ("复制", cmd(Command::Copy)),
+                    (U::Paste, "粘贴", cmd(Command::Paste)),
+                    (U::Cut, "剪切", cmd(Command::Cut)),
+                    (U::Copy, "复制", cmd(Command::Copy)),
                 ],
             )
         };
         let view = || {
             self.ribbon_actions(
                 "视图快捷",
-                [("侧栏", Msg::Act(Act::Outline)), ("源码", m(W::ToggleMode))],
+                [
+                    (U::Outline, "大纲", Msg::Act(Act::Outline)),
+                    (U::Source, "源码", m(W::ToggleMode)),
+                ],
             )
         };
         let search = || {
             self.ribbon_actions(
                 "查找与定位",
                 [
-                    ("查找替换", cmd(Command::Find)),
-                    ("转到行", cmd(Command::Goto)),
+                    (U::Find, "查找替换", cmd(Command::Find)),
+                    (U::GoTo, "转到行", cmd(Command::Goto)),
                 ],
             )
         };
@@ -106,9 +215,9 @@ impl Shell {
             self.ribbon_actions(
                 "书签",
                 [
-                    ("切换书签", m(W::Bookmark)),
-                    ("上一个", m(W::NextBookmark(false))),
-                    ("下一个", m(W::NextBookmark(true))),
+                    (U::Bookmark, "切换书签", m(W::Bookmark)),
+                    (U::Previous, "上一个", m(W::NextBookmark(false))),
+                    (U::Next, "下一个", m(W::NextBookmark(true))),
                 ],
             )
         };
@@ -121,20 +230,25 @@ impl Shell {
                         "编码与行尾",
                         [
                             (
+                                U::Encoding,
                                 "文本编码",
                                 Msg::EditorMenu(Some(EditorMenu::StatusEncoding)),
                             ),
-                            ("行尾格式", Msg::EditorMenu(Some(EditorMenu::Endings))),
+                            (
+                                U::LineEnding,
+                                "行尾格式",
+                                Msg::EditorMenu(Some(EditorMenu::Endings)),
+                            ),
                         ],
                     ))
                     .push(self.ribbon_actions(
                         "行处理",
                         [
-                            ("去尾空白", m(W::Line(LineCommand::TrimEnd))),
-                            ("升序", m(W::Line(LineCommand::Sort))),
-                            ("去重", m(W::Line(LineCommand::Unique))),
-                            ("转大写", m(W::Line(LineCommand::Upper))),
-                            ("转小写", m(W::Line(LineCommand::Lower))),
+                            (U::Trim, "去尾空白", m(W::Line(LineCommand::TrimEnd))),
+                            (U::SortAscending, "升序", m(W::Line(LineCommand::Sort))),
+                            (U::RemoveDuplicates, "去重", m(W::Line(LineCommand::Unique))),
+                            (U::Uppercase, "转大写", m(W::Line(LineCommand::Upper))),
+                            (U::Lowercase, "转小写", m(W::Line(LineCommand::Lower))),
                         ],
                     )),
                 _ => row
@@ -142,12 +256,12 @@ impl Shell {
                     .push(self.ribbon_actions(
                         "显示",
                         [
-                            ("自动换行", m(W::ToggleWrap)),
-                            ("显示换行符", m(W::ToggleEndings)),
+                            (U::Wrap, "自动换行", m(W::ToggleWrap)),
+                            (U::LineEnding, "显示换行符", m(W::ToggleEndings)),
                         ],
                     ))
                     .push(search())
-                    .push(self.ribbon_actions("书签", [("切换书签", m(W::Bookmark))])),
+                    .push(self.ribbon_actions("书签", [(U::Bookmark, "切换书签", m(W::Bookmark))])),
             };
         }
         match w.ribbon_tab {
@@ -156,28 +270,32 @@ impl Shell {
                     .push(self.ribbon_actions(
                         "结构块",
                         [
-                            ("代码块", m(W::InsertBlock(InsertBlock::Code))),
-                            ("表格", m(W::InsertBlock(InsertBlock::Table))),
-                            ("数学公式", m(W::InsertBlock(InsertBlock::Math))),
-                            ("Mermaid", m(W::InsertBlock(InsertBlock::Diagram))),
+                            (U::CodeBlock, "代码块", m(W::InsertBlock(InsertBlock::Code))),
+                            (U::Table, "表格", m(W::InsertBlock(InsertBlock::Table))),
+                            (U::Formula, "数学公式", m(W::InsertBlock(InsertBlock::Math))),
+                            (
+                                U::Mermaid,
+                                "Mermaid",
+                                m(W::InsertBlock(InsertBlock::Diagram)),
+                            ),
                         ],
                     ))
                     .push(self.ribbon_actions(
                         "媒体与引用",
                         [
-                            ("本地图片", Msg::Act(Act::InsertPicture)),
-                            ("脚注", m(W::Footnote)),
-                            ("目录", m(W::Toc)),
+                            (U::Image, "本地图片", Msg::Act(Act::InsertPicture)),
+                            (U::Footnote, "脚注", m(W::Footnote)),
+                            (U::Toc, "目录", m(W::Toc)),
                         ],
                     ));
                 if w.in_table() {
                     row = row.push(self.ribbon_actions(
                         "表格",
                         [
-                            ("左对齐", m(W::Align(TableAlignment::Left))),
-                            ("居中", m(W::Align(TableAlignment::Center))),
-                            ("右对齐", m(W::Align(TableAlignment::Right))),
-                            ("插入行", m(W::InsertRow)),
+                            (U::AlignLeft, "左对齐", m(W::Align(TableAlignment::Left))),
+                            (U::AlignCenter, "居中", m(W::Align(TableAlignment::Center))),
+                            (U::AlignRight, "右对齐", m(W::Align(TableAlignment::Right))),
+                            (U::InsertRow, "插入行", m(W::InsertRow)),
                         ],
                     ));
                 }
@@ -187,7 +305,7 @@ impl Shell {
                 let mut cards = Row::new();
                 for choice in ManuscriptTheme::ALL {
                     let theme = UiTheme::new(choice.apply(&self.ui.model));
-                    let mut style = theme.panel(T::Paper, Some(T::Border), 4., false);
+                    let mut style = theme.panel(T::Paper, Some(T::Border), 8., false);
                     if choice == w.theme {
                         style.border.color = self.ui.color(T::FileMarkdown);
                         style.border.width = 2.;
@@ -210,11 +328,11 @@ impl Shell {
                     );
                 }
                 row.push(self.ribbon_group("文稿主题", cards))
-                    .push(self.ribbon_group(
+                    .push(self.ribbon_actions(
                         "页面版宽",
-                        row![
-                            self.small_button("标准 780px", m(W::PageWidth(false)), !w.wide),
-                            self.small_button("宽幅 960px", m(W::PageWidth(true)), w.wide)
+                        [
+                            (U::PageWidth, "标准 780px", m(W::PageWidth(false))),
+                            (U::WidePage, "宽幅 960px", m(W::PageWidth(true))),
                         ],
                     ))
             }
@@ -222,33 +340,31 @@ impl Shell {
                 .push(self.ribbon_actions(
                     "沉浸写作",
                     [
-                        ("源代码模式", m(W::ToggleMode)),
-                        ("专注模式", m(W::Focus)),
-                        ("打字机居中", m(W::Typewriter)),
+                        (U::Source, "源代码模式", m(W::ToggleMode)),
+                        (U::Focus, "专注模式", m(W::Focus)),
+                        (U::Typewriter, "打字机居中", m(W::Typewriter)),
                     ],
                 ))
                 .push(self.ribbon_actions(
                     "辅助面板",
                     [
-                        ("大纲与文件", Msg::Act(Act::Outline)),
-                        ("字数统计", Msg::EditorMenu(Some(EditorMenu::Statistics))),
+                        (U::Outline, "大纲与文件", Msg::Act(Act::Outline)),
+                        (
+                            U::Statistics,
+                            "字数统计",
+                            Msg::EditorMenu(Some(EditorMenu::Statistics)),
+                        ),
                     ],
                 )),
-            4 => row
-                .push(self.ribbon_actions(
-                    "导出与分享",
-                    [
-                        ("可搜索 PDF", m(W::Export)),
-                        ("Word 文档", m(W::ExportWord)),
-                        ("复制 HTML", m(W::CopyHtml)),
-                    ],
-                ))
-                .push(
-                    self.ribbon_actions(
-                        "版本",
-                        [("原件历史快照", Msg::Act(Act::Nav(Nav::Backups)))],
-                    ),
-                ),
+            4 => row.push(self.ribbon_actions(
+                "导出与分享",
+                [
+                    (U::ExportPdf, "可搜索 PDF", m(W::Export)),
+                    (U::ExportWord, "Word 文档", m(W::ExportWord)),
+                    (U::CopyHtml, "复制 HTML", m(W::CopyHtml)),
+                    (U::History, "原件历史快照", Msg::Act(Act::Nav(Nav::Backups))),
+                ],
+            )),
             _ => {
                 let mut gallery = Row::new();
                 for (label, level, size) in [
@@ -262,7 +378,7 @@ impl Shell {
                     } else {
                         InsertBlock::Heading(level)
                     });
-                    let mut st = self.ui.panel(T::Paper, Some(T::Border), 3., false);
+                    let mut st = self.ui.panel(T::Paper, Some(T::Border), 8., false);
                     if w.ribbon_active(&style) {
                         st.border.color = self.ui.color(T::FileMarkdown);
                         st.border.width = 2.;
@@ -289,29 +405,64 @@ impl Shell {
                     .push(self.ribbon_actions(
                         "文本格式",
                         [
-                            ("B", m(W::Mark("**"))),
-                            ("I", m(W::Mark("*"))),
-                            ("U", m(W::Mark("<u>"))),
-                            ("S", m(W::Mark("~~"))),
-                            ("</>", m(W::Mark("`"))),
-                            ("高亮", m(W::Mark("=="))),
-                            ("清格式", m(W::ClearFormat)),
-                            ("链接", m(W::Link)),
-                            ("引用", m(W::InsertBlock(InsertBlock::Quote))),
+                            (U::Bold, "B", m(W::Mark("**"))),
+                            (U::Italic, "I", m(W::Mark("*"))),
+                            (U::Underline, "U", m(W::Mark("<u>"))),
+                            (U::Strikethrough, "S", m(W::Mark("~~"))),
+                            (U::InlineCode, "</>", m(W::Mark("`"))),
+                            (U::Highlight, "高亮", m(W::Mark("=="))),
+                            (U::ClearFormat, "清格式", m(W::ClearFormat)),
+                            (U::Link, "链接", m(W::Link)),
+                            (U::Quote, "引用", m(W::InsertBlock(InsertBlock::Quote))),
                         ],
                     ))
                     .push(self.ribbon_group("段落样式", gallery))
                     .push(self.ribbon_actions(
                         "列表",
                         [
-                            ("有序", m(W::List(true))),
-                            ("无序", m(W::List(false))),
-                            ("任务", m(W::InsertBlock(InsertBlock::Task))),
+                            (U::OrderedList, "有序", m(W::List(true))),
+                            (U::UnorderedList, "无序", m(W::List(false))),
+                            (U::TaskList, "任务", m(W::InsertBlock(InsertBlock::Task))),
                         ],
                     ))
                     .push(view())
             }
         }
+    }
+    fn office_groups<'a>(&'a self, preview: &'a Preview) -> Row<'a, Msg> {
+        let id = self.active;
+        let page = preview.requested();
+        let send = move |m| Msg::Office(id, m);
+        Row::new()
+            .align_y(Alignment::Center)
+            .push(self.ribbon_group("跳到页面", row![preview.page_selector().map(send)]))
+            .push(self.ribbon_actions(
+                "翻页",
+                [
+                    (U::Previous, "上一页", send(O::Page(page.saturating_sub(1)))),
+                    (
+                        U::Next,
+                        "下一页",
+                        send(O::Page(
+                            (page + 1).min(preview.page_count().saturating_sub(1)),
+                        )),
+                    ),
+                ],
+            ))
+            .push(self.ribbon_actions(
+                "预览比例",
+                [
+                    (U::FitPage, "适合窗口", send(O::Zoom(false))),
+                    (U::PageWidth, "实际大小", send(O::Zoom(true))),
+                ],
+            ))
+            .push(self.ribbon_actions(
+                "文件",
+                [
+                    (U::ExportPdf, "导出 PDF", send(O::ExportPdf)),
+                    (U::Save, "另存为", Msg::Command(Command::SaveAs)),
+                ],
+            ))
     }
     fn pdf_groups<'a>(&'a self, group: PdfTab) -> Row<'a, Msg> {
         let p = |event| Msg::Pdf(self.active, event);
@@ -321,14 +472,17 @@ impl Shell {
                 .push(self.ribbon_actions(
                     "阅读视图",
                     [
-                        ("导航", p(P::ToggleSidebar)),
-                        ("适合页宽", p(P::Zoom(Zoom::FitWidth))),
-                        ("整页", p(P::Zoom(Zoom::FitPage))),
+                        (U::Outline, "导航", p(P::ToggleSidebar)),
+                        (U::FitWidth, "适合页宽", p(P::Zoom(Zoom::FitWidth))),
+                        (U::FitPage, "整页", p(P::Zoom(Zoom::FitPage))),
                     ],
                 ))
                 .push(self.ribbon_actions(
                     "文本",
-                    [("查找", p(P::Find)), ("复制选区", p(P::CopySelection))],
+                    [
+                        (U::Find, "查找", p(P::Find)),
+                        (U::Copy, "复制选区", p(P::CopySelection)),
+                    ],
                 )),
             PdfTab::Annotate => {
                 let colors = [
@@ -351,33 +505,47 @@ impl Shell {
                     .on_press(p(P::AddHighlight(self.ui.model.color(color))));
                     swatches = swatches.push(self.smart_tip(swatch, label, ""));
                 }
-                row.push(self.ribbon_group("文本高亮", swatches))
+                let highlighter = self.ribbon_button(
+                    U::Highlight,
+                    "高亮",
+                    p(P::AddHighlight(self.ui.model.color(T::HighlightYellow))),
+                    true,
+                );
+                row.push(self.ribbon_group("文本高亮", row![highlighter, swatches]))
                     .push(self.ribbon_actions(
                         "批注工具",
                         [
-                            ("下划线", p(P::Underline)),
-                            ("删除线", p(P::Strikeout)),
-                            ("便签", p(P::NoteMode)),
-                            ("批注列表", p(P::Comments)),
+                            (U::Underline, "下划线", p(P::Underline)),
+                            (U::Strikethrough, "删除线", p(P::Strikeout)),
+                            (U::Note, "便签", p(P::NoteMode)),
+                            (U::Comments, "批注列表", p(P::Comments)),
                         ],
                     ))
             }
-            PdfTab::Organize => {
-                row.push(self.ribbon_actions(
+            PdfTab::Organize => row
+                .push(self.ribbon_actions(
                     "页面方向",
-                    [("左旋", p(P::Rotate(-90))), ("右旋", p(P::Rotate(90)))],
+                    [
+                        (U::RotateLeft, "左旋", p(P::Rotate(-90))),
+                        (U::RotateRight, "右旋", p(P::Rotate(90))),
+                    ],
                 ))
                 .push(self.ribbon_actions(
                     "页面顺序",
                     [
-                        ("前移", p(P::Move(-1))),
-                        ("后移", p(P::Move(1))),
-                        ("插入空白页", p(P::InsertBlank)),
-                        ("删除页", p(P::Delete)),
+                        (U::MovePrevious, "前移", p(P::Move(-1))),
+                        (U::MoveNext, "后移", p(P::Move(1))),
+                        (U::InsertPage, "插入空白页", p(P::InsertBlank)),
+                        (U::DeletePage, "删除页", p(P::Delete)),
                     ],
                 ))
-                .push(self.ribbon_actions("文档", [("提取", p(P::Extract)), ("合并", p(P::Merge))]))
-            }
+                .push(self.ribbon_actions(
+                    "文档",
+                    [
+                        (U::Extract, "提取", p(P::Extract)),
+                        (U::Merge, "合并", p(P::Merge)),
+                    ],
+                )),
         }
     }
     fn ribbon_tab<'a>(&self, label: &'static str, active: bool, format: T, message: Msg) -> E<'a> {
@@ -455,6 +623,10 @@ impl Shell {
             Body::Pdf(p) => Some(p),
             _ => None,
         };
+        let office = match &self.tab().body {
+            Body::Office(p) => Some(p),
+            _ => None,
+        };
         let base = self.tab().token();
         let hover = match base {
             T::FilePdf => T::FilePdfHover,
@@ -485,40 +657,41 @@ impl Shell {
                     .into(),
             ),
             text_color: theme.color(T::OnPrimary),
-            border: iced::Border::default().rounded(5),
+            border: iced::Border::default().rounded(6),
             ..Default::default()
         });
         let mut quick = Row::new().align_y(Alignment::Center).spacing(3).push(file);
-        for (glyph, label, chord, c) in [
-            ("\u{E74E}", "保存", "Ctrl+S", Command::Save),
-            ("\u{E7A7}", "撤销", "Ctrl+Z", Command::Undo),
-            ("\u{E7A6}", "重做", "Ctrl+Y", Command::Redo),
-            ("\u{E749}", "打印", "Ctrl+P", Command::Print),
+        for (icon, label, chord, c) in [
+            (U::Save, "保存", "Ctrl+S", Command::Save),
+            (U::Undo, "撤销", "Ctrl+Z", Command::Undo),
+            (U::Redo, "重做", "Ctrl+Y", Command::Redo),
+            (U::Print, "打印", "Ctrl+P", Command::Print),
         ] {
-            if w.is_none() && pdf.is_none() || pdf.is_none() && c == Command::Print {
+            if (office.is_some() && c != Command::Save) || (pdf.is_none() && c == Command::Print) {
                 continue;
             }
             let enabled = match (pdf, c) {
                 (Some(p), Command::Undo | Command::Redo) => p.history_available(c == Command::Redo),
                 _ => true,
             };
-            let b = button(
-                self.ui
-                    .label(
-                        glyph,
-                        14.,
-                        if enabled {
-                            T::ImportantText
-                        } else {
-                            T::SecondaryText
-                        },
-                    )
-                    .font(iced::Font::with_name("Segoe MDL2 Assets")),
-            )
-            .padding([2, 5])
-            .style(button::text)
-            .on_press_maybe(enabled.then_some(Msg::Command(c)));
-            quick = quick.push(self.smart_tip(b, label, chord));
+            let fg = if enabled {
+                T::ImportantText
+            } else {
+                T::SecondaryText
+            };
+            let b = button(icon.view(14., self.ui.color(fg)))
+                .padding([2, 5])
+                .style(button::text)
+                .on_press_maybe(enabled.then_some(Msg::Command(c)));
+            quick = quick.push(self.smart_tip(
+                b,
+                if office.is_some() {
+                    "保存副本"
+                } else {
+                    label
+                },
+                chord,
+            ));
         }
         let mut tabs = Row::new().spacing(3).align_y(Alignment::Center);
         if let Some(w) = w {
@@ -549,31 +722,33 @@ impl Shell {
                 ));
             }
         }
-        let collapse: E<'_> = if w.is_some() || pdf.is_some() {
-            let (glyph, label) = if self.collapsed {
-                ("\u{E70D}", "展开功能区")
+        if office.is_some() {
+            tabs = tabs.push(self.ribbon_tab("只读预览", true, base, Msg::Act(Act::EditorTab(0))));
+        }
+        let collapse: E<'_> = if w.is_some() || pdf.is_some() || office.is_some() {
+            let (icon, label) = if self.collapsed {
+                (U::Expand, "展开功能区")
             } else {
-                ("\u{E70E}", "收起功能区")
+                (U::Collapse, "收起功能区")
             };
-            let control = button(
-                self.ui
-                    .label(glyph, 12., T::ImportantText)
-                    .font(iced::Font::with_name("Segoe MDL2 Assets")),
-            )
-            .style(button::text)
-            .padding([3, 6])
-            .on_press(Msg::Command(Command::Collapse));
+            let control = button(icon.view(14., self.ui.color(T::ImportantText)))
+                .style(button::text)
+                .padding([3, 6])
+                .on_press(Msg::Command(Command::Collapse));
             self.smart_tip(control, label, "Ctrl+F1")
         } else {
             Space::new().into()
         };
+        let wide = self.width >= 660.;
         let top = row![
-            quick,
-            Space::new().width(Fill),
-            tabs,
-            Space::new().width(Fill),
+            container(quick).width(if wide {
+                Length::Fixed(168.)
+            } else {
+                Length::Shrink
+            }),
+            container(tabs).center_x(Fill),
             container(collapse)
-                .width(if self.width > 780. { 128. } else { 24. })
+                .width(if wide { 168. } else { 24. })
                 .align_x(iced::alignment::Horizontal::Right)
         ]
         .align_y(Alignment::Center)
@@ -589,6 +764,7 @@ impl Shell {
             && let Some(groups) = w
                 .map(|w| self.writing_groups(w))
                 .or_else(|| pdf.map(|p| self.pdf_groups(p.tab)))
+                .or_else(|| office.map(|p| self.office_groups(p)))
         {
             let strip = floating_scroll(groups).width(Length::Shrink).direction(
                 scrollable::Direction::Horizontal(
@@ -600,7 +776,7 @@ impl Shell {
                     self.ui.rule(),
                     container(strip)
                         .width(Fill)
-                        .height(73)
+                        .height(82)
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center),
                     self.ui.rule()
@@ -609,7 +785,7 @@ impl Shell {
                 .clip(true),
             );
         }
-        self.panel(chrome, T::Paper, None, 0., false)
+        self.panel(chrome, T::Toolbar, None, 0., false)
             .width(Fill)
             .into()
     }

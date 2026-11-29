@@ -144,7 +144,11 @@ impl Writing {
             _ => {
                 let range = self.selected();
                 if let Body::Markdown { doc, .. } = &mut self.body {
-                    doc.insert_block(range, kind)?;
+                    if kind == InsertBlock::Code && doc.view.mode == Mode::Preview {
+                        insert_code_block(doc, range)?;
+                    } else {
+                        doc.insert_block(range, kind)?;
+                    }
                     self.changed();
                 }
                 Ok(())
@@ -180,6 +184,61 @@ impl Writing {
         self.changed();
         Ok(())
     }
+}
+
+pub(super) fn markdown_eol(doc: &markdown::Document) -> &'static str {
+    let tail = doc
+        .line_range(0)
+        .and_then(|r| doc.source().get(r.end..))
+        .unwrap_or("");
+    if tail.starts_with("\r\n") {
+        "\r\n"
+    } else if tail.starts_with('\r') {
+        "\r"
+    } else {
+        "\n"
+    }
+}
+
+fn insert_code_block(doc: &mut markdown::Document, mut range: Range<usize>) -> io::Result<()> {
+    let source = doc.source();
+    let eol = markdown_eol(doc);
+    let mut previous_closer = None;
+    if range.is_empty()
+        && let Some(block) = doc.blocks().get(doc.block_at(range.start))
+        && let BlockKind::Fence { closed, .. } = &block.kind
+    {
+        // A Ribbon insertion inside a fence creates its next sibling. Preserve the old source,
+        // including the existing closing line's terminator and any following paragraph.
+        let last = doc
+            .line_range(block.lines.end.saturating_sub(1))
+            .ok_or_else(|| invalid("代码块位置已改变"))?;
+        range = last.end..last.end;
+        if !closed && let Some(opening) = doc.line_range(block.lines.start) {
+            let opening = source[opening].trim_start();
+            previous_closer = opening.as_bytes().first().map(|marker| {
+                let len = opening.bytes().take_while(|b| b == marker).count();
+                &opening[..len]
+            });
+        }
+    }
+    let mut text = String::new();
+    if range.start != 0 && !source[..range.start].ends_with(['\r', '\n']) {
+        text.push_str(eol);
+    }
+    if let Some(closer) = previous_closer {
+        text.push_str(closer);
+        text.push_str(eol);
+    }
+    text.push_str("```");
+    text.push_str(eol);
+    let caret = range.start + text.len();
+    text.push_str(eol);
+    text.push_str("```");
+    if range.end < source.len() && !source[range.end..].starts_with(['\r', '\n']) {
+        text.push_str(eol);
+    }
+    doc.transaction(vec![markdown::Patch { range, text }], caret, caret)
 }
 
 /// The selection stays inside its delimiters after applying a toolbar style.

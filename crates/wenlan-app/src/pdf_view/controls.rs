@@ -381,7 +381,7 @@ impl PdfView {
             ui.label(kind, 11., T::SecondaryText)
         ];
         if let Some((summary, details)) = self.scene.warning_text() {
-            let panel = ui.panel(T::Popover, Some(T::Border), 4., true);
+            let panel = ui.panel(T::Popover, Some(T::Border), 8., true);
             let hint = iced::widget::tooltip(
                 ui.label(summary, 12., T::ImportantText),
                 ui.label(details, 12., T::Text),

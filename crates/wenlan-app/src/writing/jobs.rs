@@ -417,7 +417,15 @@ impl Writing {
             WritingMsg::LanguageQuery(t) => self.panel.language = t,
             WritingMsg::Language(t) => {
                 if let (Body::Markdown { doc, .. }, Some(i)) = (&mut self.body, fence) {
-                    doc.set_language(i, &t)?;
+                    if t.eq_ignore_ascii_case("html")
+                        && let Some(BlockKind::Fence { info, .. }) =
+                            doc.blocks().get(i).map(|b| &b.kind)
+                    {
+                        // Keep the HTML fence label while the syntax engine shares the XML grammar.
+                        doc.replace(info.clone(), "html")?;
+                    } else {
+                        doc.set_language(i, &t)?;
+                    }
                     self.panel.languages = false;
                     self.changed()
                 }

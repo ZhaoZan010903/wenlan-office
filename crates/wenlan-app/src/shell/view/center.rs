@@ -370,10 +370,12 @@ impl Shell {
             .into()
     }
     pub(super) fn cards<'a>(&self, cards: &[(&str, Icon, Act)], available: f32) -> E<'a> {
-        let cols = ((available / 133.).floor() as usize).clamp(2, cards.len());
+        const CARD_WIDTH: f32 = 164.;
+        const GAP: f32 = 8.;
+        let cols = (((available + GAP) / (CARD_WIDTH + GAP)).floor() as usize).max(1);
         let mut out = Column::new().spacing(7);
         for (r, group) in cards.chunks(cols).enumerate() {
-            let mut group_row = Row::new().spacing(8);
+            let mut group_row = Row::new().spacing(GAP);
             for (c, (label, icon, act)) in group.iter().enumerate() {
                 let focused = self.menu && self.interactions.modal_index == Some(r * cols + c);
                 let card = row![icon.view(38.), self.ui.heading(*label, 13.)]
@@ -383,8 +385,9 @@ impl Shell {
                 group_row = group_row.push(
                     button(card)
                         .on_press(Msg::Act(act.clone()))
-                        .width(Fill)
-                        .padding([10, 8])
+                        .width(CARD_WIDTH.min(available.max(1.)))
+                        .height(66)
+                        .padding([12, 14])
                         .style(move |_, status| {
                             let style = ui.panel(
                                 if matches!(
@@ -396,7 +399,7 @@ impl Shell {
                                     T::Card
                                 },
                                 Some(if focused { T::Focus } else { T::Border }),
-                                5.,
+                                8.,
                                 false,
                             );
                             button::Style {
@@ -406,9 +409,6 @@ impl Shell {
                             }
                         }),
                 );
-            }
-            for _ in group.len()..cols {
-                group_row = group_row.push(Space::new().width(Fill));
             }
             out = out.push(group_row);
         }
@@ -545,7 +545,7 @@ impl Shell {
             floating_scroll(list.width(Fill).padding(12))
                 .width(Fill)
                 .height(Fill),
-            T::Paper,
+            T::Sidebar,
             None,
             0.,
             false,

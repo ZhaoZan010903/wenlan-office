@@ -1,15 +1,13 @@
 mod center;
 mod file_list;
 use wenlan_app::ui::Icon;
-use wenlan_app::ui::floating_scroll;
+use wenlan_app::ui::{floating_scroll, text_input};
 mod editors;
 use super::*;
 pub(super) use editors::EditorMenu;
 use iced::{
     Alignment, ContentFit, Fill, Length,
-    widget::{
-        self, Column, Row, Space, button, column, container, image, row, scrollable, text_input,
-    },
+    widget::{self, Column, Row, Space, button, column, container, image, row, scrollable},
 };
 type E<'a> = Element<'a, Msg>;
 impl Shell {
@@ -134,7 +132,7 @@ impl Shell {
                     contents,
                     if selected { T::Paper } else { T::AppShell },
                     selected.then_some(T::Border),
-                    4.,
+                    6.,
                     false,
                 )
                 .width((width * open).max(1.))
@@ -264,7 +262,7 @@ impl Shell {
             let style = self.ui.panel(
                 if active { T::Selected } else { T::Sidebar },
                 None,
-                5.,
+                6.,
                 false,
             );
             button(container(contents).center_x(48).center_y(49))
@@ -309,7 +307,7 @@ impl Shell {
     }
     fn key_focus_item<'a>(&self, pos: usize, element: E<'a>) -> E<'a> {
         if self.interactions.modal_index == Some(pos) {
-            self.panel(element, T::Selected, Some(T::Focus), 4., false)
+            self.panel(element, T::Selected, Some(T::Focus), 6., false)
                 .into()
         } else {
             element
@@ -327,6 +325,29 @@ impl Shell {
         .into()
     }
     pub(super) fn view(&self) -> E<'_> {
+        let contents = self.contents();
+        if platform::caption_state().maximized {
+            return contents;
+        }
+        let outline = iced::Border {
+            width: 1.,
+            color: self.ui.color(if self.window_focus {
+                T::StrongBorder
+            } else {
+                T::Border
+            }),
+            ..Default::default()
+        };
+        widget::stack![
+            contents,
+            container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+                border: outline,
+                ..Default::default()
+            })
+        ]
+        .into()
+    }
+    fn contents(&self) -> E<'_> {
         let home = matches!(self.tab().body, Body::Home);
         let mut body = Row::new().height(Fill);
         let rail_width = self.desktop.rail_width();
@@ -379,7 +400,7 @@ impl Shell {
                 .padding([4, 10]),
                 T::Popover,
                 Some(T::Border),
-                6.,
+                8.,
                 true,
             );
             widget::stack![
@@ -452,7 +473,7 @@ impl Shell {
             floating_scroll(content),
             T::Popover,
             Some(T::Border),
-            6.,
+            8.,
             true,
         )
         .width(width)

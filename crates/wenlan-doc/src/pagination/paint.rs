@@ -52,11 +52,22 @@ pub(super) fn rect(
     });
 }
 #[derive(Clone, Debug)]
+pub(super) struct LineDecoration {
+    pub x_start_pt: f64,
+    pub width_pt: f64,
+    pub highlight: Option<Paint>,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Paint,
+    pub size_pt: f64,
+}
+#[derive(Clone, Debug)]
 pub(super) struct Line {
     pub range: Range<usize>,
     pub height: i64,
     pub width: i64,
     pub runs: Vec<GlyphRun>,
+    pub decorations: Vec<LineDecoration>,
 }
 #[derive(Hash, PartialEq, Eq)]
 struct FontKey {
@@ -102,6 +113,229 @@ impl<'a> Typesetter<'a> {
         width: i64,
     ) -> io::Result<Arc<Vec<Line>>> {
         self.stopped_lines(text, family, size, width, &[], pt(36))
+    }
+    pub fn styled_lines(
+        &mut self,
+        text: &str,
+        family: &str,
+        size: u16,
+        width: i64,
+        bold: bool,
+    ) -> io::Result<Arc<Vec<Line>>> {
+        if !bold {
+            return self.lines(text, family, size, width);
+        }
+        if width <= 0 {
+            return Err(bad("nonpositive shaping width"));
+        }
+        let style = TextStyle {
+            size_pt: f64::from(size) / 2.0,
+            family: family.into(),
+            bold: true,
+            ..Default::default()
+        };
+        let para = self
+            .shaper
+            .shape(text, &style, Some(points(width) / PT_PER_DIP))?;
+        let mut lines = Vec::with_capacity(para.lines.len());
+        for l in para.lines {
+            lines.push(Line {
+                range: l.range,
+                width: emu(l.width),
+                height: emu(l.height).max(1),
+                runs: l.runs,
+                decorations: vec![],
+            });
+        }
+        if lines.is_empty() {
+            lines.push(Line {
+                range: 0..0,
+                width: 0,
+                height: pt(i64::from(size)) / 2,
+                runs: vec![],
+                decorations: vec![],
+            });
+        }
+        Ok(Arc::new(lines))
+    }
+    pub fn rich_paragraph_lines(
+        &mut self,
+        text: &str,
+        p: &Paragraph,
+        width: i64,
+        styled: &[(Range<usize>, RunStyle)],
+    ) -> io::Result<Arc<Vec<Line>>> {
+        if styled.is_empty() {
+            return self.paragraph_lines(text, p, width);
+        }
+        if width <= 0 {
+            return Err(bad("nonpositive shaping width"));
+        }
+        if text.is_empty() {
+            return Ok(Arc::new(vec![Line {
+                range: 0..0,
+                width: 0,
+                height: pt(i64::from(p.size_half_points)) / 2,
+                runs: vec![],
+                decorations: vec![],
+            }]));
+        }
+        // Build ordered contiguous slices covering `0..text.len()`.
+        let mut slices: Vec<(Range<usize>, RunStyle)> = Vec::new();
+        let mut cursor = 0usize;
+        for (r, st) in styled {
+            let start = r.start.min(text.len());
+            let end = r.end.min(text.len());
+            if start >= end {
+                continue;
+            }
+            if start > cursor {
+                slices.push((cursor..start, RunStyle::default()));
+            }
+            slices.push((start..end, st.clone()));
+            cursor = end;
+        }
+        if cursor < text.len() {
+            slices.push((cursor..text.len(), RunStyle::default()));
+        }
+
+        let max_dip = points(width) / PT_PER_DIP;
+        let mut out: Vec<Line> = Vec::new();
+        let mut cur_start = 0usize;
+        let mut cur_end = 0usize;
+        let mut cur_x_dip = 0.0f64;
+        let mut cur_height = 1i64;
+        let mut cur_runs: Vec<GlyphRun> = Vec::new();
+        let mut cur_decs: Vec<LineDecoration> = Vec::new();
+
+        let flush = |out: &mut Vec<Line>,
+                     cur_start: &mut usize,
+                     cur_end: &mut usize,
+                     cur_x_dip: &mut f64,
+                     cur_height: &mut i64,
+                     cur_runs: &mut Vec<GlyphRun>,
+                     cur_decs: &mut Vec<LineDecoration>| {
+            if !cur_runs.is_empty() || *cur_end > *cur_start {
+                out.push(Line {
+                    range: *cur_start..*cur_end,
+                    width: emu(*cur_x_dip),
+                    height: (*cur_height).max(1),
+                    runs: std::mem::take(cur_runs),
+                    decorations: std::mem::take(cur_decs),
+                });
+                *cur_start = *cur_end;
+                *cur_x_dip = 0.0;
+                *cur_height = 1;
+            }
+        };
+
+        for (seg_range, st) in slices {
+            let seg_text = &text[seg_range.clone()];
+            let size_hp = st.size_half_points.unwrap_or(p.size_half_points);
+            let size_pt = f64::from(size_hp) / 2.0;
+            let paint = st
+                .color
+                .map(Paint::Authored)
+                .unwrap_or(Paint::Theme(ColorToken::Text));
+            let tstyle = TextStyle {
+                size_pt,
+                family: st.family.clone().unwrap_or_else(|| p.family.clone()),
+                paint,
+                bold: st.bold,
+                italic: st.italic,
+            };
+            // Measure single-line natural width first; if it fits remaining space on
+            // current line, append inline; otherwise flush and wrap at full `max_dip`.
+            let rem = (max_dip - cur_x_dip).max(1.0);
+            let natural = self.shaper.shape(seg_text, &tstyle, None)?;
+            let fits_inline = natural.lines.len() == 1
+                && natural.lines[0].width <= rem + 0.5
+                && !seg_text.contains('\n');
+            let shaped = if fits_inline {
+                natural
+            } else {
+                if cur_x_dip > 0.0 {
+                    flush(
+                        &mut out,
+                        &mut cur_start,
+                        &mut cur_end,
+                        &mut cur_x_dip,
+                        &mut cur_height,
+                        &mut cur_runs,
+                        &mut cur_decs,
+                    );
+                }
+                self.shaper.shape(seg_text, &tstyle, Some(max_dip))?
+            };
+            let line_count = shaped.lines.len();
+            for (idx, sl) in shaped.lines.into_iter().enumerate() {
+                if idx > 0 {
+                    flush(
+                        &mut out,
+                        &mut cur_start,
+                        &mut cur_end,
+                        &mut cur_x_dip,
+                        &mut cur_height,
+                        &mut cur_runs,
+                        &mut cur_decs,
+                    );
+                }
+                let x_off = cur_x_dip;
+                for mut run in sl.runs {
+                    for g in &mut run.glyphs {
+                        g.position.x += x_off;
+                    }
+                    cur_runs.push(run);
+                }
+                if st.highlight.is_some() || st.underline || st.strike {
+                    cur_decs.push(LineDecoration {
+                        x_start_pt: x_off * PT_PER_DIP,
+                        width_pt: sl.width * PT_PER_DIP,
+                        highlight: st.highlight.map(Paint::Authored),
+                        underline: st.underline,
+                        strike: st.strike,
+                        color: paint,
+                        size_pt,
+                    });
+                }
+                if cur_runs.len() == 1 && cur_end == cur_start {
+                    cur_start = seg_range.start + sl.range.start;
+                }
+                cur_end = seg_range.start + sl.range.end;
+                cur_x_dip += sl.width;
+                cur_height = cur_height.max(emu(sl.height));
+                if idx + 1 < line_count {
+                    flush(
+                        &mut out,
+                        &mut cur_start,
+                        &mut cur_end,
+                        &mut cur_x_dip,
+                        &mut cur_height,
+                        &mut cur_runs,
+                        &mut cur_decs,
+                    );
+                }
+            }
+        }
+        flush(
+            &mut out,
+            &mut cur_start,
+            &mut cur_end,
+            &mut cur_x_dip,
+            &mut cur_height,
+            &mut cur_runs,
+            &mut cur_decs,
+        );
+        if out.is_empty() {
+            out.push(Line {
+                range: 0..0,
+                width: 0,
+                height: pt(i64::from(p.size_half_points)) / 2,
+                runs: vec![],
+                decorations: vec![],
+            });
+        }
+        Ok(Arc::new(out))
     }
     pub fn paragraph_lines(
         &mut self,
@@ -174,6 +408,7 @@ impl<'a> Typesetter<'a> {
                 width: emu(l.width),
                 height: emu(l.height).max(1),
                 runs: l.runs,
+                decorations: vec![],
             });
         }
         if lines.is_empty() {
@@ -185,6 +420,7 @@ impl<'a> Typesetter<'a> {
                 width: 0,
                 height: pt(i64::from(size)) / 2,
                 runs: vec![],
+                decorations: vec![],
             })
         }
         let lines = Arc::new(lines);
@@ -215,6 +451,33 @@ pub(super) fn place(page: &mut LaidPage, l: &Line, at: LineAt<'_>) {
             end: at.source.end as u64,
         })
     });
+    // Draw inline run highlight backgrounds before glyphs.
+    for dec in &l.decorations {
+        if let Some(bg) = dec.highlight {
+            let x = points(at.x) + dec.x_start_pt;
+            let y = points(at.y);
+            let w = dec.width_pt;
+            let h = points(at.height);
+            let p = |x, y| Point { x, y };
+            page.display.items.push(DrawItem {
+                anchor: anchor.clone(),
+                command: DrawCommand::Path(PaintedPath {
+                    path: Path {
+                        rule: FillRule::NonZero,
+                        elements: vec![
+                            PathElement::Move(p(x, y)),
+                            PathElement::Line(p(x + w, y)),
+                            PathElement::Line(p(x + w, y + h)),
+                            PathElement::Line(p(x, y + h)),
+                            PathElement::Close,
+                        ],
+                    },
+                    fill: Some(bg),
+                    stroke: None,
+                }),
+            });
+        }
+    }
     let mut search = 0;
     for original in &l.runs {
         let mut run = original.clone();
@@ -267,6 +530,51 @@ pub(super) fn place(page: &mut LaidPage, l: &Line, at: LineAt<'_>) {
                     });
                 }
             }
+        }
+    }
+    // Draw per-run underlines and strikethrough lines after glyphs.
+    for dec in &l.decorations {
+        let x0 = points(at.x) + dec.x_start_pt;
+        let x1 = x0 + dec.width_pt;
+        if dec.underline {
+            let y = points(at.y) + dec.size_pt * 1.08;
+            page.display.items.push(DrawItem {
+                anchor: anchor.clone(),
+                command: DrawCommand::Path(PaintedPath {
+                    path: Path {
+                        rule: FillRule::NonZero,
+                        elements: vec![
+                            PathElement::Move(Point { x: x0, y }),
+                            PathElement::Line(Point { x: x1, y }),
+                        ],
+                    },
+                    fill: None,
+                    stroke: Some(Stroke {
+                        paint: dec.color,
+                        width: (dec.size_pt * 0.06).max(0.6),
+                    }),
+                }),
+            });
+        }
+        if dec.strike {
+            let y = points(at.y) + dec.size_pt * 0.56;
+            page.display.items.push(DrawItem {
+                anchor: anchor.clone(),
+                command: DrawCommand::Path(PaintedPath {
+                    path: Path {
+                        rule: FillRule::NonZero,
+                        elements: vec![
+                            PathElement::Move(Point { x: x0, y }),
+                            PathElement::Line(Point { x: x1, y }),
+                        ],
+                    },
+                    fill: None,
+                    stroke: Some(Stroke {
+                        paint: dec.color,
+                        width: (dec.size_pt * 0.06).max(0.6),
+                    }),
+                }),
+            });
         }
     }
     page.placements.push(Placement {

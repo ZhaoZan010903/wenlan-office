@@ -105,7 +105,7 @@ impl Program<M> for Paper<'_> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let pdf = self.pdf;
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.ui.color(T::CodeGutter));
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.ui.color(T::Canvas));
         for page in pdf.layout.visible() {
             let Some(p) = pdf.layout.pages.get(page) else {
                 continue;

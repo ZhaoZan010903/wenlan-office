@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use wenlan_app::pdf_view::PdfTab;
+use wenlan_doc::markdown::InsertBlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -19,6 +21,11 @@ enum Screen {
     Settings,
     Backups,
     Theme,
+    Insert,
+    Language,
+    PdfNotes,
+    PdfPages,
+    Office,
     Menu,
     Close,
 }
@@ -47,6 +54,11 @@ impl Screen {
             "settings" => Ok(Self::Settings),
             "backups" => Ok(Self::Backups),
             "theme" => Ok(Self::Theme),
+            "insert" => Ok(Self::Insert),
+            "language" => Ok(Self::Language),
+            "pdf-notes" => Ok(Self::PdfNotes),
+            "pdf-pages" => Ok(Self::PdfPages),
+            "office" => Ok(Self::Office),
             "menu" => Ok(Self::Menu),
             "close" => Ok(Self::Close),
             _ => bail!("未知验收视图 {name}"),
@@ -63,6 +75,11 @@ impl Screen {
             Self::Settings => "06-settings",
             Self::Backups => "07-backups",
             Self::Theme => "08-theme",
+            Self::Insert => "11-markdown-insert",
+            Self::Language => "12-code-language",
+            Self::PdfNotes => "13-pdf-annotate",
+            Self::PdfPages => "14-pdf-organize",
+            Self::Office => "15-office-preview",
             Self::Menu => "09-markdown-menu",
             Self::Close => "10-close",
         }
@@ -70,9 +87,15 @@ impl Screen {
     fn sample(self) -> Option<&'static str> {
         match self {
             Self::Home | Self::Files | Self::Library | Self::Settings | Self::Backups => None,
-            Self::Markdown | Self::Theme | Self::Menu | Self::Close => Some("项目交付手记.md"),
+            Self::Markdown
+            | Self::Theme
+            | Self::Insert
+            | Self::Language
+            | Self::Menu
+            | Self::Close => Some("项目交付手记.md"),
             Self::Txt => Some("发布验证记录.txt"),
-            Self::Pdf => Some("本地文档阅读报告.pdf"),
+            Self::Office => Some("项目交接说明.docx"),
+            Self::Pdf | Self::PdfNotes | Self::PdfPages => Some("本地文档阅读报告.pdf"),
         }
     }
 }
@@ -356,6 +379,24 @@ impl Shell {
                     }
                 }
             }
+            if cap.screens.contains(&Screen::Office) {
+                use wenlan_ooxml::docx::{Document, Element, paragraph};
+                let target = disk.join(Screen::Office.sample().context("缺少预览样例名称")?);
+                if !target.exists() {
+                    let mut doc = Document::new();
+                    doc.insert_block(paragraph("项目交接说明"))?;
+                    doc.insert_block(paragraph(
+                        "本文记录交付文件的位置、负责人，以及归档前需要核对的事项。",
+                    ))?;
+                    doc.insert_block(Element::word("p").with(
+                        Element::word("r").with(Element::word("br").with_attr("w:type", "page")),
+                    ))?;
+                    doc.insert_block(paragraph("归档清单"))?;
+                    let mut bytes = Vec::new();
+                    doc.write_new(&mut bytes)?;
+                    local.save_as(&target, bytes.as_slice())?;
+                }
+            }
             for kind in [Screen::Txt, Screen::Pdf, Screen::Markdown] {
                 let target = disk.join(kind.sample().context("缺少样例名称")?);
                 let file = if target.is_file() {
@@ -465,11 +506,18 @@ impl Shell {
             }
             (Body::Home, Screen::Backups) => self.nav == Nav::Backups && !self.backups.is_empty(),
             (Body::Home, Screen::Settings) => self.nav == Nav::Settings,
-            (Body::Writing(w), Screen::Markdown | Screen::Theme | Screen::Menu | Screen::Close) => {
-                w.is_markdown() && self.frame.is_some()
-            }
+            (
+                Body::Writing(w),
+                Screen::Markdown
+                | Screen::Theme
+                | Screen::Insert
+                | Screen::Language
+                | Screen::Menu
+                | Screen::Close,
+            ) => w.is_markdown() && self.frame.is_some(),
+            (Body::Office(p), Screen::Office) => p.page_count() > 0,
             (Body::Writing(w), Screen::Txt) => !w.is_markdown() && self.frame.is_some(),
-            (Body::Pdf(p), Screen::Pdf) => p.loaded(),
+            (Body::Pdf(p), Screen::Pdf | Screen::PdfNotes | Screen::PdfPages) => p.loaded(),
             _ => false,
         };
         if !ready {
@@ -494,6 +542,25 @@ impl Shell {
             }
             let action = match screen {
                 Screen::Theme => self.action(Act::EditorTab(2))?,
+                Screen::Insert => self.action(Act::EditorTab(1))?,
+                Screen::Language => {
+                    if let Some(w) = self.writer() {
+                        w.jump_source_byte(0)?;
+                        for _ in 0..2 {
+                            w.update(WritingMsg::InsertBlock(InsertBlock::Code))?;
+                        }
+                        w.update(WritingMsg::LanguagePicker)?;
+                        w.scroll(-100);
+                    }
+                    self.reframe()?;
+                    self.action(Act::EditorTab(1))?
+                }
+                Screen::PdfNotes => {
+                    self.dispatch(Msg::Pdf(self.active, PdfMessage::Tab(PdfTab::Annotate)))?
+                }
+                Screen::PdfPages => {
+                    self.dispatch(Msg::Pdf(self.active, PdfMessage::Tab(PdfTab::Organize)))?
+                }
                 Screen::Menu => {
                     let _ = self.action(Act::EditorTab(0))?;
                     self.mouse = Some(Point::new(self.width * 0.42, self.height * 0.31));

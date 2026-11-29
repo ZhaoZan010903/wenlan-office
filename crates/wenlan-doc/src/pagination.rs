@@ -10,7 +10,7 @@ use std::{
     io,
 };
 use wenlan_model::{
-    drawing::{ColorToken, DisplayList, Paint},
+    drawing::{ColorToken, DisplayList, Paint, Rgba},
     id::{BlockId, DocumentId},
 };
 
@@ -71,9 +71,30 @@ pub enum Field {
     PageRef(String),
     Toc,
 }
+/// Per-run inline visual styling inside a Word paragraph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RunStyle {
+    pub family: Option<String>,
+    pub size_half_points: Option<u16>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Option<Rgba>,
+    pub highlight: Option<Rgba>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParagraphAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Span {
     Text(String),
+    Styled { text: String, style: RunStyle },
     Inserted(String),
     Deleted(String),
     Field(Field),
@@ -249,6 +270,10 @@ pub struct Paragraph {
     pub bookmark: Option<String>,
     pub heading: Option<u8>,
     pub floats: Vec<FloatingBox>,
+    pub alignment: ParagraphAlignment,
+    pub list_marker: Option<String>,
+    pub indent_left: i64,
+    pub first_line_indent: i64,
 }
 impl Paragraph {
     pub fn new(id: BlockId, text: impl Into<String>) -> Self {
@@ -269,6 +294,10 @@ impl Paragraph {
             bookmark: None,
             heading: None,
             floats: vec![],
+            alignment: ParagraphAlignment::Left,
+            list_marker: None,
+            indent_left: 0,
+            first_line_indent: 0,
         }
     }
 }
@@ -278,10 +307,45 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
     pub header_rows: usize,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One logical cell in a `RichTable`, supporting `col_span`, `row_span`, shading, and borders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichCell {
+    pub text: String,
+    pub col_span: usize,
+    pub row_span: usize,
+    pub covered: bool,
+    pub fill: Option<Paint>,
+    pub border: Option<(Paint, i64)>,
+    pub bold: bool,
+    pub alignment: ParagraphAlignment,
+}
+impl Default for RichCell {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            col_span: 1,
+            row_span: 1,
+            covered: false,
+            fill: None,
+            border: None,
+            bold: false,
+            alignment: ParagraphAlignment::Left,
+        }
+    }
+}
+/// Table block supporting custom column widths (EMU), merged cells, shading, and borders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichTable {
+    pub id: BlockId,
+    pub column_widths: Vec<i64>,
+    pub rows: Vec<Vec<RichCell>>,
+    pub header_rows: usize,
+}
+#[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Paragraph(Paragraph),
     Table(Table),
+    RichTable(RichTable),
     Math {
         id: BlockId,
         omath: String,
@@ -295,6 +359,7 @@ impl Block {
         match self {
             Self::Paragraph(p) => Some(p.id),
             Self::Table(t) => Some(t.id),
+            Self::RichTable(t) => Some(t.id),
             Self::Math { id, .. } => Some(*id),
             _ => None,
         }
@@ -344,6 +409,8 @@ impl WordDocument {
                             || p.line_grid.is_some_and(|v| !(1..=LIMIT).contains(&v))
                             || matches!(p.leading,Leading::Exact(v) if !(1..=LIMIT).contains(&v))
                             || matches!(p.leading, Leading::Multiple(0))
+                            || !(-LIMIT..=LIMIT).contains(&p.indent_left)
+                            || !(-LIMIT..=LIMIT).contains(&p.first_line_indent)
                         {
                             return Err(bad("invalid paragraph dimensions"));
                         }
@@ -351,10 +418,16 @@ impl WordDocument {
                             return Err(bad("duplicate bookmark"));
                         }
                         for span in &p.spans {
-                            if let Span::Note(id) = span {
-                                if !self.notes.contains_key(id) || !note_refs.insert(id) {
-                                    return Err(bad("invalid or repeated note reference"));
+                            match span {
+                                Span::Note(id) => {
+                                    if !self.notes.contains_key(id) || !note_refs.insert(id) {
+                                        return Err(bad("invalid or repeated note reference"));
+                                    }
                                 }
+                                Span::Styled { style, .. } if style.size_half_points == Some(0) => {
+                                    return Err(bad("invalid styled run size"));
+                                }
+                                _ => {}
                             }
                         }
                         for f in &p.floats {
@@ -376,6 +449,20 @@ impl WordDocument {
                             || t.header_rows > t.rows.len()
                         {
                             return Err(bad("invalid table grid"));
+                        }
+                    }
+                    Block::RichTable(t) => {
+                        if t.rows.is_empty()
+                            || t.column_widths.len() > 256
+                            || t.column_widths.iter().any(|&w| !(1..=LIMIT).contains(&w))
+                            || t.header_rows > t.rows.len()
+                            || t.rows.iter().any(|r| {
+                                r.is_empty()
+                                    || r.len() > 256
+                                    || r.iter().any(|c| c.col_span == 0 || c.row_span == 0)
+                            })
+                        {
+                            return Err(bad("invalid rich table grid"));
                         }
                     }
                     Block::Math {
@@ -419,4 +506,131 @@ pub struct LaidPage {
     pub section: usize,
     pub display: DisplayList,
     pub placements: Vec<Placement>,
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use wenlan_model::drawing::DrawCommand;
+
+    #[test]
+    fn paginates_mixed_styled_runs_list_markers_alignment_and_merged_rich_tables() -> io::Result<()>
+    {
+        let mut p1 = Paragraph::new(BlockId::from_u128(1).unwrap(), "");
+        p1.alignment = ParagraphAlignment::Center;
+        p1.spans = vec![
+            Span::Text("普通正文 ".into()),
+            Span::Styled {
+                text: "加粗标红高亮".into(),
+                style: RunStyle {
+                    bold: true,
+                    underline: true,
+                    strike: true,
+                    color: Some(Rgba {
+                        r: 200,
+                        g: 62,
+                        b: 55,
+                        a: 255,
+                    }),
+                    highlight: Some(Rgba {
+                        r: 254,
+                        g: 240,
+                        b: 138,
+                        a: 255,
+                    }),
+                    size_half_points: Some(28),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let mut p2 = Paragraph::new(BlockId::from_u128(2).unwrap(), "第一条列表项");
+        p2.indent_left = pt(24);
+        p2.list_marker = Some("一、".into());
+
+        let rich_tbl = RichTable {
+            id: BlockId::from_u128(3).unwrap(),
+            column_widths: vec![pt(100), pt(150), pt(150)],
+            header_rows: 1,
+            rows: vec![
+                vec![
+                    RichCell {
+                        text: "分类".into(),
+                        row_span: 2,
+                        fill: Some(Paint::Theme(ColorToken::SurfaceMuted)),
+                        bold: true,
+                        alignment: ParagraphAlignment::Center,
+                        ..Default::default()
+                    },
+                    RichCell {
+                        text: "合并表头".into(),
+                        col_span: 2,
+                        fill: Some(Paint::Theme(ColorToken::SurfaceMuted)),
+                        bold: true,
+                        alignment: ParagraphAlignment::Center,
+                        ..Default::default()
+                    },
+                ],
+                vec![
+                    RichCell {
+                        covered: true,
+                        fill: Some(Paint::Theme(ColorToken::SurfaceMuted)),
+                        ..Default::default()
+                    },
+                    RichCell {
+                        text: "Q1".into(),
+                        ..Default::default()
+                    },
+                    RichCell {
+                        text: "Q2".into(),
+                        ..Default::default()
+                    },
+                ],
+            ],
+        };
+
+        let doc = WordDocument {
+            id: DocumentId::from_u128(99).unwrap(),
+            revision: 1,
+            sections: vec![Section {
+                start: SectionBreak::NextPage,
+                page: PageSpec::default(),
+                blocks: vec![
+                    Block::Paragraph(p1),
+                    Block::Paragraph(p2),
+                    Block::RichTable(rich_tbl),
+                ],
+            }],
+            notes: BTreeMap::new(),
+            view: View::Final,
+        };
+        let mut paginator = Paginator::default();
+        let res = paginator.paginate(std::sync::Arc::new(doc))?;
+        assert_eq!(res.pages.len(), 1);
+        let page = &res.pages[0];
+
+        // Verify per-run color was preserved on authored glyph runs and highlight/underline paths emitted
+        let has_red_glyph = page.display.items.iter().any(|item| {
+            matches!(
+                &item.command,
+                DrawCommand::Glyphs(run)
+                    if run.paint == Paint::Authored(Rgba { r: 200, g: 62, b: 55, a: 255 })
+            )
+        });
+        assert!(has_red_glyph, "expected authored red glyph run");
+        let has_highlight = page.display.items.iter().any(|item| {
+            matches!(
+                &item.command,
+                DrawCommand::Path(path)
+                    if path.fill == Some(Paint::Authored(Rgba { r: 254, g: 240, b: 138, a: 255 }))
+            )
+        });
+        assert!(has_highlight, "expected highlight background path");
+
+        // Verify list marker and centered paragraph & merged table cells placed
+        assert!(page.placements.iter().any(|p| p.text == "一、"));
+        assert!(page.placements.iter().any(|p| p.text == "合并表头"));
+        assert!(page.placements.iter().any(|p| p.text == "Q2"));
+        Ok(())
+    }
 }

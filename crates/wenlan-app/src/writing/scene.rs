@@ -588,10 +588,10 @@ impl Writing {
                         let marker = scene.list.items.len();
                         let begin = y;
                         let raw = doc.view.mode == Mode::Source;
-                        let show_delimiters = raw;
+                        let empty_code_line = code && !raw && b.body.is_empty();
                         let mut start = b.lines.start.max(first);
                         let mut end = b.lines.end;
-                        if code && !show_delimiters {
+                        if code && !raw {
                             start = start.max(doc.line_at(b.body.start));
                             end = match b
                                 .body
@@ -600,6 +600,7 @@ impl Writing {
                                 .filter(|last| *last >= b.body.start)
                             {
                                 Some(last) => doc.line_at(last).saturating_add(1),
+                                None if start == doc.line_at(b.body.start) => start + 1,
                                 None => start,
                             };
                         }
@@ -616,7 +617,11 @@ impl Writing {
                             let Some(source_line) = doc.line_range(line) else {
                                 break;
                             };
-                            let mut r = source_line.clone();
+                            let mut r = if empty_code_line {
+                                b.body.clone()
+                            } else {
+                                source_line.clone()
+                            };
                             let horizontal_skip = if !doc.view.soft_wrap && self.left > 0 {
                                 doc.source()[r.clone()]
                                     .char_indices()
@@ -715,7 +720,9 @@ impl Writing {
                                 &style,
                             )?;
 
-                            let number = if raw && code {
+                            let number = if empty_code_line {
+                                Some(1)
+                            } else if raw && code {
                                 Some(line + 1)
                             } else if code
                                 && source_line.start >= b.body.start
@@ -903,11 +910,12 @@ impl Writing {
                             )?;
                             right -= 4.;
                         }
-                        y += 30.;
-                        self.fence_regions.push((
-                            box_at(x - 4., fence_top - 3., content + 8., y - fence_top),
-                            i,
-                        ));
+                        let top = fence_top - 3.;
+                        let bottom = footer + 24.;
+                        self.fence_regions
+                            .push((box_at(x - 4., top, content + 8., bottom - top), i));
+                        // The following code surface starts three pixels above its text origin.
+                        y = bottom + 8. + 3.;
                         let copied = self.copied_fence.is_some_and(|(index, time)| {
                             index == i && time.elapsed().as_millis() < 1350
                         });
@@ -1103,6 +1111,22 @@ impl Writing {
         self.caret_visible = draw_caret;
         if draw_caret && !self.caret_blink {
             scene.list.items.push(fill(self.caret, T::Focus));
+        }
+        if self.is_markdown() {
+            // Keep the paper and its surround fixed while the typewriter scrolls the text.
+            let inset = markdown_inset(w - if self.wide { 180. } else { 0. });
+            let margin = (inset - 28.).max(0.);
+            if margin > 0. {
+                scene.list.items.splice(
+                    1..1,
+                    [
+                        fill(box_at(0., 0., margin, h), T::Canvas),
+                        fill(box_at(margin, 0., 1., h), T::Border),
+                        fill(box_at(w - margin - 1., 0., 1., h), T::Border),
+                        fill(box_at(w - margin, 0., margin, h), T::Canvas),
+                    ],
+                );
+            }
         }
         scene.add_frame_fonts(&sh);
         self.shaper = Some(sh);

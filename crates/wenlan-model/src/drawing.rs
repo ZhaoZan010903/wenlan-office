@@ -7,7 +7,7 @@ use crate::sheet::{ColId, RowId};
 use crate::{ModelError, Validate};
 use std::io::{self, Write};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -67,11 +67,11 @@ macro_rules! palette {
 }
 
 palette! {
-    AppShell = 0 => 0xf8fafcff, Sidebar = 1 => 0xf8fafcff, Toolbar = 2 => 0xf8fafcff,
+    AppShell = 0 => 0xeef2f6ff, Sidebar = 1 => 0xf4f6f9ff, Toolbar = 2 => 0xf4f6f9ff,
     Paper = 3 => 0xffffffff, Card = 4 => 0xffffffff, Popover = 5 => 0xffffffff,
-    Border = 6 => 0xe5e7ebff, Shadow = 7 => 0x0f172a14, Hover = 8 => 0xf1f5f9ff,
-    Selected = 9 => 0xeff6ffff, StrongBorder = 10 => 0xd1d5dbff, InputBorder = 11 => 0xd1d5dbff,
-    Text = 12 => 0x0f172aff, SecondaryText = 13 => 0x64748bff, ImportantText = 14 => 0x475569ff,
+    Border = 6 => 0xcbd5e1ff, Shadow = 7 => 0x0f172a14, Hover = 8 => 0xf1f5f9ff,
+    Selected = 9 => 0xeff6ffff, StrongBorder = 10 => 0xa8b6c8ff, InputBorder = 11 => 0xa8b6c8ff,
+    Text = 12 => 0x0f172aff, SecondaryText = 13 => 0x475569ff, ImportantText = 14 => 0x0f172aff,
     Primary = 15 => 0x1e40afff, Action = 16 => 0x1e40afff, Link = 17 => 0x1e40afff,
     Focus = 18 => 0x1e40afff, Interaction = 19 => 0x3b82f6ff, Success = 20 => 0x10b981ff,
     Warning = 21 => 0xf59e0bff, Danger = 22 => 0xdc2626ff,
@@ -82,8 +82,8 @@ palette! {
     OnPrimary = 34 => 0xffffffff, OnInteraction = 35 => 0x0f172aff,
     OnSuccess = 36 => 0x0f172aff, OnWarning = 37 => 0x0f172aff, OnDanger = 38 => 0xffffffff,
     Active = 39 => 0x1e40afff,
-    CodeSurface = 40 => 0xf6f8faff,
-    CodeGutter = 41 => 0xeef2f6ff,
+    CodeSurface = 40 => 0xf3f6faff,
+    CodeGutter = 41 => 0xe8edf3ff,
     SyntaxKeyword = 42 => 0xcf222eff,
     SyntaxFunction = 43 => 0x8250dfff,
     SyntaxType = 44 => 0x0a6c74ff,
@@ -99,6 +99,7 @@ palette! {
     FileTxtHover = 54 => 0x333b44ff,
     FilePdfHover = 55 => 0x7d1e1fff,
     BrandInk = 56 => 0x1e252bff,
+    Canvas = 57 => 0xe4e9f0ff, SurfaceMuted = 58 => 0xe8edf3ff,
 }
 
 /// Paper and syntax appearance within a manuscript.
@@ -130,6 +131,8 @@ impl ManuscriptTheme {
             Self::Night => &[
                 (Paper, 0x101722ff),
                 (AppShell, 0x182231ff),
+                (Canvas, 0x0d131cff),
+                (SurfaceMuted, 0x212b38ff),
                 (Card, 0x212b38ff),
                 (Text, 0xe6edf3ff),
                 (ImportantText, 0xb6c5d4ff),
@@ -215,7 +218,7 @@ impl Wire for Theme {
 
     fn read_from(r: &mut Decoder<'_>) -> io::Result<Self> {
         let count = usize::from(u16::read_from(r)?);
-        if count != 40 && count != ColorToken::ALL.len() {
+        if count != 40 && count != 57 && count != ColorToken::ALL.len() {
             return Err(invalid("incomplete theme role table"));
         }
         let mut colors = Self::corporate_clean_light().colors;
@@ -839,16 +842,21 @@ mod tests {
         use ColorToken::*;
         let theme = Theme::corporate_clean_light();
         let groups: &[(u32, &[ColorToken])] = &[
-            (0xf8fafcff, &[AppShell, Sidebar, Toolbar]),
+            (0xeef2f6ff, &[AppShell]),
+            (0xf4f6f9ff, &[Sidebar, Toolbar]),
+            (0xe4e9f0ff, &[Canvas]),
+            (0xe8edf3ff, &[SurfaceMuted, CodeGutter]),
             (0xffffffff, &[Paper, Card, Popover, OnPrimary, OnDanger]),
             (0x0f172a14, &[Shadow]),
-            (0xe5e7ebff, &[Border]),
+            (0xcbd5e1ff, &[Border]),
             (0xf1f5f9ff, &[Hover]),
             (0xeff6ffff, &[Selected]),
-            (0xd1d5dbff, &[StrongBorder, InputBorder]),
-            (0x0f172aff, &[Text, OnInteraction, OnSuccess, OnWarning]),
-            (0x64748bff, &[SecondaryText]),
-            (0x475569ff, &[ImportantText]),
+            (0xa8b6c8ff, &[StrongBorder, InputBorder]),
+            (
+                0x0f172aff,
+                &[Text, ImportantText, OnInteraction, OnSuccess, OnWarning],
+            ),
+            (0x475569ff, &[SecondaryText]),
             (0x49535eff, &[FileTxt]),
             (0x1e40afff, &[Primary, Action, Link, Focus, Active]),
             (0x3b82f6ff, &[Interaction]),
@@ -863,8 +871,7 @@ mod tests {
             (0xb7472aff, &[WorkspaceDeck]),
             (0x9e2a2bff, &[FilePdf]),
             (0x593e8aff, &[FileMarkdown]),
-            (0xf6f8faff, &[CodeSurface]),
-            (0xeef2f6ff, &[CodeGutter]),
+            (0xf3f6faff, &[CodeSurface]),
             (0xcf222eff, &[SyntaxKeyword]),
             (0x8250dfff, &[SyntaxFunction]),
             (0x0a6c74ff, &[SyntaxType]),
@@ -893,8 +900,17 @@ mod tests {
         assert_eq!(seen.len(), ColorToken::ALL.len());
         theme.validate().unwrap();
         let ratio = |fg, bg| theme.color(fg).contrast_ratio(theme.color(bg)).unwrap();
-        for background in [Hover, Selected] {
-            assert!(ratio(SecondaryText, background) < 4.5);
+        for background in [
+            Hover,
+            Selected,
+            AppShell,
+            Toolbar,
+            Sidebar,
+            Paper,
+            Canvas,
+            SurfaceMuted,
+        ] {
+            assert!(ratio(SecondaryText, background) >= 4.5);
             assert!(ratio(ImportantText, background) >= 4.5);
         }
         assert!(
@@ -911,6 +927,50 @@ mod tests {
             }
         });
         assert!(inaccessible.is_err());
+    }
+
+    #[test]
+    fn old_role_tables_keep_their_saved_colors_and_gain_the_new_surfaces() -> io::Result<()> {
+        struct HistoricalTable(u16);
+        impl Wire for HistoricalTable {
+            fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+                let theme = Theme::corporate_clean_light();
+                self.0.write_to(w)?;
+                for &role in &ColorToken::ALL[..usize::from(self.0)] {
+                    role.write_to(w)?;
+                    let value = if role == ColorToken::AppShell {
+                        Rgba::rgb(248, 250, 252)
+                    } else {
+                        theme.color(role)
+                    };
+                    value.write_to(w)?;
+                }
+                Ok(())
+            }
+            fn read_from(_: &mut Decoder<'_>) -> io::Result<Self> {
+                Err(invalid("write-only historical theme fixture"))
+            }
+        }
+        for count in [40, 57] {
+            let mut record = Vec::new();
+            crate::codec::encode_wire(
+                &HistoricalTable(count),
+                <Theme as crate::ModelValue>::KIND,
+                &mut record,
+            )?;
+            let decoded = decode::<Theme>(&record[..])?;
+            assert_eq!(
+                decoded.color(ColorToken::AppShell),
+                Rgba::rgb(248, 250, 252)
+            );
+            for role in [ColorToken::Canvas, ColorToken::SurfaceMuted] {
+                assert_eq!(
+                    decoded.color(role),
+                    Theme::corporate_clean_light().color(role)
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -14,9 +14,15 @@ use std::{
 use tempfile::NamedTempFile;
 use wenlan_model::files::FileFormat;
 use zip::ZipArchive;
+mod legacy;
 mod process;
 #[cfg(test)]
 mod tests;
+
+pub use legacy::{
+    DetectedLegacy, FallbackDocument, extract_fallback_document, parse_rtf_paragraphs,
+    sniff_legacy_file,
+};
 
 const PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item></oor:items>"#;
@@ -43,14 +49,48 @@ impl Converter {
             return Self::new(value);
         }
         let exe = env::current_exe()?;
-        let mut paths = vec![
-            exe.parent()
-                .context("missing executable directory")?
-                .join("LibreOffice/program/soffice.com"),
-        ];
+        let mut paths = Vec::new();
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("LibreOffice/program/soffice.com"));
+            paths.push(dir.join("LibreOffice/program/soffice.exe"));
+        }
         for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(p) = env::var_os(var) {
-                paths.push(PathBuf::from(p).join("LibreOffice/program/soffice.com"));
+                let base = PathBuf::from(p);
+                paths.push(base.join("LibreOffice/program/soffice.com"));
+                paths.push(base.join("LibreOffice/program/soffice.exe"));
+                if let Ok(entries) = fs::read_dir(&base) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with("libreoffice")
+                        {
+                            let p = entry.path().join("program");
+                            paths.push(p.join("soffice.com"));
+                            paths.push(p.join("soffice.exe"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("Programs/LibreOffice/program");
+            paths.push(base.join("soffice.com"));
+            paths.push(base.join("soffice.exe"));
+        }
+        if let Some(home) = env::var_os("USERPROFILE") {
+            let base =
+                PathBuf::from(home).join("scoop/apps/libreoffice/current/LibreOffice/program");
+            paths.push(base.join("soffice.com"));
+            paths.push(base.join("soffice.exe"));
+        }
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                for bin in ["soffice.com", "soffice.exe", "soffice"] {
+                    paths.push(dir.join(bin));
+                }
             }
         }
         paths.extend(
@@ -109,9 +149,48 @@ impl Converter {
         let profile = root.join("profile");
         fs::create_dir_all(profile.join("user"))?;
         fs::write(profile.join("user/registrymodifications.xcu"), PROFILE)?;
-        let input = root.join(format!("document.{}", from.extension()));
+        let mut input = root.join(format!("document.{}", from.extension()));
         io::copy(&mut source, &mut File::create_new(&input)?)?;
-        validate_format(&input, from)?;
+        // Real-world `.doc` / `.xls` / `.ppt` files are often RTF, HTML, Office 2003 XML,
+        // or renamed modern OOXML. Detect the true container before invoking LibreOffice.
+        let effective_ext = match from {
+            FileFormat::Doc | FileFormat::Xls | FileFormat::Ppt => {
+                match sniff_legacy_file(&input)? {
+                    DetectedLegacy::EncryptedContainer => {
+                        bail!("file is password-protected and cannot be converted automatically");
+                    }
+                    DetectedLegacy::ModernOoxml(actual) if actual == to => {
+                        validate_format(&input, actual).context("invalid renamed OOXML file")?;
+                        let mut copy = NamedTempFile::new()?;
+                        io::copy(&mut File::open(&input)?, copy.as_file_mut())?;
+                        copy.as_file_mut().flush()?;
+                        copy.as_file_mut().rewind()?;
+                        return Ok(copy);
+                    }
+                    DetectedLegacy::Rtf if from == FileFormat::Doc => Some("rtf"),
+                    DetectedLegacy::WordXml if from == FileFormat::Doc => Some("xml"),
+                    DetectedLegacy::ExcelXml if from == FileFormat::Xls => Some("xml"),
+                    DetectedLegacy::HtmlDocument
+                        if matches!(from, FileFormat::Doc | FileFormat::Xls) =>
+                    {
+                        Some("html")
+                    }
+                    _ => {
+                        validate_format(&input, from)?;
+                        None
+                    }
+                }
+            }
+            _ => {
+                validate_format(&input, from)?;
+                None
+            }
+        };
+        if let Some(ext) = effective_ext {
+            let renamed = root.join(format!("document.{ext}"));
+            fs::rename(&input, &renamed)?;
+            input = renamed;
+        }
         if to == FileFormat::Xls {
             check_xls_bounds(&input)?;
         }
@@ -164,6 +243,17 @@ fn filter(f: FileFormat) -> Result<&'static str> {
 
 pub fn has_vba(path: &Path, format: FileFormat) -> Result<bool> {
     if !matches!(format, FileFormat::Doc | FileFormat::Xls | FileFormat::Ppt) {
+        return Ok(false);
+    }
+    if matches!(
+        sniff_legacy_file(path)?,
+        DetectedLegacy::Rtf
+            | DetectedLegacy::WordXml
+            | DetectedLegacy::ExcelXml
+            | DetectedLegacy::HtmlDocument
+            | DetectedLegacy::ModernOoxml(_)
+            | DetectedLegacy::OpenDocument(_)
+    ) {
         return Ok(false);
     }
     let mut file = cfb::open(path)?;
@@ -280,35 +370,85 @@ fn validate_format(path: &Path, format: FileFormat) -> Result<()> {
                     "unexpected ODF mimetype"
                 );
             } else {
-                let expected = match format {
-                    Docx => "wordprocessingml.document",
-                    Xlsx => "spreadsheetml.sheet",
-                    _ => "presentationml.presentation",
+                let allowed_types: &[&str] = match format {
+                    Docx => &[
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                        "application/vnd.ms-word.document.macroenabled.main+xml",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                    ],
+                    Xlsx => &[
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                        "application/vnd.ms-excel.sheet.macroenabled.main+xml",
+                    ],
+                    _ => &[
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+                        "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml",
+                    ],
                 };
-                let content_type =
-                    format!("application/vnd.openxmlformats-officedocument.{expected}.main+xml");
-                let mut found = false;
+                let mut found_part: Option<String> = None;
                 walk_xml(
                     BufReader::new(arch.by_name("[Content_Types].xml")?),
                     "Types",
                     |e| {
                         if e.local_name().as_ref() == "Override" {
-                            let mut part = false;
-                            let mut ty = false;
+                            let mut part_name: Option<String> = None;
+                            let mut ty_match = false;
                             for a in e.attributes() {
                                 let a = a?;
                                 match a.key.as_ref() {
-                                    "PartName" => part = a.value.strip_prefix("/") == Some(main),
-                                    "ContentType" => ty = a.value.as_ref() == content_type,
+                                    "PartName" => {
+                                        part_name = Some(
+                                            a.value.as_ref().trim_start_matches('/').to_owned(),
+                                        );
+                                    }
+                                    "ContentType" => {
+                                        let v = a.value.as_ref();
+                                        ty_match =
+                                            allowed_types.iter().any(|t| v.eq_ignore_ascii_case(t));
+                                    }
                                     _ => {}
                                 }
                             }
-                            found |= part && ty;
+                            if ty_match {
+                                if let Some(p) = part_name {
+                                    if p.eq_ignore_ascii_case(main) || found_part.is_none() {
+                                        found_part = Some(p);
+                                    }
+                                }
+                            }
                         }
                         Ok(())
                     },
                 )?;
-                ensure!(found, "wrong OOXML main part or content type");
+                let resolved_main = found_part
+                    .filter(|p| {
+                        p.eq_ignore_ascii_case(main)
+                            || matches!(
+                                format,
+                                Docx if p.to_ascii_lowercase().starts_with("word/")
+                            )
+                            || matches!(
+                                format,
+                                Xlsx if p.to_ascii_lowercase().starts_with("xl/")
+                            )
+                            || matches!(
+                                format,
+                                Pptx if p.to_ascii_lowercase().starts_with("ppt/")
+                            )
+                    })
+                    .context("wrong OOXML main part or content type")?;
+                let actual_entry = (0..arch.len())
+                    .find_map(|i| {
+                        let name = arch.by_index(i).ok()?.name().to_owned();
+                        name.eq_ignore_ascii_case(&resolved_main).then_some(name)
+                    })
+                    .context("missing OOXML main part")?;
+                walk_xml(
+                    BufReader::new(arch.by_name(&actual_entry)?),
+                    root_name,
+                    |_| Ok(()),
+                )?;
+                return Ok(());
             }
             walk_xml(BufReader::new(arch.by_name(main)?), root_name, |_| Ok(()))?;
         }

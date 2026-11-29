@@ -439,8 +439,15 @@ pub struct ResolvedStyle {
     pub size: Option<HalfPoints>,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
     pub alignment: Option<String>,
     pub color: Option<String>,
+    pub highlight: Option<String>,
+    pub indent_left: Option<Twips>,
+    pub first_line_indent: Option<Twips>,
+    pub list_num_id: Option<i64>,
+    pub list_ilvl: Option<u8>,
 }
 impl ResolvedStyle {
     fn merge(&mut self, pr: &Element, style: bool) -> io::Result<()> {
@@ -455,21 +462,476 @@ impl ResolvedStyle {
                 }
             }
         }
-        for (slot, k) in [(&mut self.bold, "b"), (&mut self.italic, "i")] {
+        for (slot, k) in [
+            (&mut self.bold, "b"),
+            (&mut self.italic, "i"),
+            (&mut self.strike, "strike"),
+        ] {
             if let Some(n) = pr.child("w", k) {
                 let v = on(n.attr("w:val"));
                 if style { *slot ^= v } else { *slot = v }
             }
+        }
+        if let Some(n) = pr.child("w", "dstrike") {
+            let v = on(n.attr("w:val"));
+            if style {
+                self.strike ^= v;
+            } else if v {
+                self.strike = true;
+            }
+        }
+        if let Some(u) = pr.child("w", "u") {
+            self.underline = !matches!(u.attr("w:val"), Some("none" | "0" | "false"));
         }
         if let Some(n) = pr.child("w", "sz") {
             self.size = number(n.attr("w:val"))?.map(HalfPoints)
         }
         for (slot, k) in [(&mut self.color, "color"), (&mut self.alignment, "jc")] {
             if let Some(v) = pr.child("w", k).and_then(|e| e.attr("w:val")) {
-                *slot = Some(v.into())
+                if !v.eq_ignore_ascii_case("auto") {
+                    *slot = Some(v.into())
+                }
+            }
+        }
+        if let Some(v) = pr.child("w", "highlight").and_then(|e| e.attr("w:val")) {
+            if !v.eq_ignore_ascii_case("none") {
+                self.highlight = Some(v.into());
+            } else {
+                self.highlight = None;
+            }
+        } else if let Some(v) = pr.child("w", "shd").and_then(|e| e.attr("w:fill")) {
+            if !v.eq_ignore_ascii_case("auto") && !v.eq_ignore_ascii_case("clear") && !v.is_empty()
+            {
+                self.highlight = Some(v.into());
+            }
+        }
+        if let Some(ind) = pr.child("w", "ind") {
+            if let Some(left) = measure(Some(ind), "w:left")?.or(measure(Some(ind), "w:start")?) {
+                self.indent_left = Some(left);
+            }
+            if let Some(first) = measure(Some(ind), "w:firstLine")? {
+                self.first_line_indent = Some(first);
+            } else if let Some(hanging) = measure(Some(ind), "w:hanging")? {
+                self.first_line_indent = Some(Twips(-hanging.0));
+            }
+        }
+        if let Some(num_pr) = pr.child("w", "numPr") {
+            if let Some(id) = number(num_pr.child("w", "numId").and_then(|e| e.attr("w:val")))? {
+                self.list_num_id = (id > 0).then_some(id);
+            }
+            if let Some(lvl) = number(num_pr.child("w", "ilvl").and_then(|e| e.attr("w:val")))? {
+                self.list_ilvl = u8::try_from(lvl.clamp(0, 8)).ok();
             }
         }
         Ok(())
+    }
+}
+
+/// One resolved text run inside a Word paragraph with its own style.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StyledRunData {
+    pub text: String,
+    pub style: ResolvedStyle,
+}
+
+/// Vertical merge state for a Word table cell (`w:vMerge`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VerticalMerge {
+    #[default]
+    None,
+    Restart,
+    Continue,
+}
+
+/// Resolved cell border presence / color.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CellBorders {
+    pub top: Option<String>,
+    pub right: Option<String>,
+    pub bottom: Option<String>,
+    pub left: Option<String>,
+}
+
+/// Rich parsed Word table cell preserving spans, shading, borders, and per-run text.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedCell {
+    pub text: String,
+    pub runs: Vec<StyledRunData>,
+    pub col_span: usize,
+    pub row_span: usize,
+    pub v_merge: VerticalMerge,
+    pub width: Option<Twips>,
+    pub fill: Option<String>,
+    pub borders: CellBorders,
+    pub bold: bool,
+    pub alignment: Option<String>,
+}
+
+/// Rich parsed Word table row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedRow {
+    pub is_header: bool,
+    pub cells: Vec<ParsedCell>,
+}
+
+/// Rich parsed Word table (`w:tbl`) preserving grid column widths, merged cells, and shading.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedTable {
+    pub grid_cols: Vec<Twips>,
+    pub rows: Vec<ParsedRow>,
+    pub header_rows: usize,
+}
+
+/// Tracks list counters across paragraphs per `(numId, ilvl)`.
+#[derive(Clone, Debug, Default)]
+pub struct ListTracker {
+    counters: BTreeMap<(i64, u8), u32>,
+}
+
+impl Document {
+    /// Resolve every text run inside a paragraph with its own individual `ResolvedStyle`.
+    pub fn resolved_runs(&self, p: &Element) -> io::Result<Vec<StyledRunData>> {
+        let mut out = Vec::new();
+        for child in p.elements() {
+            if child.is("w", "r") {
+                self.collect_run_data(p, child, &mut out)?;
+            } else if child.is("w", "hyperlink") || child.is("w", "ins") || child.is("w", "sdt") {
+                for r in child.descendants("w", "r") {
+                    self.collect_run_data(p, r, &mut out)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn collect_run_data(
+        &self,
+        p: &Element,
+        r: &Element,
+        out: &mut Vec<StyledRunData>,
+    ) -> io::Result<()> {
+        let mut text = String::new();
+        for n in r.elements() {
+            if n.is("w", "t") {
+                text.push_str(&n.text());
+            } else if n.is("w", "tab") {
+                text.push('\t');
+            } else if n.is("w", "br") && !matches!(n.attr("w:type"), Some("page" | "column")) {
+                text.push('\n');
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        let style = self.resolved_style(p, r)?;
+        if let Some(prev) = out.last_mut().filter(|prev| prev.style == style) {
+            prev.text.push_str(&text);
+        } else {
+            out.push(StyledRunData { text, style });
+        }
+        Ok(())
+    }
+
+    /// Resolve a Word list marker (`w:numPr`) using `word/numbering.xml` and update counters.
+    pub fn resolve_list_marker(
+        &self,
+        num_id: i64,
+        ilvl: u8,
+        tracker: &mut ListTracker,
+    ) -> Option<String> {
+        if num_id <= 0 {
+            return None;
+        }
+        let numbering = self.parts.values().find(|e| e.is("w", "numbering"));
+        let (num_fmt, lvl_text, start_at) = numbering
+            .and_then(|root| {
+                let num = root.children_named("w", "num").find(|n| {
+                    n.attr("w:numId").and_then(|v| v.parse::<i64>().ok()) == Some(num_id)
+                })?;
+                let abs_id = num.child("w", "abstractNumId")?.attr("w:val")?;
+                let abs = root
+                    .children_named("w", "abstractNum")
+                    .find(|a| a.attr("w:abstractNumId") == Some(abs_id))?;
+                let lvl = abs
+                    .children_named("w", "lvl")
+                    .find(|l| l.attr("w:ilvl").and_then(|v| v.parse::<u8>().ok()) == Some(ilvl))?;
+                let fmt = lvl
+                    .child("w", "numFmt")
+                    .and_then(|e| e.attr("w:val"))
+                    .unwrap_or("decimal")
+                    .to_owned();
+                let txt = lvl
+                    .child("w", "lvlText")
+                    .and_then(|e| e.attr("w:val"))
+                    .unwrap_or("%1.")
+                    .to_owned();
+                let start = lvl
+                    .child("w", "start")
+                    .and_then(|e| e.attr("w:val"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1);
+                Some((fmt, txt, start))
+            })
+            .unwrap_or_else(|| ("decimal".into(), "%1.".into(), 1));
+
+        // Reset deeper sub-levels when a higher level advances.
+        for deeper in (ilvl + 1)..=8 {
+            tracker.counters.remove(&(num_id, deeper));
+        }
+        let next = match tracker.counters.get(&(num_id, ilvl)) {
+            Some(&prev) => prev.saturating_add(1),
+            None => start_at,
+        };
+        tracker.counters.insert((num_id, ilvl), next);
+
+        if num_fmt.eq_ignore_ascii_case("bullet") {
+            let sym = if lvl_text.is_empty()
+                || lvl_text
+                    .chars()
+                    .all(|c| c.is_control() || c as u32 >= 0xF000)
+            {
+                match ilvl % 3 {
+                    0 => "•",
+                    1 => "◦",
+                    _ => "▪",
+                }
+            } else {
+                lvl_text.as_str()
+            };
+            return Some(sym.to_owned());
+        }
+        if num_fmt.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let mut rendered = lvl_text;
+        for level in 0..=8u8 {
+            let token = format!("%{}", level + 1);
+            if rendered.contains(&token) {
+                let val = tracker.counters.get(&(num_id, level)).copied().unwrap_or(1);
+                let fmt_val = format_list_value(&num_fmt, val);
+                rendered = rendered.replace(&token, &fmt_val);
+            }
+        }
+        Some(rendered)
+    }
+
+    /// Parse a Word `w:tbl` element into column widths, merged cells (`gridSpan`/`vMerge`),
+    /// shading, borders, and per-run styled cell content.
+    pub fn parse_table(&self, tbl: &Element) -> io::Result<ParsedTable> {
+        let grid_cols = tbl
+            .child("w", "tblGrid")
+            .into_iter()
+            .flat_map(|g| g.children_named("w", "gridCol"))
+            .filter_map(|col| measure(Some(col), "w:w").ok().flatten())
+            .collect::<Vec<_>>();
+
+        let mut rows = Vec::new();
+        for tr in tbl.children_named("w", "tr") {
+            let is_header = tr
+                .child("w", "trPr")
+                .and_then(|p| p.child("w", "tblHeader"))
+                .is_some_and(|e| on(e.attr("w:val")));
+            let mut cells = Vec::new();
+            for tc in tr.children_named("w", "tc") {
+                let tc_pr = tc.child("w", "tcPr");
+                let col_span = tc_pr
+                    .and_then(|p| p.child("w", "gridSpan"))
+                    .and_then(|g| g.attr("w:val"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 256);
+                let v_merge = match tc_pr.and_then(|p| p.child("w", "vMerge")) {
+                    None => VerticalMerge::None,
+                    Some(vm) => match vm.attr("w:val") {
+                        Some("restart") => VerticalMerge::Restart,
+                        _ => VerticalMerge::Continue,
+                    },
+                };
+                let width = tc_pr
+                    .and_then(|p| p.child("w", "tcW"))
+                    .filter(|w| w.attr("w:type").is_none_or(|t| t == "dxa"))
+                    .and_then(|w| measure(Some(w), "w:w").ok().flatten());
+                let fill = tc_pr
+                    .and_then(|p| p.child("w", "shd"))
+                    .and_then(|s| s.attr("w:fill"))
+                    .filter(|v| {
+                        !v.eq_ignore_ascii_case("auto")
+                            && !v.eq_ignore_ascii_case("clear")
+                            && !v.is_empty()
+                    })
+                    .map(str::to_owned);
+                let borders = parse_cell_borders(tc_pr.and_then(|p| p.child("w", "tcBorders")));
+                let mut runs = Vec::new();
+                let mut paras_text = Vec::new();
+                let mut alignment = None;
+                for p in tc.children_named("w", "p") {
+                    if alignment.is_none() {
+                        alignment = p
+                            .child("w", "pPr")
+                            .and_then(|pr| pr.child("w", "jc"))
+                            .and_then(|jc| jc.attr("w:val"))
+                            .map(str::to_owned);
+                    }
+                    let p_runs = self.resolved_runs(p)?;
+                    let line: String = p_runs.iter().map(|r| r.text.as_str()).collect();
+                    if !runs.is_empty() && !line.is_empty() {
+                        runs.push(StyledRunData {
+                            text: "\n".into(),
+                            style: ResolvedStyle::default(),
+                        });
+                    }
+                    runs.extend(p_runs);
+                    if !line.is_empty() {
+                        paras_text.push(line);
+                    }
+                }
+                let bold = !runs.is_empty() && runs.iter().all(|r| r.text == "\n" || r.style.bold);
+                cells.push(ParsedCell {
+                    text: paras_text.join("\n"),
+                    runs,
+                    col_span,
+                    row_span: 1,
+                    v_merge,
+                    width,
+                    fill,
+                    borders,
+                    bold,
+                    alignment,
+                });
+            }
+            rows.push(ParsedRow { is_header, cells });
+        }
+
+        // Compute `row_span` for every `VerticalMerge::Restart` cell across logical grid columns.
+        let mut active_restart: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for r_idx in 0..rows.len() {
+            let mut col = 0usize;
+            for c_idx in 0..rows[r_idx].cells.len() {
+                let span = rows[r_idx].cells[c_idx].col_span;
+                match rows[r_idx].cells[c_idx].v_merge {
+                    VerticalMerge::Restart => {
+                        for k in col..col + span {
+                            active_restart.insert(k, (r_idx, c_idx));
+                        }
+                    }
+                    VerticalMerge::Continue => {
+                        if let Some(&(orig_r, orig_c)) = active_restart.get(&col) {
+                            rows[orig_r].cells[orig_c].row_span += 1;
+                        }
+                    }
+                    VerticalMerge::None => {
+                        for k in col..col + span {
+                            active_restart.remove(&k);
+                        }
+                    }
+                }
+                col += span;
+            }
+        }
+
+        let header_rows = rows.iter().take_while(|r| r.is_header).count();
+        Ok(ParsedTable {
+            grid_cols,
+            rows,
+            header_rows,
+        })
+    }
+}
+
+fn parse_cell_borders(node: Option<&Element>) -> CellBorders {
+    let Some(b) = node else {
+        return CellBorders::default();
+    };
+    let read_side = |name: &str| {
+        b.child("w", name)
+            .filter(|e| !matches!(e.attr("w:val"), Some("none" | "nil")))
+            .map(|e| {
+                e.attr("w:color")
+                    .filter(|c| !c.eq_ignore_ascii_case("auto"))
+                    .unwrap_or("000000")
+                    .to_owned()
+            })
+    };
+    CellBorders {
+        top: read_side("top"),
+        right: read_side("right").or_else(|| read_side("end")),
+        bottom: read_side("bottom"),
+        left: read_side("left").or_else(|| read_side("start")),
+    }
+}
+
+fn format_list_value(fmt: &str, val: u32) -> String {
+    match fmt {
+        "lowerLetter" => alpha_ordinal(val, b'a'),
+        "upperLetter" => alpha_ordinal(val, b'A'),
+        "lowerRoman" => roman_ordinal(val).to_ascii_lowercase(),
+        "upperRoman" => roman_ordinal(val),
+        "chineseCountingThousand" | "chineseCounting" | "ideographTraditional" => {
+            chinese_ordinal(val)
+        }
+        _ => val.to_string(),
+    }
+}
+
+fn alpha_ordinal(mut n: u32, base: u8) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn roman_ordinal(mut n: u32) -> String {
+    const TABLE: &[(u32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    let mut out = String::new();
+    for &(v, sym) in TABLE {
+        while n >= v {
+            out.push_str(sym);
+            n -= v;
+        }
+    }
+    out
+}
+
+fn chinese_ordinal(n: u32) -> String {
+    const DIGITS: &[char] = &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    match n {
+        1..=9 => DIGITS[n as usize].to_string(),
+        10 => "十".into(),
+        11..=19 => format!("十{}", DIGITS[(n - 10) as usize]),
+        20..=99 => {
+            let tens = (n / 10) as usize;
+            let ones = (n % 10) as usize;
+            if ones == 0 {
+                format!("{}十", DIGITS[tens])
+            } else {
+                format!("{}十{}", DIGITS[tens], DIGITS[ones])
+            }
+        }
+        _ => n.to_string(),
     }
 }
 fn scan_fields(
@@ -610,4 +1072,176 @@ pub fn find_body_text(body: &Element, needle: &str) -> Vec<std::ops::Range<usize
         at += 1;
     }
     hits
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use crate::opc::{Package, Parts};
+    use std::io::Cursor;
+
+    #[test]
+    fn resolves_mixed_runs_list_markers_merged_tables_and_docm() -> io::Result<()> {
+        let mut doc = Document::new();
+        // Configure numbering.xml with decimal multi-level and bullet lists
+        let numbering = Element::word("numbering")
+            .with(
+                Element::word("abstractNum")
+                    .with_attr("w:abstractNumId", "1")
+                    .with(
+                        Element::word("lvl")
+                            .with_attr("w:ilvl", "0")
+                            .with(Element::word("start").with_attr("w:val", "1"))
+                            .with(Element::word("numFmt").with_attr("w:val", "chineseCounting"))
+                            .with(Element::word("lvlText").with_attr("w:val", "%1、")),
+                    )
+                    .with(
+                        Element::word("lvl")
+                            .with_attr("w:ilvl", "1")
+                            .with(Element::word("start").with_attr("w:val", "1"))
+                            .with(Element::word("numFmt").with_attr("w:val", "decimal"))
+                            .with(Element::word("lvlText").with_attr("w:val", "%2.")),
+                    ),
+            )
+            .with(
+                Element::word("num")
+                    .with_attr("w:numId", "7")
+                    .with(Element::word("abstractNumId").with_attr("w:val", "1")),
+            );
+        doc.parts.insert("word/numbering.xml".into(), numbering);
+
+        let mut tracker = ListTracker::default();
+        assert_eq!(
+            doc.resolve_list_marker(7, 0, &mut tracker).as_deref(),
+            Some("一、")
+        );
+        assert_eq!(
+            doc.resolve_list_marker(7, 1, &mut tracker).as_deref(),
+            Some("1.")
+        );
+        assert_eq!(
+            doc.resolve_list_marker(7, 1, &mut tracker).as_deref(),
+            Some("2.")
+        );
+        assert_eq!(
+            doc.resolve_list_marker(7, 0, &mut tracker).as_deref(),
+            Some("二、")
+        );
+        // Sub-level resets after parent level advances
+        assert_eq!(
+            doc.resolve_list_marker(7, 1, &mut tracker).as_deref(),
+            Some("1.")
+        );
+
+        // Mixed-style paragraph with bold/red/underline/highlight
+        let p = Element::word("p")
+            .with(
+                Element::word("pPr")
+                    .with(Element::word("jc").with_attr("w:val", "center"))
+                    .with(
+                        Element::word("ind")
+                            .with_attr("w:left", "720")
+                            .with_attr("w:hanging", "360"),
+                    ),
+            )
+            .with(run("普通"))
+            .with(
+                Element::word("r")
+                    .with(
+                        Element::word("rPr")
+                            .with(Element::word("b"))
+                            .with(Element::word("u").with_attr("w:val", "single"))
+                            .with(Element::word("strike"))
+                            .with(Element::word("color").with_attr("w:val", "C83E37"))
+                            .with(Element::word("highlight").with_attr("w:val", "yellow"))
+                            .with(Element::word("sz").with_attr("w:val", "32")),
+                    )
+                    .with(Element::word("t").with_text("加粗标红")),
+            );
+        let runs = doc.resolved_runs(&p)?;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "普通");
+        assert!(!runs[0].style.bold);
+        assert_eq!(runs[0].style.indent_left, Some(Twips(720)));
+        assert_eq!(runs[0].style.first_line_indent, Some(Twips(-360)));
+        assert_eq!(runs[1].text, "加粗标红");
+        assert!(runs[1].style.bold && runs[1].style.underline && runs[1].style.strike);
+        assert_eq!(runs[1].style.color.as_deref(), Some("C83E37"));
+        assert_eq!(runs[1].style.highlight.as_deref(), Some("yellow"));
+        assert_eq!(runs[1].style.size, Some(HalfPoints(32)));
+
+        // Merged table with gridCol, gridSpan=2, vMerge restart/continue, shading & borders
+        let tbl = Element::word("tbl")
+            .with(
+                Element::word("tblGrid")
+                    .with(Element::word("gridCol").with_attr("w:w", "2400"))
+                    .with(Element::word("gridCol").with_attr("w:w", "3600"))
+                    .with(Element::word("gridCol").with_attr("w:w", "3600")),
+            )
+            .with(
+                Element::word("tr")
+                    .with(Element::word("trPr").with(Element::word("tblHeader")))
+                    .with(
+                        Element::word("tc")
+                            .with(
+                                Element::word("tcPr")
+                                    .with(Element::word("vMerge").with_attr("w:val", "restart"))
+                                    .with(Element::word("shd").with_attr("w:fill", "EEF2F6")),
+                            )
+                            .with(paragraph("类别")),
+                    )
+                    .with(
+                        Element::word("tc")
+                            .with(
+                                Element::word("tcPr")
+                                    .with(Element::word("gridSpan").with_attr("w:val", "2")),
+                            )
+                            .with(paragraph("季度汇总")),
+                    ),
+            )
+            .with(
+                Element::word("tr")
+                    .with(
+                        Element::word("tc")
+                            .with(Element::word("tcPr").with(Element::word("vMerge")))
+                            .with(Element::word("p")),
+                    )
+                    .with(Element::word("tc").with(paragraph("Q1")))
+                    .with(Element::word("tc").with(paragraph("Q2"))),
+            );
+        let parsed = doc.parse_table(&tbl)?;
+        assert_eq!(
+            parsed.grid_cols,
+            vec![Twips(2400), Twips(3600), Twips(3600)]
+        );
+        assert_eq!(parsed.header_rows, 1);
+        assert_eq!(parsed.rows[0].cells[0].row_span, 2);
+        assert_eq!(parsed.rows[0].cells[0].fill.as_deref(), Some("EEF2F6"));
+        assert_eq!(parsed.rows[0].cells[1].col_span, 2);
+        assert_eq!(parsed.rows[1].cells[0].v_merge, VerticalMerge::Continue);
+
+        // .docm macro-enabled main content type is accepted by Document::read
+        let mut parts = Parts::new();
+        parts.content_type(
+            "word/document.xml",
+            "application/vnd.ms-word.document.macroEnabled.main+xml",
+        )?;
+        parts.rel(
+            "",
+            "rId1",
+            &format!("{REL}/officeDocument"),
+            "word/document.xml",
+        )?;
+        parts.stream("word/document.xml", |w| {
+            w.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Macro Doc</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+        })?;
+        let mut bytes = Vec::new();
+        parts.finish(&mut bytes)?;
+        let mut pkg = Package::open(Cursor::new(bytes), crate::opc::Limits::default())?;
+        let macro_doc = Document::read(&mut pkg)?;
+        assert!(macro_doc.try_body().is_ok());
+        Ok(())
+    }
 }

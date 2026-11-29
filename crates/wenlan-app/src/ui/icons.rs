@@ -3,6 +3,107 @@ use iced::{Element, widget::svg};
 use std::path::Path;
 use wenlan_model::files::{FileClass, FileFormat};
 
+macro_rules! ui_icons {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum UiIcon { $($variant),+ }
+
+        impl UiIcon {
+            fn handle(self) -> svg::Handle {
+                match self {
+                    $(Self::$variant => {
+                        static HANDLE: std::sync::OnceLock<svg::Handle> = std::sync::OnceLock::new();
+                        HANDLE.get_or_init(|| svg::Handle::from_memory(&include_bytes!(concat!(
+                            "../../../../docs/design/icons/ui/", $name, ".svg"
+                        ))[..])).clone()
+                    }),+
+                }
+            }
+        }
+    };
+}
+
+ui_icons! {
+    Paste => "paste",
+    Cut => "cut",
+    Copy => "copy",
+    Bold => "bold",
+    Italic => "italic",
+    Underline => "underline",
+    Strikethrough => "strikethrough",
+    InlineCode => "inline-code",
+    Highlight => "highlight",
+    ClearFormat => "clear-format",
+    Link => "link",
+    Quote => "quote",
+    OrderedList => "ordered-list",
+    UnorderedList => "unordered-list",
+    TaskList => "task-list",
+    Outline => "outline",
+    Source => "source",
+    CodeBlock => "code-block",
+    Table => "table",
+    Formula => "formula",
+    Mermaid => "mermaid",
+    Image => "image",
+    Footnote => "footnote",
+    Toc => "toc",
+    AlignLeft => "align-left",
+    AlignCenter => "align-center",
+    AlignRight => "align-right",
+    InsertRow => "insert-row",
+    Focus => "focus",
+    Typewriter => "typewriter",
+    Statistics => "statistics",
+    PageWidth => "page-width",
+    WidePage => "wide-page",
+    ExportPdf => "export-pdf",
+    ExportWord => "export-word",
+    CopyHtml => "copy-html",
+    History => "history",
+    Wrap => "wrap",
+    LineEnding => "line-ending",
+    Find => "find",
+    GoTo => "go-to",
+    Bookmark => "bookmark",
+    Previous => "previous",
+    Next => "next",
+    Encoding => "encoding",
+    Trim => "trim",
+    SortAscending => "sort-ascending",
+    RemoveDuplicates => "remove-duplicates",
+    Uppercase => "uppercase",
+    Lowercase => "lowercase",
+    FitWidth => "fit-width",
+    FitPage => "fit-page",
+    Note => "note",
+    Comments => "comments",
+    RotateLeft => "rotate-left",
+    RotateRight => "rotate-right",
+    MovePrevious => "move-previous",
+    MoveNext => "move-next",
+    InsertPage => "insert-page",
+    DeletePage => "delete-page",
+    Extract => "extract",
+    Merge => "merge",
+    Save => "save",
+    Undo => "undo",
+    Redo => "redo",
+    Print => "print",
+    Collapse => "collapse",
+    Expand => "expand",
+}
+
+impl UiIcon {
+    pub fn view<'a, M: 'a>(self, size: f32, color: iced::Color) -> Element<'a, M> {
+        svg(self.handle())
+            .width(size)
+            .height(size)
+            .style(move |_, _| svg::Style { color: Some(color) })
+            .into()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Logo,

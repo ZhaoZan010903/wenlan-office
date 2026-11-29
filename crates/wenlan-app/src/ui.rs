@@ -5,7 +5,7 @@ use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Vector,
     widget::{button, container, text},
 };
-pub use icons::Icon;
+pub use icons::{Icon, UiIcon};
 use wenlan_model::drawing::{ColorToken as T, Theme};
 
 #[derive(Clone, Debug)]
@@ -52,7 +52,7 @@ impl UiTheme {
                 base: pair(T::Paper, T::Text),
                 weakest: pair(T::AppShell, T::Text),
                 weaker: pair(T::Sidebar, T::Text),
-                weak: pair(T::Hover, T::Text),
+                weak: pair(T::SurfaceMuted, T::Text),
                 neutral: pair(T::Border, T::ImportantText),
                 strong: pair(T::StrongBorder, T::Text),
                 stronger: pair(T::SecondaryText, T::Paper),
@@ -169,7 +169,7 @@ impl UiTheme {
                     background: Some(colors.color(bg).into()),
                     text_color: colors.color(fg),
                     border: Border {
-                        radius: 5.into(),
+                        radius: 6.into(),
                         width: if border.is_some() { 1. } else { 0. },
                         color: colors.color(border.unwrap_or(bg)),
                     },
@@ -178,7 +178,7 @@ impl UiTheme {
             })
     }
     pub fn badge<'a, M: 'a>(&self, label: impl Into<String>, bg: T, fg: T) -> Element<'a, M> {
-        let style = self.panel(bg, None, 4., false);
+        let style = self.panel(bg, None, 6., false);
         container(self.label(label, 11., fg))
             .padding([3, 6])
             .style(move |_| style)
@@ -191,6 +191,18 @@ impl UiTheme {
             .into()
     }
 }
+pub fn text_input<'a, M: Clone + 'a>(
+    placeholder: &str,
+    value: &str,
+) -> iced::widget::TextInput<'a, M> {
+    iced::widget::text_input(placeholder, value).style(|theme: &iced::Theme, status| {
+        let mut style = iced::widget::text_input::default(theme, status);
+        style.border.radius = 6.into();
+        style.background = theme.extended_palette().secondary.weak.color.into();
+        style
+    })
+}
+
 /// A floating thumb keeps its mouse hit area when only its fine center line is visible.
 pub fn floating_scroll<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,

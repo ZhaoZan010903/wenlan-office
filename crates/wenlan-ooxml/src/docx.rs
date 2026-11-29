@@ -20,6 +20,12 @@ use std::{
 pub use tree::{Content, Element, MATH, REL, WORD, WPD};
 const MAIN_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+const ALLOWED_MAIN_TYPES: &[&str] = &[
+    MAIN_TYPE,
+    "application/vnd.ms-word.document.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    "application/vnd.ms-word.template.macroEnabled.main+xml",
+];
 const DEFAULT_MAIN: &str = "word/document.xml";
 const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
 #[derive(Clone)]
@@ -146,8 +152,13 @@ impl Document {
             .ok_or_else(|| invalid("missing office document"))?
             .target
             .clone();
-        if pkg.content_type(&main_name) != Some(MAIN_TYPE) {
-            return Err(invalid("expected DOCX document content type"));
+        let main_type_ok = pkg.content_type(&main_name).is_some_and(|ct| {
+            ALLOWED_MAIN_TYPES
+                .iter()
+                .any(|allowed| ct.eq_ignore_ascii_case(allowed))
+        });
+        if !main_type_ok {
+            return Err(invalid("expected DOCX/DOCM/DOTX document content type"));
         }
         let mut nodes = 1_000_000;
         let (main, source) = read_xml(pkg, &main_name, &mut nodes)?;
@@ -221,6 +232,11 @@ impl Document {
         }
         self.main.set_attr("xmlns:w", ns);
         Ok(())
+    }
+    pub fn try_body(&self) -> io::Result<&Element> {
+        self.main
+            .child("w", "body")
+            .ok_or_else(|| invalid("missing Word body"))
     }
     pub fn body(&self) -> &Element {
         self.main.child("w", "body").expect("validated Word body")

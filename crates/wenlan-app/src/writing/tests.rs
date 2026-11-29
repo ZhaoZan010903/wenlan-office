@@ -60,6 +60,85 @@ fn markdown_clipboard_roundtrips_source_plain_text_and_html_separately() -> Test
     assert_eq!(other.source(), Some(lines));
     Ok(())
 }
+#[test]
+fn repeated_ribbon_insertions_make_two_independently_editable_fences() -> Test {
+    for eol in ["\n", "\r\n", "\r"] {
+        let original = format!("引言{eol}后文");
+        let mut w = Writing::markdown(original.clone())?;
+        // Match a live editor, which measures its viewport before the first Ribbon click.
+        w.frame(680., 540., &theme())?;
+        w.jump_source_byte("引言".len())?;
+        let insert = WritingMsg::InsertBlock(markdown::InsertBlock::Code);
+        w.update(insert.clone())?;
+        let first = w.source().unwrap().to_owned();
+        w.update(insert)?;
+        let empty = format!("```{eol}{eol}```");
+        assert_eq!(
+            w.source(),
+            Some(format!("引言{eol}{empty}{eol}{empty}{eol}后文").as_str())
+        );
+        let both = w.source().unwrap().to_owned();
+        let frame = w.frame(680., 540., &theme())?;
+        assert_eq!(w.fence_regions.len(), 2);
+        let regions = &w.fence_regions;
+        assert_eq!(regions[0].0.height, regions[1].0.height);
+        assert_eq!(regions[1].0.y - (regions[0].0.y + regions[0].0.height), 8.);
+        assert!(regions[1].0.height >= 50.);
+        let numbers = frame.display_list().items.iter().filter(|i|
+            matches!(&i.command, wenlan_model::drawing::DrawCommand::Glyphs(g) if g.text == "1")
+        ).count();
+        assert_eq!(numbers, 2);
+        w.insert("second")?;
+        assert!(
+            w.source()
+                .unwrap()
+                .contains(&format!("{empty}{eol}```{eol}second{eol}```"))
+        );
+        for expected in [&both, &first, &original] {
+            w.update(WritingMsg::Undo)?;
+            assert_eq!(w.source(), Some(expected.as_str()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_empty_fences_have_a_first_row_and_an_editable_insertion_point() -> Test {
+    let mut w = Writing::markdown("~~~xml\r\n~~~\r\n```\r\n```".into())?;
+    let frame = w.frame(600., 360., &theme())?;
+    assert_eq!(w.fence_regions.len(), 2);
+    assert!(w.fence_regions.iter().all(|(r, _)| r.height >= 50.));
+    assert_eq!(frame.display_list().items.iter().filter(|i|
+        matches!(&i.command, wenlan_model::drawing::DrawCommand::Glyphs(g) if g.text == "1")
+    ).count(), 2);
+    let (trigger, _, _) = w
+        .tools
+        .iter()
+        .rev()
+        .find(|(_, _, m)| matches!(m, WritingMsg::LanguagePicker))
+        .unwrap();
+    let point = (trigger.x as f32 + 1., trigger.y as f32 + 1.);
+    assert!(matches!(
+        w.pointer_down(point.0, point.1, false)?,
+        Effect::FocusLanguage
+    ));
+    let ui = crate::ui::UiTheme::default();
+    for size in [iced::Size::new(600., 360.), iced::Size::new(160., 140.)] {
+        let (r, _) = w.language_picker(&ui, size).unwrap();
+        assert!(r.x >= 0. && r.y >= 0. && r.x + r.width <= f64::from(size.width));
+        assert!(r.y + r.height <= f64::from(size.height) && r.height >= 106.);
+    }
+    w.update(WritingMsg::Language("html".into()))?;
+    assert_eq!(w.source(), Some("~~~xml\r\n~~~\r\n```html\r\n```"));
+    let second = w.source().unwrap().rfind("```").unwrap();
+    w.jump_source_byte(second)?;
+    w.insert("内容")?;
+    assert!(w.source().unwrap().ends_with("```html\r\n内容\r\n```"));
+    w.update(WritingMsg::Undo)?;
+    assert!(w.source().unwrap().ends_with("```html\r\n```"));
+    Ok(())
+}
+
 fn finish(w: &mut Writing, effect: Effect) -> Test {
     let Effect::Task(task) = effect else {
         anyhow::bail!("expected an editor job")

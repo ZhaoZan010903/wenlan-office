@@ -55,7 +55,7 @@ impl Shell {
             format!("{action}   {chord}")
         };
         let tip = self.ui.label(text, 12., T::Text);
-        let bg = self.ui.panel(T::Popover, Some(T::Border), 4., true);
+        let bg = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         let contents = widget::mouse_area(contents.into())
             .on_enter(Msg::Desktop(Interaction::TipEnter(action)))
             .on_exit(Msg::Desktop(Interaction::TipExit(action)));

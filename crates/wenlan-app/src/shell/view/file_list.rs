@@ -114,7 +114,7 @@ impl Shell {
                     line = line.push(
                         self.file_interaction(
                             file,
-                            self.panel(body.padding(10), T::Card, Some(T::Border), 5., false)
+                            self.panel(body.padding(10), T::Card, Some(T::Border), 8., false)
                                 .width(Fill)
                                 .center_x(Fill)
                                 .into(),
@@ -207,7 +207,7 @@ impl Shell {
         }
         content
             .push(
-                self.panel(list, T::Paper, Some(T::Border), 4., false)
+                self.panel(list, T::Paper, Some(T::Border), 8., false)
                     .width(Fill),
             )
             .into()
@@ -231,7 +231,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|(p, _)| *p == file.path);
         let body = if selected {
-            self.panel(body, T::Selected, Some(T::Focus), 4., false)
+            self.panel(body, T::Selected, Some(T::Focus), 6., false)
                 .width(Fill)
                 .into()
         } else {
@@ -336,7 +336,7 @@ impl Shell {
             }
         }
         let body = self
-            .panel(body.padding(16), T::Paper, Some(T::Border), 4., false)
+            .panel(body.padding(16), T::Paper, Some(T::Border), 8., false)
             .width(Fill);
         if self.width < 700. {
             column![sections, body].spacing(8).into()
