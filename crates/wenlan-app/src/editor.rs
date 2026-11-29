@@ -2,6 +2,7 @@
 mod layout;
 mod native;
 mod transform;
+pub(crate) use layout::StyledRange;
 pub use layout::{Glyph, TextEngine, TextRun, TextScene};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -203,8 +204,18 @@ impl Editor {
         self.state.redo.len()
     }
     pub fn scene(&self, engine: &mut TextEngine, width: f32, font_size: f32) -> TextScene {
+        self.styled_scene(engine, width, font_size, |_| Vec::new())
+    }
+    pub(crate) fn styled_scene(
+        &self,
+        engine: &mut TextEngine,
+        width: f32,
+        font_size: f32,
+        styles: impl FnOnce(&str) -> Vec<StyledRange>,
+    ) -> TextScene {
         let (text, span, draft) = self.projection();
-        engine.scene(text, span, draft, width, font_size)
+        let styles = styles(&text);
+        engine.scene(text, span, draft, width, font_size, styles)
     }
     fn projection(&self) -> (String, Span, Option<Range<usize>>) {
         let Some(d) = &self.state.draft else {

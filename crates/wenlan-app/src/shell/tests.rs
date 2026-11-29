@@ -1,6 +1,7 @@
 //! Exercise the production message handlers and poll the actual file/SQLite worker
 //! tasks. Only OS picker choices are substituted; all files and profiles are real.
 use super::*;
+mod office;
 use iced::futures::StreamExt;
 use std::{cell::RefCell, collections::VecDeque, fs};
 use tempfile::TempDir;
@@ -94,7 +95,11 @@ fn folder_creation_handles_blank_uppercase_and_replacement_confirmation() -> Res
     let create = |s: &mut Shell, value: &str| -> Result<()> {
         send(s, Msg::Act(Act::SelectRoot(folder.clone())))?;
         send(s, Msg::NewInFolderMenu)?;
-        let (_, _, action) = s.file_cards(s.menu_in_folder)[1].clone();
+        let (_, _, action) = s
+            .file_cards(s.menu_in_folder)
+            .into_iter()
+            .find(|c| c.0 == "TXT 文本")
+            .context("TXT 新建入口")?;
         send(s, Msg::Act(action))?;
         send(s, Msg::FormText(value.into()))?;
         send(s, Msg::Confirm)
@@ -699,11 +704,29 @@ fn home_offers_editable_formats_and_switching_spaces_preserves_open_tabs() -> Re
     });
     assert_eq!(
         shell.file_cards(false).map(|(s, _, _)| s),
-        ["Markdown", "TXT 文本", "PDF 文档"]
+        [
+            "Word 文档",
+            "Excel 工作簿",
+            "PPT 演示",
+            "PDF 文档",
+            "Markdown",
+            "TXT 文本"
+        ]
     );
     for (_, _, action) in shell.file_cards(false) {
         send(&mut shell, Msg::Act(action))?;
     }
+    for ext in ["docx", "xlsx", "pptx"] {
+        assert!(!temp.path().join(format!("未命名.{ext}")).exists());
+    }
+    assert_eq!(
+        shell
+            .tabs
+            .iter()
+            .filter(|t| matches!(&t.body,Body::Office(p) if p.editable()))
+            .count(),
+        3
+    );
     assert!(!temp.path().join("未命名.md").exists());
     assert!(!temp.path().join("未命名.txt").exists());
     assert!(fs::read(&pdf)?.starts_with(b"%PDF-"));
@@ -721,7 +744,7 @@ fn home_offers_editable_formats_and_switching_spaces_preserves_open_tabs() -> Re
     assert_eq!(shell.nav, Nav::Tree);
     assert!(shell.pages.is_empty());
     assert_ne!(shell.db()?.workspace_id(), first_space);
-    assert_eq!(shell.tabs.len(), 5);
+    assert_eq!(shell.tabs.len(), 8);
     send(&mut shell, Msg::Select(note_tab))?;
     assert_eq!(shell.db()?.workspace_id(), first_space);
     let Origin::Note { id, .. } = shell.tab().origin else {
@@ -747,7 +770,11 @@ fn untitled_save_cancel_retry_and_concurrent_edits_keep_the_original_tab() -> Re
         Msg::Act(Act::SelectRoot(temp.path().to_owned())),
     )?;
     send(&mut shell, Msg::NewMenu)?;
-    let (_, _, action) = shell.file_cards(shell.menu_in_folder)[0].clone();
+    let (_, _, action) = shell
+        .file_cards(shell.menu_in_folder)
+        .into_iter()
+        .find(|c| c.0 == "Markdown")
+        .context("Markdown 新建入口")?;
     send(&mut shell, Msg::Act(action.clone()))?;
     let id = shell.active;
     assert_eq!(shell.tab().title, "未命名.md");

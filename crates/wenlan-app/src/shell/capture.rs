@@ -26,6 +26,14 @@ enum Screen {
     PdfNotes,
     PdfPages,
     Office,
+    Excel,
+    Word,
+    Slides,
+    Show,
+    Legacy,
+    Rtf,
+    Thumbs,
+    ThumbsEnd,
     Menu,
     Close,
 }
@@ -59,6 +67,14 @@ impl Screen {
             "pdf-notes" => Ok(Self::PdfNotes),
             "pdf-pages" => Ok(Self::PdfPages),
             "office" => Ok(Self::Office),
+            "excel" => Ok(Self::Excel),
+            "word" => Ok(Self::Word),
+            "slides" => Ok(Self::Slides),
+            "show" => Ok(Self::Show),
+            "legacy" => Ok(Self::Legacy),
+            "rtf" => Ok(Self::Rtf),
+            "thumbs" => Ok(Self::Thumbs),
+            "thumbs-end" => Ok(Self::ThumbsEnd),
             "menu" => Ok(Self::Menu),
             "close" => Ok(Self::Close),
             _ => bail!("未知验收视图 {name}"),
@@ -80,6 +96,14 @@ impl Screen {
             Self::PdfNotes => "13-pdf-annotate",
             Self::PdfPages => "14-pdf-organize",
             Self::Office => "15-office-preview",
+            Self::Excel => "16-excel-edit",
+            Self::Word => "17-word-edit",
+            Self::Slides => "18-slides-edit",
+            Self::Show => "19-slideshow",
+            Self::Legacy => "20-disguised-doc",
+            Self::Rtf => "21-rtf-import",
+            Self::Thumbs => "22-pdf-thumbnails",
+            Self::ThumbsEnd => "23-pdf-last-thumbnail",
             Self::Menu => "09-markdown-menu",
             Self::Close => "10-close",
         }
@@ -95,6 +119,12 @@ impl Screen {
             | Self::Close => Some("项目交付手记.md"),
             Self::Txt => Some("发布验证记录.txt"),
             Self::Office => Some("项目交接说明.docx"),
+            Self::Excel => Some("季度预算.xlsx"),
+            Self::Word => Some("季度交付报告.docx"),
+            Self::Slides | Self::Show => Some("项目评审.pptx"),
+            Self::Legacy => Some("历史项目通告.doc"),
+            Self::Rtf => Some("会议记录.rtf"),
+            Self::Thumbs | Self::ThumbsEnd => Some("项目阅读资料.pdf"),
             Self::Pdf | Self::PdfNotes | Self::PdfPages => Some("本地文档阅读报告.pdf"),
         }
     }
@@ -239,7 +269,10 @@ impl Launch {
                 "md" | "markdown" => Screen::Markdown,
                 "txt" => Screen::Txt,
                 "pdf" => Screen::Pdf,
-                _ => bail!("性能采样支持首页、文件、文稿目录、Markdown、TXT 或 PDF"),
+                "docx" => Screen::Word,
+                "xlsx" | "xlsm" => Screen::Excel,
+                "pptx" => Screen::Slides,
+                _ => bail!("此文件格式没有桌面采样视图"),
             };
             let screen = screen.unwrap_or(inferred);
             anyhow::ensure!(
@@ -293,6 +326,156 @@ impl Launch {
     }
 }
 
+const COVER_BACKGROUND: [u8; 3] = [230, 239, 247];
+
+fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
+    use wenlan_calc::{Scalar, style::CellStyle};
+    use wenlan_ooxml::{
+        docx::{self, Element, RunSpec},
+        pptx::{DeckBuilder, LayoutKind, PageId, SlideDraft},
+        xlsx::{Cell, Spreadsheet, Worksheet, Xf},
+    };
+    let mut bytes = vec![];
+    match kind {
+        Screen::Excel => {
+            let mut sheet = Worksheet::new(
+                wenlan_model::id::SheetId::from_u128(5)?,
+                "预算执行",
+                "xl/worksheets/sheet1.xml",
+            );
+            for (column, label) in ["项目", "季度预算", "实际支出", "结余"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut cell = Cell::new(Scalar::Text(label.into()));
+                cell.style = 1;
+                sheet.cells.insert((0, column as u32), cell);
+            }
+            for (index, (name, budget, spent)) in [
+                ("产品研发", 180000., 162500.),
+                ("用户研究", 75000., 64120.),
+                ("项目交付", 91000., 88630.),
+                ("技术支持", 64000., 57200.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let row = index as u32 + 1;
+                let address = row + 1;
+                sheet
+                    .cells
+                    .insert((row, 0), Cell::new(Scalar::Text(name.into())));
+                sheet
+                    .cells
+                    .insert((row, 1), Cell::new(Scalar::Number(budget)));
+                sheet
+                    .cells
+                    .insert((row, 2), Cell::new(Scalar::Number(spent)));
+                sheet.cells.insert(
+                    (row, 3),
+                    Cell::formula(
+                        format!("=B{address}-C{address}"),
+                        Scalar::Number(budget - spent),
+                    ),
+                );
+            }
+            let mut workbook = Spreadsheet::new(sheet);
+            workbook.styles.push(Xf::new(CellStyle {
+                bold: Some(true),
+                fill: Some([224, 239, 230]),
+                ..Default::default()
+            }));
+            workbook.write(&mut bytes)?;
+        }
+        Screen::Word | Screen::Legacy => {
+            let mut doc = docx::Document::new();
+            let style = |text: &str, size| RunSpec {
+                text: text.into(),
+                bold: true,
+                size_half_points: Some(size),
+                color: Some("234B7A".into()),
+                ..Default::default()
+            };
+            doc.replace_paragraph_runs(0, &[style("季度交付报告", 48)], None)?;
+            doc.insert_block(docx::build_paragraph(
+                &[style("执行摘要", 30)],
+                None,
+                Some(1),
+            ))?;
+            let runs = [
+                RunSpec::plain("本季度四项计划均按期交付。"),
+                style("交付文件与复核结果", 24),
+                RunSpec::plain("已归档，可在各部门工作表中复核。"),
+            ];
+            doc.insert_block(docx::build_paragraph(&runs, None, None))?;
+            let rows = [
+                vec!["季度里程碑".into(), "状态".into()],
+                vec!["产品研发".into(), "版本交付".into(), "已完成".into()],
+                vec!["用户研究".into(), "访谈报告".into(), "已归档".into()],
+            ];
+            let mut table = docx::build_table(&rows, Some(&[2700, 2700, 2800]), Some("DCE6F2"));
+            let header = table.child_mut("w", "tr").context("缺少表头")?;
+            header.children.pop(); // build_table rectangularizes the short header row.
+            let first = header
+                .child_mut("w", "tc")
+                .and_then(|c| c.child_mut("w", "tcPr"))
+                .context("缺少样例表格的首个单元格")?;
+            first.push(Element::word("gridSpan").with_attr("w:val", "2"));
+            doc.insert_block(table)?;
+            doc.write_new(&mut bytes)?;
+        }
+        Screen::Slides | Screen::Show => {
+            let mut cover = SlideDraft::new(
+                PageId(256),
+                LayoutKind::Cover,
+                "季度项目评审",
+                "产品研发  ·  用户研究  ·  交付进度",
+                "",
+            );
+            cover.notes = "先介绍本季交付目标，再进入预算与进度。".into();
+            let [r, g, b] = COVER_BACKGROUND;
+            cover.background = Some(format!("{r:02X}{g:02X}{b:02X}"));
+            let next = SlideDraft::new(
+                PageId(257),
+                LayoutKind::Body,
+                "交付进度",
+                "本季度已完成四项主要里程碑。",
+                "",
+            );
+            let mut deck = DeckBuilder::default();
+            deck.slides = vec![cover, next];
+            deck.write(&mut bytes)?;
+        }
+        Screen::Rtf => {
+            bytes = concat!(
+                r"{\rtf1\ansi Quarterly Review\par ",
+                r"Project delivery and budget review\par ",
+                "All four milestones were completed on schedule.}"
+            )
+            .as_bytes()
+            .to_vec();
+        }
+        Screen::Thumbs | Screen::ThumbsEnd => {
+            let sample = wenlan_app::pdf_view::demo_pdf()?;
+            let cancel = AtomicBool::new(false);
+            let pdf = wenlan_pdf::PdfDocument::open(
+                std::io::Cursor::new(sample),
+                Default::default(),
+                &cancel,
+            )?;
+            let mut pages = pdf.edit_pages();
+            for _ in 0..4 {
+                pages.append(&pdf)?;
+            }
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("sample.pdf");
+            pages.save_copy(&path, wenlan_pdf::pages::SignaturePolicy::Preserve, &cancel)?;
+            bytes = fs::read(path)?;
+        }
+        _ => bail!("不适用的办公样例"),
+    }
+    Ok(bytes)
+}
 const JOURNAL: &str = "# 项目交付手记\n\n本次交付把文件校验、构建记录与阅读报告保存在同一个本地工作区。\n\n## 发布前检查\n\n- [x] 核对原件的 SHA-256 摘要\n- [ ] 复核离线发布包的校验记录\n\n## 重现构建\n\n~~~rust\nfn verify_build(path: &Path) -> Result<()> {\n    let manifest = path.join(\"Cargo.toml\");\n    check_locked(&manifest)?;\n    Ok(())\n}\n~~~\n\n完整的操作顺序见[本地发布手册][guide]。\n\n[guide]: ./发布验证记录.txt\n";
 const RECORD: &str = "\u{feff}文澜桌面版 · 发布验证记录\r\n版本    0.6.0\r\n范围    本地工作区及文件中心\n\r\n时间       项目                 结果\r\n09:00     检查本地依赖缓存       通过\r\n09:05     核对构建清单           通过\n09:12     验证快照的字符编码     通过\r\n09:18     写入临时验证目录       通过\r\n09:24     检查中文文件名         通过\r\n09:31     核对标记与实际偏移     通过\r\n09:40     生成发布校验记录       通过\r\n\r\n记录人    文档工作组\r\n备注      保留原始编码、字节顺序标记和混合换行。\r\n";
 
@@ -395,6 +578,25 @@ impl Shell {
                     let mut bytes = Vec::new();
                     doc.write_new(&mut bytes)?;
                     local.save_as(&target, bytes.as_slice())?;
+                }
+            }
+            for &kind in &cap.screens {
+                if matches!(
+                    kind,
+                    Screen::Excel
+                        | Screen::Word
+                        | Screen::Slides
+                        | Screen::Show
+                        | Screen::Legacy
+                        | Screen::Rtf
+                        | Screen::Thumbs
+                        | Screen::ThumbsEnd
+                ) {
+                    let file = disk.join(kind.sample().context("缺少办公样例")?);
+                    if !file.exists() {
+                        let bytes = office_fixture(kind)?;
+                        local.save_as(&file, bytes.as_slice())?;
+                    }
                 }
             }
             for kind in [Screen::Txt, Screen::Pdf, Screen::Markdown] {
@@ -515,9 +717,26 @@ impl Shell {
                 | Screen::Menu
                 | Screen::Close,
             ) => w.is_markdown() && self.frame.is_some(),
-            (Body::Office(p), Screen::Office) => p.page_count() > 0,
+            (
+                Body::Office(p),
+                Screen::Office
+                | Screen::Excel
+                | Screen::Word
+                | Screen::Slides
+                | Screen::Show
+                | Screen::Legacy
+                | Screen::Rtf,
+            ) => p.page_count() > 0 && (!cap.prepared || screen != Screen::Show || p.presenting()),
             (Body::Writing(w), Screen::Txt) => !w.is_markdown() && self.frame.is_some(),
-            (Body::Pdf(p), Screen::Pdf | Screen::PdfNotes | Screen::PdfPages) => p.loaded(),
+            (Body::Pdf(p), Screen::Pdf | Screen::PdfNotes | Screen::PdfPages | Screen::Thumbs) => {
+                p.loaded()
+            }
+            (Body::Pdf(p), Screen::ThumbsEnd) => {
+                p.loaded()
+                    && (!cap.prepared
+                        || (p.visible_page() == p.page_count()
+                            && p.thumbnail_loaded(p.page_count().saturating_sub(1))))
+            }
             _ => false,
         };
         if !ready {
@@ -541,6 +760,43 @@ impl Shell {
                 self.reframe()?;
             }
             let action = match screen {
+                Screen::Excel => {
+                    use wenlan_app::office::{Message as O, SheetEvent as S};
+                    let _ = self.office_action(self.active, O::Sheet(S::Select((1, 3), false)))?;
+                    self.office_action(self.active, O::Sheet(S::Select((4, 3), true)))?
+                }
+                Screen::Word => {
+                    use wenlan_app::office::{Message as O, WordEvent, word_edit::Target};
+                    self.office_action(
+                        self.active,
+                        O::Word(WordEvent::Choose(Target {
+                            block: 2,
+                            cell: None,
+                        })),
+                    )?
+                }
+                Screen::ThumbsEnd => {
+                    let Body::Pdf(pdf) = &self.tab().body else {
+                        bail!("PDF 尚未就绪")
+                    };
+                    let last = pdf.page_count().saturating_sub(1);
+                    Task::batch([
+                        self.dispatch(Msg::Pdf(self.active, PdfMessage::Goto(last)))?,
+                        iced::widget::operation::snap_to_end("wenlan-pdf-thumbnails"),
+                    ])
+                }
+                Screen::Slides => self.office_action(
+                    self.active,
+                    wenlan_app::office::Message::Slide(wenlan_app::office::SlideEvent::Select(
+                        Some(wenlan_ooxml::pptx::ObjectId(2)),
+                    )),
+                )?,
+                Screen::Show => self.office_action(
+                    self.active,
+                    wenlan_app::office::Message::Slide(wenlan_app::office::SlideEvent::Cmd(
+                        wenlan_app::office::SlideCmd::Show(true),
+                    )),
+                )?,
                 Screen::Theme => self.action(Act::EditorTab(2))?,
                 Screen::Insert => self.action(Act::EditorTab(1))?,
                 Screen::Language => {
@@ -597,12 +853,48 @@ impl Shell {
         if let Some(c) = &self.capture {
             c.trace("screenshot requested");
         }
-        Ok(window::screenshot(win).map(Msg::Shot))
+        Ok(if screen == Screen::Show {
+            window::monitor_size(win)
+                .then(move |size| window::screenshot(win).map(move |s| Msg::Shot(s, size)))
+        } else {
+            window::screenshot(win).map(|s| Msg::Shot(s, None))
+        })
     }
-    pub(super) fn capture_frame(&mut self, shot: window::Screenshot) -> Result<Task<Msg>> {
+    pub(super) fn capture_frame(
+        &mut self,
+        shot: window::Screenshot,
+        monitor: Option<iced::Size>,
+    ) -> Result<Task<Msg>> {
         let Some(c) = &mut self.capture else {
             return Ok(Task::none());
         };
+        if c.screens[c.index] == Screen::Show {
+            let expected = monitor.context("无法取得放映显示器尺寸")?;
+            // The software compositor may resize its buffer before painting the new scene.
+            // Sample the blank portion of the sample slide; the old editor also has a valid size.
+            let (w, h) = (shot.size.width as usize, shot.size.height as usize);
+            let slide_width = w.min(h * 16 / 9);
+            let sample_y = h / 2 + (h.min(w * 9 / 16)) / 3;
+            let painted = [w / 2, w / 2 + slide_width / 3].into_iter().all(|x| {
+                let at = (sample_y * w + x) * 4;
+                shot.rgba.get(at..at + 3).is_some_and(|px| {
+                    px.iter()
+                        .zip(COVER_BACKGROUND)
+                        .all(|(&v, c)| v.abs_diff(c) <= 3)
+                })
+            });
+            if !painted
+                || (expected.width * shot.scale_factor - shot.size.width as f32).abs() > 1.
+                || (expected.height * shot.scale_factor - shot.size.height as f32).abs() > 1.
+            {
+                anyhow::ensure!(
+                    c.stage.elapsed() < Duration::from_secs(50),
+                    "显示器尚未呈现完整放映画面"
+                );
+                c.waiting = false;
+                return Ok(Self::capture_timer());
+            }
+        }
         c.trace("screenshot received");
         let observed = c.started.elapsed().as_millis();
         let stage_ms = c.stage.elapsed().as_millis();

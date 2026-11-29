@@ -57,12 +57,13 @@ pub struct PdfDocument {
     file_id: FileId,
     digest: [u8; 32],
     signed: bool,
+    encrypted: bool,
     permits: (Mutex<usize>, Condvar),
 }
 
 impl PdfDocument {
     pub fn open(source: impl Read + Seek, limits: Limits, cancel: &AtomicBool) -> io::Result<Self> {
-        Self::load(source, None, limits, cancel)
+        Self::load(source, None, None, limits, cancel)
     }
 
     pub fn open_bound(
@@ -71,12 +72,86 @@ impl PdfDocument {
         limits: Limits,
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::load(source, Some(file_id), limits, cancel)
+        Self::load(source, Some(file_id), None, limits, cancel)
+    }
+
+    /// Open a password-protected PDF using the supplied user or owner password.
+    /// Returns `ErrorKind::PermissionDenied` when the password does not unlock the document.
+    pub fn open_with_password(
+        source: impl Read + Seek,
+        password: &str,
+        limits: Limits,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::load(source, None, Some(password), limits, cancel)
+    }
+
+    /// Open a bound password-protected PDF using the supplied password.
+    pub fn open_bound_with_password(
+        source: impl Read + Seek,
+        file_id: FileId,
+        password: &str,
+        limits: Limits,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::load(source, Some(file_id), Some(password), limits, cancel)
+    }
+
+    /// Decrypt an encrypted PDF stream into standalone unencrypted PDF bytes suitable for
+    /// any normal reader, renderer, or annotation pipeline. Returns `PermissionDenied` on
+    /// an incorrect password.
+    pub fn decrypt_bytes(
+        mut source: impl Read + Seek,
+        password: &str,
+        limits: Limits,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<u8>> {
+        cancelled(cancel)?;
+        let length = source.seek(SeekFrom::End(0))?;
+        if length > limits.max_input_bytes as u64 {
+            return Err(invalid("PDF input exceeds byte budget"));
+        }
+        source.rewind()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(length as usize)
+            .map_err(io::Error::other)?;
+        source.read_to_end(&mut buf)?;
+        preflight::envelope_with_options(&buf, &limits, cancel, true)?;
+        let mut parsed = Document::load_mem_with_options(
+            &buf,
+            LoadOptions {
+                password: Some(password.to_owned()),
+                strict: true,
+                max_decompressed_size: Some(limits.max_decoded_bytes),
+                ..Default::default()
+            },
+        )
+        .map_err(map_lopdf_load_error)?;
+        if parsed.is_encrypted() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid PDF password",
+            ));
+        }
+        if !parsed.was_encrypted() {
+            preflight::envelope(&buf, &limits, cancel)?;
+            return Ok(buf);
+        }
+        parsed.encryption_state = None;
+        parsed.trailer.remove(b"Encrypt");
+        let mut plain = Vec::new();
+        parsed.save_to(&mut plain).map_err(invalid)?;
+        if plain.len() > limits.max_input_bytes {
+            return Err(invalid("decrypted PDF exceeds byte budget"));
+        }
+        preflight::envelope(&plain, &limits, cancel)?;
+        Ok(plain)
     }
 
     fn load(
         mut source: impl Read + Seek,
         binding: Option<FileId>,
+        password: Option<&str>,
         limits: Limits,
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
@@ -120,19 +195,38 @@ impl PdfDocument {
             )
             .map_err(invalid)?,
         };
-        preflight::envelope(&buf, &limits, cancel)?;
-        let parsed = Document::load_mem_with_options(
+        preflight::envelope_with_options(&buf, &limits, cancel, password.is_some())?;
+        let mut parsed = Document::load_mem_with_options(
             &buf,
             LoadOptions {
+                password: password.map(str::to_owned),
                 strict: true,
                 max_decompressed_size: Some(limits.max_decoded_bytes),
                 ..Default::default()
             },
         )
-        .map_err(invalid)?;
+        .map_err(map_lopdf_load_error)?;
         if parsed.is_encrypted() {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "encrypted PDF"));
+            return Err(if password.is_some() {
+                io::Error::new(io::ErrorKind::PermissionDenied, "invalid PDF password")
+            } else {
+                io::Error::new(io::ErrorKind::Unsupported, "encrypted PDF")
+            });
         }
+        let was_encrypted = parsed.was_encrypted();
+        let render_bytes = if was_encrypted {
+            parsed.encryption_state = None;
+            parsed.trailer.remove(b"Encrypt");
+            let mut plain = Vec::new();
+            parsed.save_to(&mut plain).map_err(invalid)?;
+            if plain.len() > limits.max_input_bytes {
+                return Err(invalid("decrypted PDF exceeds byte budget"));
+            }
+            preflight::envelope(&plain, &limits, cancel)?;
+            plain
+        } else {
+            buf
+        };
         let signed = preflight::objects(&parsed, &limits, cancel)?;
         let mut tree = PageTree {
             doc: &parsed,
@@ -152,7 +246,7 @@ impl PdfDocument {
         if pages.is_empty() {
             return Err(invalid("empty PDF page tree"));
         }
-        let snapshot = Arc::new(buf);
+        let snapshot = Arc::new(render_bytes);
         cancelled(cancel)?;
         let syntax = hayro_syntax::Pdf::new(Arc::clone(&snapshot))
             .map_err(|e| invalid(format!("PDF syntax: {e:?}")))?;
@@ -169,6 +263,7 @@ impl PdfDocument {
             digest,
             file_id,
             signed,
+            encrypted: was_encrypted,
             permits: (Mutex::new(0), Condvar::new()),
         })
     }
@@ -208,7 +303,7 @@ impl PdfDocument {
             }),
             details: FormatDetails::Pdf(PdfInfo {
                 pages: Some(self.pages.len().try_into().map_err(invalid)?),
-                encrypted: false,
+                encrypted: self.encrypted,
             }),
         };
         metadata.validate().map_err(invalid)?;
@@ -216,6 +311,9 @@ impl PdfDocument {
     }
     pub fn is_signed(&self) -> bool {
         self.signed
+    }
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
     pub(crate) fn snapshot_len(&self) -> usize {
         self.snapshot.len()
@@ -279,6 +377,22 @@ impl PdfDocument {
     }
 }
 
+fn map_lopdf_load_error(err: lopdf::Error) -> io::Error {
+    match err {
+        lopdf::Error::InvalidPassword
+        | lopdf::Error::Decryption(
+            lopdf::encryption::DecryptionError::IncorrectPassword
+            | lopdf::encryption::DecryptionError::Padding,
+        ) => io::Error::new(io::ErrorKind::PermissionDenied, "invalid PDF password"),
+        lopdf::Error::Decryption(
+            lopdf::encryption::DecryptionError::UnsupportedEncryption
+            | lopdf::encryption::DecryptionError::UnsupportedVersion
+            | lopdf::encryption::DecryptionError::UnsupportedRevision,
+        ) => io::Error::new(io::ErrorKind::Unsupported, "unsupported PDF encryption"),
+        other => invalid(other),
+    }
+}
+
 pub(crate) struct Permit<'a>(&'a PdfDocument);
 #[cfg(test)]
 mod tests {
@@ -326,6 +440,102 @@ mod tests {
         drop(active);
         cancel.store(false, Ordering::Release);
         let _reused = pdf.acquire_decode(&cancel)?;
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_pdf_requires_password_rejects_wrong_password_and_decrypts_cleanly()
+    -> io::Result<()> {
+        use lopdf::encryption::{
+            EncryptionState, EncryptionVersion, Permissions, crypt_filters::Aes128CryptFilter,
+        };
+        use std::collections::BTreeMap;
+
+        let cancel = AtomicBool::new(false);
+        let mut d = Document::with_version("1.7");
+        let root = d.new_object_id();
+        let page = d.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => root,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        d.objects.insert(
+            root,
+            dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}.into(),
+        );
+        let catalog = d.add_object(dictionary! {"Type" => "Catalog", "Pages" => root});
+        d.trailer.set("Root", catalog);
+        d.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("wenlan-id-1"),
+                Object::string_literal("wenlan-id-2"),
+            ]),
+        );
+        let filters: BTreeMap<Vec<u8>, Arc<dyn lopdf::encryption::crypt_filters::CryptFilter>> =
+            BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter) as _)]);
+        let state = EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &d,
+            encrypt_metadata: true,
+            crypt_filters: filters,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner-pw",
+            user_password: "secret",
+            permissions: Permissions::all(),
+        })
+        .map_err(invalid)?;
+        d.encrypt(&state).map_err(invalid)?;
+        let mut encrypted = Vec::new();
+        d.save_to(&mut encrypted)?;
+
+        // Without password: Unsupported ("encrypted PDF").
+        let no_pw = PdfDocument::open(Cursor::new(&encrypted), Limits::default(), &cancel)
+            .err()
+            .expect("encrypted PDF must reject passwordless open");
+        assert_eq!(no_pw.kind(), io::ErrorKind::Unsupported);
+
+        // Wrong password: PermissionDenied ("invalid PDF password").
+        let bad_pw = PdfDocument::open_with_password(
+            Cursor::new(&encrypted),
+            "wrong",
+            Limits::default(),
+            &cancel,
+        )
+        .err()
+        .expect("wrong password must fail");
+        assert_eq!(bad_pw.kind(), io::ErrorKind::PermissionDenied);
+
+        let bad_bytes = PdfDocument::decrypt_bytes(
+            Cursor::new(&encrypted),
+            "wrong",
+            Limits::default(),
+            &cancel,
+        )
+        .err()
+        .expect("decrypt_bytes with wrong password must fail");
+        assert_eq!(bad_bytes.kind(), io::ErrorKind::PermissionDenied);
+
+        // Right password: opens cleanly and reports encrypted = true.
+        let unlocked = PdfDocument::open_with_password(
+            Cursor::new(&encrypted),
+            "secret",
+            Limits::default(),
+            &cancel,
+        )?;
+        assert!(unlocked.is_encrypted());
+        assert_eq!(unlocked.pages().len(), 1);
+
+        // decrypt_bytes returns standard plaintext PDF bytes usable by normal open() & edit pipelines.
+        let plain = PdfDocument::decrypt_bytes(
+            Cursor::new(&encrypted),
+            "secret",
+            Limits::default(),
+            &cancel,
+        )?;
+        let reopened = PdfDocument::open(Cursor::new(&plain), Limits::default(), &cancel)?;
+        assert!(!reopened.is_encrypted());
+        assert_eq!(reopened.pages().len(), 1);
         Ok(())
     }
 }

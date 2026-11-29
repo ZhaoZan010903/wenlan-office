@@ -1,6 +1,7 @@
 //! WordprocessingML package adapter. Existing parts retain their source envelope,
 //! encoding, relationship identifiers and unknown XML. Geometry stays integral.
 mod layout;
+mod markdown;
 mod objects;
 mod review;
 mod tree;
@@ -9,6 +10,7 @@ use crate::{
     preserve::wire,
 };
 pub use layout::*;
+pub use markdown::markdown_to_docx;
 pub use objects::*;
 pub use review::*;
 use sha2::{Digest, Sha256};
@@ -67,6 +69,215 @@ pub fn run(text: &str) -> Element {
 }
 pub fn paragraph(text: &str) -> Element {
     Element::word("p").with(run(text))
+}
+
+/// Declarative rich text run specification for incremental Word authoring and editing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RunSpec {
+    pub text: String,
+    pub family: Option<String>,
+    pub size_half_points: Option<u16>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Option<String>,
+    pub highlight: Option<String>,
+}
+
+impl RunSpec {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+    pub fn to_element(&self) -> Element {
+        let mut r = Element::word("r");
+        let mut rpr = Element::word("rPr");
+        let mut has_pr = false;
+        if let Some(fam) = &self.family {
+            rpr.push(
+                Element::word("rFonts")
+                    .with_attr("w:ascii", fam)
+                    .with_attr("w:hAnsi", fam)
+                    .with_attr("w:eastAsia", fam),
+            );
+            has_pr = true;
+        }
+        if self.bold {
+            rpr.push(Element::word("b"));
+            has_pr = true;
+        }
+        if self.italic {
+            rpr.push(Element::word("i"));
+            has_pr = true;
+        }
+        if self.underline {
+            rpr.push(Element::word("u").with_attr("w:val", "single"));
+            has_pr = true;
+        }
+        if self.strike {
+            rpr.push(Element::word("strike"));
+            has_pr = true;
+        }
+        if let Some(sz) = self.size_half_points {
+            let v = sz.clamp(2, 1600).to_string();
+            rpr.push(Element::word("sz").with_attr("w:val", &v));
+            rpr.push(Element::word("szCs").with_attr("w:val", &v));
+            has_pr = true;
+        }
+        if let Some(col) = &self.color {
+            let hex = col.trim_start_matches('#').to_ascii_uppercase();
+            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                rpr.push(Element::word("color").with_attr("w:val", &hex));
+                has_pr = true;
+            }
+        }
+        if let Some(hl) = &self.highlight {
+            let trimmed = hl.trim_start_matches('#');
+            if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                rpr.push(
+                    Element::word("shd")
+                        .with_attr("w:val", "clear")
+                        .with_attr("w:color", "auto")
+                        .with_attr("w:fill", trimmed.to_ascii_uppercase()),
+                );
+            } else if !trimmed.is_empty() {
+                rpr.push(Element::word("highlight").with_attr("w:val", trimmed));
+            }
+            has_pr = true;
+        }
+        if has_pr {
+            r.push(rpr);
+        }
+        let mut first = true;
+        for part in self.text.split('\n') {
+            if !first {
+                r.push(Element::word("br"));
+            }
+            first = false;
+            r.push(
+                Element::word("t")
+                    .with_attr("xml:space", "preserve")
+                    .with_text(part),
+            );
+        }
+        r
+    }
+}
+
+/// Build a Word `w:p` element from styled runs, optional alignment (`left`/`center`/`right`/`both`),
+/// and optional heading level (`1..=6`).
+pub fn build_paragraph(
+    runs: &[RunSpec],
+    alignment: Option<&str>,
+    heading_level: Option<u8>,
+) -> Element {
+    let mut p = Element::word("p");
+    let mut ppr = Element::word("pPr");
+    let mut has_ppr = false;
+    if let Some(level) = heading_level.filter(|l| (1..=6).contains(l)) {
+        ppr.push(Element::word("pStyle").with_attr("w:val", format!("Heading{level}")));
+        ppr.push(
+            Element::word("spacing")
+                .with_attr("w:before", "200")
+                .with_attr("w:after", "100"),
+        );
+        has_ppr = true;
+    }
+    if let Some(jc) = alignment {
+        let val = match jc {
+            "justify" | "both" => "both",
+            other => other,
+        };
+        ppr.push(Element::word("jc").with_attr("w:val", val));
+        has_ppr = true;
+    }
+    if has_ppr {
+        p.push(ppr);
+    }
+    for spec in runs {
+        p.push(spec.to_element());
+    }
+    p
+}
+
+/// Build a clean bordered `w:tbl` element from rows of cell strings and optional column widths in twips.
+pub fn build_table(
+    rows: &[Vec<String>],
+    column_widths_twips: Option<&[i64]>,
+    header_fill_hex: Option<&str>,
+) -> Element {
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let default_w = (9000 / max_cols as i64).max(720);
+    let widths: Vec<i64> = (0..max_cols)
+        .map(|i| {
+            column_widths_twips
+                .and_then(|w| w.get(i).copied())
+                .filter(|&w| w > 0)
+                .unwrap_or(default_w)
+        })
+        .collect();
+    let mut tbl = Element::word("tbl");
+    let border = |side: &str| {
+        Element::word(side)
+            .with_attr("w:val", "single")
+            .with_attr("w:sz", "4")
+            .with_attr("w:space", "0")
+            .with_attr("w:color", "CBD5E1")
+    };
+    tbl.push(
+        Element::word("tblPr").with(
+            Element::word("tblBorders")
+                .with(border("top"))
+                .with(border("left"))
+                .with(border("bottom"))
+                .with(border("right"))
+                .with(border("insideH"))
+                .with(border("insideV")),
+        ),
+    );
+    let mut grid = Element::word("tblGrid");
+    for &w in &widths {
+        grid.push(Element::word("gridCol").with_attr("w:w", w.to_string()));
+    }
+    tbl.push(grid);
+    for (r_idx, row) in rows.iter().enumerate() {
+        let mut tr = Element::word("tr");
+        if r_idx == 0 && header_fill_hex.is_some() {
+            tr.push(Element::word("trPr").with(Element::word("tblHeader")));
+        }
+        for c_idx in 0..max_cols {
+            let cell_text = row.get(c_idx).map(String::as_str).unwrap_or("");
+            let mut tc_pr = Element::word("tcPr").with(
+                Element::word("tcW")
+                    .with_attr("w:w", widths[c_idx].to_string())
+                    .with_attr("w:type", "dxa"),
+            );
+            if r_idx == 0 {
+                if let Some(fill) = header_fill_hex {
+                    tc_pr.push(
+                        Element::word("shd")
+                            .with_attr("w:val", "clear")
+                            .with_attr("w:color", "auto")
+                            .with_attr("w:fill", fill.trim_start_matches('#')),
+                    );
+                }
+            }
+            let spec = RunSpec {
+                text: cell_text.into(),
+                bold: r_idx == 0 && header_fill_hex.is_some(),
+                ..Default::default()
+            };
+            let tc = Element::word("tc")
+                .with(tc_pr)
+                .with(build_paragraph(&[spec], None, None));
+            tr.push(tc);
+        }
+        tbl.push(tr);
+    }
+    tbl
 }
 fn read_xml<R: Read + Seek>(
     pkg: &mut Package<R>,
@@ -258,6 +469,317 @@ impl Document {
         body.children.insert(at, Content::Element(block));
         Ok(())
     }
+
+    /// Count top-level content blocks (`w:p`, `w:tbl`, etc.) excluding the final `w:sectPr`.
+    pub fn body_block_count(&self) -> usize {
+        self.body()
+            .elements()
+            .filter(|e| !e.is("w", "sectPr"))
+            .count()
+    }
+
+    fn body_child_index(&self, block_index: usize) -> io::Result<usize> {
+        let mut seen = 0usize;
+        for (i, c) in self.body().children.iter().enumerate() {
+            if c.as_element().is_some_and(|e| !e.is("w", "sectPr")) {
+                if seen == block_index {
+                    return Ok(i);
+                }
+                seen += 1;
+            }
+        }
+        Err(invalid("Word block index out of range"))
+    }
+
+    /// Insert a block before `block_index` (or before final `w:sectPr` when `block_index >= count`).
+    pub fn insert_block_at(&mut self, block_index: usize, block: Element) -> io::Result<()> {
+        self.check_editable()?;
+        self.ensure_word_prefix()?;
+        let pos = match self.body_child_index(block_index) {
+            Ok(i) => i,
+            Err(_) => self
+                .body()
+                .children
+                .iter()
+                .position(|c| c.as_element().is_some_and(|e| e.is("w", "sectPr")))
+                .unwrap_or(self.body().children.len()),
+        };
+        self.body_mut()
+            .children
+            .insert(pos, Content::Element(block));
+        Ok(())
+    }
+
+    /// Delete the top-level body block at `block_index`. Keeps at least one empty paragraph.
+    pub fn delete_block(&mut self, block_index: usize) -> io::Result<()> {
+        self.check_editable()?;
+        let pos = self.body_child_index(block_index)?;
+        self.body_mut().children.remove(pos);
+        if self.body_block_count() == 0 {
+            self.insert_block(Element::word("p"))?;
+        }
+        Ok(())
+    }
+
+    /// Replace the runs (and optional alignment) of an existing paragraph block while
+    /// preserving its existing `w:pPr` style, spacing, indentation, and list properties.
+    pub fn replace_paragraph_runs(
+        &mut self,
+        block_index: usize,
+        runs: &[RunSpec],
+        alignment: Option<&str>,
+    ) -> io::Result<()> {
+        self.check_editable()?;
+        self.ensure_word_prefix()?;
+        let pos = self.body_child_index(block_index)?;
+        let Some(p) = self.body_mut().children[pos].as_element_mut() else {
+            return Err(invalid("expected Word paragraph element"));
+        };
+        if !p.is("w", "p") {
+            return Err(invalid("target block is not a Word paragraph"));
+        }
+        let mut ppr = p.child("w", "pPr").cloned();
+        if let Some(jc) = alignment {
+            let val = match jc {
+                "justify" | "both" => "both",
+                other => other,
+            };
+            let props = ppr.get_or_insert_with(|| Element::word("pPr"));
+            props
+                .children
+                .retain(|c| !c.as_element().is_some_and(|e| e.is("w", "jc")));
+            let jc_el = Content::Element(Element::word("jc").with_attr("w:val", val));
+            if let Some(rpr_pos) = props
+                .children
+                .iter()
+                .position(|c| c.as_element().is_some_and(|e| e.is("w", "rPr")))
+            {
+                props.children.insert(rpr_pos, jc_el);
+            } else {
+                props.children.push(jc_el);
+            }
+        }
+        p.children.clear();
+        if let Some(props) = ppr {
+            p.push(props);
+        }
+        for spec in runs {
+            p.push(spec.to_element());
+        }
+        Ok(())
+    }
+
+    /// Update a table cell's plain text in place, preserving `w:tcPr` width, merge, shading, and borders.
+    pub fn update_table_cell_text(
+        &mut self,
+        block_index: usize,
+        row_index: usize,
+        col_index: usize,
+        text: &str,
+    ) -> io::Result<()> {
+        self.update_table_cell_runs(
+            block_index,
+            row_index,
+            col_index,
+            &[RunSpec::plain(text)],
+            None,
+        )
+    }
+
+    /// Update a table cell with styled runs and optional alignment, preserving `w:tcPr` and `w:pPr`.
+    pub fn update_table_cell_runs(
+        &mut self,
+        block_index: usize,
+        row_index: usize,
+        col_index: usize,
+        runs: &[RunSpec],
+        alignment: Option<&str>,
+    ) -> io::Result<()> {
+        self.check_editable()?;
+        self.ensure_word_prefix()?;
+        let pos = self.body_child_index(block_index)?;
+        let Some(tbl) = self.body_mut().children[pos].as_element_mut() else {
+            return Err(invalid("expected Word table element"));
+        };
+        if !tbl.is("w", "tbl") {
+            return Err(invalid("target block is not a Word table"));
+        }
+        let mut r_seen = 0usize;
+        let mut target_tr = None;
+        for c in &mut tbl.children {
+            if c.as_element().is_some_and(|e| e.is("w", "tr")) {
+                if r_seen == row_index {
+                    target_tr = c.as_element_mut();
+                    break;
+                }
+                r_seen += 1;
+            }
+        }
+        let tr = target_tr.ok_or_else(|| invalid("table row index out of range"))?;
+        let mut c_seen = 0usize;
+        let mut target_tc = None;
+        for c in &mut tr.children {
+            if c.as_element().is_some_and(|e| e.is("w", "tc")) {
+                if c_seen == col_index {
+                    target_tc = c.as_element_mut();
+                    break;
+                }
+                c_seen += 1;
+            }
+        }
+        let tc = target_tc.ok_or_else(|| invalid("table column index out of range"))?;
+        let tc_pr = tc.child("w", "tcPr").cloned();
+        let mut existing_ppr = tc
+            .child("w", "p")
+            .and_then(|p| p.child("w", "pPr"))
+            .cloned();
+        if let Some(jc) = alignment {
+            let val = match jc {
+                "justify" | "both" => "both",
+                other => other,
+            };
+            let props = existing_ppr.get_or_insert_with(|| Element::word("pPr"));
+            props
+                .children
+                .retain(|c| !c.as_element().is_some_and(|e| e.is("w", "jc")));
+            props.push(Element::word("jc").with_attr("w:val", val));
+        }
+        let mut new_p = Element::word("p");
+        if let Some(ppr) = existing_ppr {
+            new_p.push(ppr);
+        }
+        for spec in runs {
+            new_p.push(spec.to_element());
+        }
+        tc.children.clear();
+        if let Some(pr) = tc_pr {
+            tc.push(pr);
+        }
+        tc.push(new_p);
+        Ok(())
+    }
+
+    /// Insert a styled paragraph at `at_block` (or end of body).
+    pub fn insert_paragraph(
+        &mut self,
+        at_block: Option<usize>,
+        runs: &[RunSpec],
+        alignment: Option<&str>,
+        heading_level: Option<u8>,
+    ) -> io::Result<()> {
+        let p = build_paragraph(runs, alignment, heading_level);
+        match at_block {
+            Some(i) => self.insert_block_at(i, p),
+            None => self.insert_block(p),
+        }
+    }
+
+    /// Insert a manual page break paragraph at `at_block` (or end of body).
+    pub fn insert_page_break(&mut self, at_block: Option<usize>) -> io::Result<()> {
+        let br = Element::word("p")
+            .with(Element::word("r").with(Element::word("br").with_attr("w:type", "page")));
+        match at_block {
+            Some(i) => self.insert_block_at(i, br),
+            None => self.insert_block(br),
+        }
+    }
+
+    /// Insert a bordered table at `at_block` (or end of body).
+    pub fn insert_table(
+        &mut self,
+        at_block: Option<usize>,
+        rows: &[Vec<String>],
+        column_widths_twips: Option<&[i64]>,
+    ) -> io::Result<()> {
+        let tbl = build_table(rows, column_widths_twips, Some("EEF2F6"));
+        match at_block {
+            Some(i) => self.insert_block_at(i, tbl),
+            None => self.insert_block(tbl),
+        }
+    }
+
+    /// Insert a display paragraph containing an OMath `<m:oMath>` or `<m:oMathPara>` fragment.
+    pub fn insert_omath(&mut self, at_block: Option<usize>, omath_xml: &str) -> io::Result<()> {
+        let wrapped = format!("<w:p xmlns:w=\"{WORD}\" xmlns:m=\"{MATH}\">{omath_xml}</w:p>");
+        let mut budget = 10_000usize;
+        let (p, _) = tree::parse(&wrapped, 64, &mut budget)?;
+        match at_block {
+            Some(i) => self.insert_block_at(i, p),
+            None => self.insert_block(p),
+        }
+    }
+
+    /// Embed a PNG/JPEG image part and insert an inline DrawingML picture paragraph.
+    pub fn insert_inline_picture(
+        &mut self,
+        at_block: Option<usize>,
+        path: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        width_emu: i64,
+        height_emu: i64,
+    ) -> io::Result<String> {
+        let rid = self.add_image(path, mime, bytes)?;
+        let cx = width_emu.max(91_440);
+        let cy = height_emu.max(91_440);
+        let doc_id = (self.additions.len() + 1) as u32;
+        let xml = format!(
+            "<w:p xmlns:w=\"{WORD}\" xmlns:r=\"{REL}\" xmlns:wp=\"{WPD}\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_id}\" name=\"Picture {doc_id}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"{doc_id}\" name=\"Picture {doc_id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+        );
+        let mut budget = 10_000usize;
+        let (p, _) = tree::parse(&xml, 64, &mut budget)?;
+        match at_block {
+            Some(i) => self.insert_block_at(i, p)?,
+            None => self.insert_block(p)?,
+        }
+        Ok(rid)
+    }
+
+    /// Update final section page margins (`[top, right, bottom, left]` in twips) and/or orientation.
+    pub fn set_page_layout(
+        &mut self,
+        margins_twips: Option<[i64; 4]>,
+        landscape: Option<bool>,
+    ) -> io::Result<()> {
+        self.check_editable()?;
+        self.ensure_word_prefix()?;
+        let current = self
+            .body()
+            .child("w", "sectPr")
+            .map(Section::read)
+            .transpose()?
+            .unwrap_or_default();
+        let mut sec = current;
+        if let Some([t, r, b, l]) = margins_twips {
+            sec.set_authoring_margins([Twips(t), Twips(r), Twips(b), Twips(l)]);
+        }
+        if let Some(is_land) = landscape {
+            let w = sec.width.map(|v| v.0).unwrap_or(11906);
+            let h = sec.height.map(|v| v.0).unwrap_or(16838);
+            let (short, long) = (w.min(h), w.max(h));
+            if is_land {
+                sec.width = Some(Twips(long));
+                sec.height = Some(Twips(short));
+                sec.orientation = Some("landscape".into());
+            } else {
+                sec.width = Some(Twips(short));
+                sec.height = Some(Twips(long));
+                sec.orientation = None;
+            }
+        }
+        let updated = sec.element();
+        let body = self.body_mut();
+        if let Some(pos) = body
+            .children
+            .iter()
+            .position(|c| c.as_element().is_some_and(|e| e.is("w", "sectPr")))
+        {
+            body.children[pos] = Content::Element(updated);
+        } else {
+            body.children.push(Content::Element(updated));
+        }
+        Ok(())
+    }
     pub fn relation(&self, id: &str) -> Option<&crate::opc::Relation> {
         self.known_relationships.iter().find(|r| r.id == id)
     }
@@ -433,4 +955,59 @@ fn default_run_style() -> Element {
         )
         .with(Element::word("sz").with_attr("w:val", "21"))
         .with(Element::word("szCs").with_attr("w:val", "21"))
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::opc::Limits;
+    use std::io::Cursor;
+
+    #[test]
+    fn incremental_word_editing_runs_tables_media_omath_and_page_layout() -> io::Result<()> {
+        let mut doc = Document::new();
+        doc.replace_paragraph_runs(
+            0,
+            &[
+                RunSpec::plain("前缀 "),
+                RunSpec {
+                    text: "加粗红字".into(),
+                    bold: true,
+                    underline: true,
+                    color: Some("#C83E37".into()),
+                    size_half_points: Some(28),
+                    ..Default::default()
+                },
+            ],
+            Some("center"),
+        )?;
+        doc.insert_table(
+            None,
+            &[
+                vec!["名称".into(), "数值".into()],
+                vec!["收入".into(), "100".into()],
+            ],
+            Some(&[3000, 3000]),
+        )?;
+        doc.update_table_cell_text(1, 1, 1, "200")?;
+        doc.insert_page_break(None)?;
+        doc.insert_omath(None, "<m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath>")?;
+        doc.set_page_layout(Some([1440, 1440, 1440, 1440]), Some(true))?;
+        assert_eq!(doc.body_block_count(), 4);
+
+        let mut bytes = Vec::new();
+        doc.write_new(&mut bytes)?;
+        let mut pkg = Package::open(Cursor::new(bytes), Limits::default())?;
+        let reopened = Document::read(&mut pkg)?;
+        let tbl = reopened
+            .body()
+            .children_named("w", "tbl")
+            .next()
+            .expect("table persisted");
+        let parsed = reopened.parse_table(tbl)?;
+        assert_eq!(parsed.rows[1].cells[1].text, "200");
+        let secs = reopened.sections()?;
+        assert_eq!(secs[0].orientation.as_deref(), Some("landscape"));
+        Ok(())
+    }
 }

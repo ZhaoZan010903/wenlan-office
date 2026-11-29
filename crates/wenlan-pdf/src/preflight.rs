@@ -20,7 +20,7 @@ fn number(bytes: &[u8]) -> Option<usize> {
 }
 
 mod envelope;
-pub(super) use envelope::envelope;
+pub(super) use envelope::{envelope, envelope_with_options};
 
 fn charge(left: &mut usize, n: usize, why: &str) -> io::Result<()> {
     *left = left.checked_sub(n).ok_or_else(|| invalid(why))?;

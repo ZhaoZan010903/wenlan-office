@@ -489,6 +489,7 @@ impl Shell {
             Target::File(path, dir) => {
                 let f = |l, k, i, c| ctx(l, k, i, Event::FileOp(path.clone(), *dir, c));
                 let supported = *dir
+                    || wenlan_app::office::legacy::import_extension(path)
                     || path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1027,6 +1028,7 @@ impl Shell {
                 ("重新打开原件", Msg::Context(Event::DiskVersion(*id))),
                 ("继续编辑", Msg::Cancel),
             ],
+            Modal::PdfPassword { .. } => vec![("解锁", Msg::Confirm), ("取消", Msg::Cancel)],
             Modal::Info { .. } | Modal::Shortcuts => vec![("关闭", Msg::Cancel)],
             _ => vec![("确定", Msg::Confirm), ("取消", Msg::Cancel)],
         }
@@ -1057,7 +1059,10 @@ impl Shell {
                     return Ok(Some(self.context_event(Event::Discard(*id))?));
                 }
             }
-            input = matches!(m, Modal::Form { .. } | Modal::Search { .. });
+            input = matches!(
+                m,
+                Modal::Form { .. } | Modal::Search { .. } | Modal::PdfPassword { .. }
+            );
             let mut list = Vec::new();
             if let Modal::Encoding { choices, .. } = m {
                 list.extend(choices.iter().map(|e| Msg::ChooseEncoding(*e)));

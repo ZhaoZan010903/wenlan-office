@@ -317,11 +317,14 @@ impl Shell {
             main.into()
         }
     }
-    pub(in crate::shell) fn file_cards(&self, in_folder: bool) -> [(&'static str, Icon, Act); 3] {
+    pub(in crate::shell) fn file_cards(&self, in_folder: bool) -> [(&'static str, Icon, Act); 6] {
         [
+            ("Word 文档", Icon::Word, "docx"),
+            ("Excel 工作簿", Icon::Excel, "xlsx"),
+            ("PPT 演示", Icon::Ppt, "pptx"),
+            ("PDF 文档", Icon::Pdf, "pdf"),
             ("Markdown", Icon::Markdown, "md"),
             ("TXT 文本", Icon::Txt, "txt"),
-            ("PDF 文档", Icon::Pdf, "pdf"),
         ]
         .map(|(title, icon, ext)| {
             let action = if in_folder {

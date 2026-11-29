@@ -41,6 +41,14 @@ impl Shell {
         if !self.text_focus || !self.window_focus {
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Body::Office(p) = &self.tab().body
+            && self.attached
+            && let Some(snap) = p.snapshot(self.dpi)
+        {
+            platform::sync(snap).map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
         if let Some(i) = self.index(self.active)
             && let Body::Writing(w) = &self.tabs[i].body
         {
@@ -62,6 +70,12 @@ impl Shell {
         if self.attached && self.composing {
             platform::cancel().map_err(anyhow::Error::msg)?;
             let _ = platform::drain();
+        }
+        if self.composing
+            && let Some(i) = self.index(self.active)
+            && let Body::Office(p) = &mut self.tabs[i].body
+        {
+            p.ime(platform::ImeEvent::Cancel);
         }
         self.composing = false;
         self.ime = None;
@@ -97,17 +111,6 @@ impl Shell {
                 let Some(i) = self.index(self.active) else {
                     continue;
                 };
-                let Some(Tab {
-                    body: Body::Writing(w),
-                    ..
-                }) = self.tabs.get_mut(i)
-                else {
-                    continue;
-                };
-                if self.ime.is_none() {
-                    self.ime = Some(w.input_window()?)
-                }
-                let ctx = self.ime.clone().context("输入会话已结束")?;
                 if std::env::var_os("WENLAN_PROBE_MICROSOFT_PINYIN").is_some()
                     && let Some(path) = std::env::var_os("WENLAN_STEP6_IME_TRACE")
                 {
@@ -141,6 +144,30 @@ impl Shell {
                         }
                     }
                 }
+                if let Body::Office(p) = &mut self.tabs[i].body {
+                    self.composing = matches!(
+                        &e,
+                        platform::ImeEvent::Start { .. } | platform::ImeEvent::Preedit { .. }
+                    ) || (self.composing
+                        && matches!(
+                            &e,
+                            platform::ImeEvent::Selection { .. } | platform::ImeEvent::Trace(_)
+                        ));
+                    p.ime(e);
+                    changed = true;
+                    continue;
+                }
+                let Some(Tab {
+                    body: Body::Writing(w),
+                    ..
+                }) = self.tabs.get_mut(i)
+                else {
+                    continue;
+                };
+                if self.ime.is_none() {
+                    self.ime = Some(w.input_window()?)
+                }
+                let ctx = self.ime.clone().context("输入会话已结束")?;
                 match e {
                     platform::ImeEvent::Start { selection } => {
                         w.ime_select(&ctx, selection, false)?;
@@ -179,7 +206,8 @@ impl Shell {
                 }
             }
             if changed {
-                self.reframe()?
+                self.reframe()?;
+                self.sync_input()?;
             }
         }
         Ok(())
@@ -382,6 +410,12 @@ impl Shell {
                         self.reframe()?
                     }
                     return Ok(Task::none());
+                }
+                if status != iced::event::Status::Captured
+                    && let Body::Office(p) = &self.tab().body
+                    && let Some(m) = p.key_message(k)
+                {
+                    return self.office_action(self.active, m);
                 }
                 if let Some(c) = commands::shortcut(self.scope(), key, modifiers) {
                     if status == iced::event::Status::Captured

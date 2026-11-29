@@ -27,6 +27,79 @@ fn show_page(preview: &mut Preview, page: usize) -> io::Result<()> {
     Ok(())
 }
 #[test]
+fn word_edit_history_and_page_navigation_follow_the_active_paragraph() -> io::Result<()> {
+    let mut doc = docx::Document::new();
+    doc.replace_paragraph_runs(0, &[docx::RunSpec::plain("首页")], None)?;
+    doc.insert_page_break(None)?;
+    doc.insert_paragraph(None, &[docx::RunSpec::plain("下页")], None, None)?;
+    let mut bytes = Vec::new();
+    doc.write_new(&mut bytes)?;
+    let mut p = Preview::desktop(FileFormat::Docx, Cursor::new(bytes))?;
+    let dispatch = |p: &mut Preview, m| -> io::Result<()> {
+        if let Some(job) = p.update(m)? {
+            p.update(job.run())?;
+        }
+        Ok(())
+    };
+    dispatch(&mut p, Message::Word(WordEvent::Page(1)))?;
+    assert_eq!(p.current_page(), 1);
+    assert_eq!(p.word.as_ref().unwrap().value()?, "下页");
+    dispatch(&mut p, Message::Word(WordEvent::Cmd(WordCmd::Bold)))?;
+    dispatch(
+        &mut p,
+        Message::Word(WordEvent::Cmd(WordCmd::Color(OfficeColor::Blue))),
+    )?;
+    dispatch(
+        &mut p,
+        Message::Word(WordEvent::Cmd(WordCmd::Highlight(OfficeColor::Yellow))),
+    )?;
+    dispatch(&mut p, Message::Clipboard("追加".into()))?;
+    let repaint = p
+        .take_word_layout(std::time::Instant::now() + std::time::Duration::from_secs(1))
+        .unwrap();
+    p.update(repaint.run())?;
+    assert!(p.has_entry() && p.current_page() == 1);
+    let (list, _) =
+        crate::render::editor_list(&p.entry.as_ref().unwrap().scene()).map_err(invalid)?;
+    assert!(
+        list.items
+            .iter()
+            .any(|item| matches!(&item.command, DrawCommand::Glyphs(run)
+        if run.text.contains("追加") && run.paint == paint([35, 75, 122])))
+    );
+    assert!(
+        list.items
+            .iter()
+            .any(|item| matches!(&item.command, DrawCommand::Path(path)
+        if path.fill == Some(paint([255, 255, 0]))))
+    );
+    let target = p.word.as_ref().unwrap().target;
+    dispatch(&mut p, Message::Word(WordEvent::Choose(target)))?;
+    let text_runs = |p: &Preview| -> io::Result<Vec<(String, bool)>> {
+        let mut pkg =
+            wenlan_ooxml::opc::Package::open(Cursor::new(p.bytes()?), Default::default())?;
+        let doc = docx::Document::read(&mut pkg)?;
+        let para = doc.body().elements().nth(target.block).unwrap();
+        Ok(doc
+            .resolved_runs(para)?
+            .into_iter()
+            .map(|r| (r.text, r.style.bold))
+            .collect())
+    };
+    assert_eq!(
+        text_runs(&p)?,
+        [("下页".into(), false), ("追加".into(), true)]
+    );
+    p.entry.as_mut().unwrap().editor.select_acp(2..4);
+    dispatch(&mut p, Message::Word(WordEvent::Cmd(WordCmd::Bold)))?;
+    assert!(text_runs(&p)?.iter().all(|(_, bold)| !bold));
+    dispatch(&mut p, Message::Undo(false))?;
+    assert!(text_runs(&p)?.last().unwrap().1);
+    dispatch(&mut p, Message::Undo(true))?;
+    assert!(text_runs(&p)?.iter().all(|(_, bold)| !bold));
+    Ok(())
+}
+#[test]
 fn word_page_break_table_and_image_survive_screen_and_searchable_pdf() -> io::Result<()> {
     let mut source = docx::Document::new();
     source.insert_block(docx::paragraph("FirstWord"))?;

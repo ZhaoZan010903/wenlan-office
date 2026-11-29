@@ -31,7 +31,8 @@ impl Shell {
                 add("新建纯文本", Msg::Act(Act::NewFile("txt".into())));
                 add("打开…    Ctrl+O", cmd(Command::Open));
                 add(
-                    if matches!(tab.body, Body::Office(_)) {
+                    if matches!(&tab.body, Body::Office(p) if !p.editable() || p.import_notice.is_some())
+                    {
                         "保存副本…    Ctrl+S"
                     } else if matches!(tab.body, Body::Pdf(_)) {
                         "保存副本…    Ctrl+S"
@@ -57,9 +58,7 @@ impl Shell {
                         Msg::Office(id, wenlan_app::office::Message::ExportPdf),
                     );
                 }
-                if !matches!(tab.body, Body::Office(_)) {
-                    add("打印…    Ctrl+P", cmd(Command::Print));
-                }
+                add("打印…    Ctrl+P", cmd(Command::Print));
                 add("原件备份", Msg::Act(Act::Nav(Nav::Backups)));
 
                 add("关闭文稿    Ctrl+W", cmd(Command::Close));
@@ -535,13 +534,38 @@ impl Shell {
                 }
             }
             Body::Office(p) => {
+                if let Some(pages) = p.word_page_controls(&self.ui) {
+                    r = r.push(pages.map(move |m| Msg::Office(id, m)));
+                }
                 r = r
                     .push(self.ui.label(p.status(), 12., T::ImportantText))
                     .push(Space::new().width(Fill));
                 if !self.notice.is_empty() {
                     r = r.push(self.ui.label(&self.notice, 12., T::ImportantText));
                 }
-                r = r.push(self.ui.label("只读预览", 12., T::SecondaryText));
+                if let Some(percent) = p.sheet_zoom() {
+                    use wenlan_app::office::{Message as O, SheetEvent as S};
+                    let id = self.active;
+                    let zoom = move |value| Msg::Office(id, O::Sheet(S::Zoom(value)));
+                    r = r
+                        .push(self.small_button("−", zoom(percent.saturating_sub(10)), false))
+                        .push(
+                            iced::widget::slider(50..=200, percent, zoom)
+                                .step(5u16)
+                                .width(80),
+                        )
+                        .push(self.small_button("＋", zoom(percent + 10), false))
+                        .push(self.ui.label(format!("{percent}%"), 12., T::SecondaryText));
+                }
+                r = r.push(self.ui.label(
+                    if p.editable() {
+                        "可编辑"
+                    } else {
+                        "兼容预览"
+                    },
+                    12.,
+                    T::SecondaryText,
+                ));
             }
             _ => {
                 r = r.push(self.ui.label(&self.notice, 12., T::ImportantText));

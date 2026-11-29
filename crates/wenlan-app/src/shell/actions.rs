@@ -33,6 +33,8 @@ impl Shell {
                 let i = self.index(self.active).context("未找到当前文稿")?;
                 if let Body::Writing(w) = &mut self.tabs[i].body {
                     w.ribbon_tab = index;
+                } else if let Body::Office(p) = &mut self.tabs[i].body {
+                    p.ribbon_tab = index;
                 }
                 self.collapsed = false;
             }
@@ -302,6 +304,26 @@ id))
         };
         match m {
             Modal::PageMenu(_) => Ok(Task::none()),
+            Modal::PdfPassword { path, value, .. } => {
+                let restoring = self.desktop.restore_waiting
+                    && self.desktop.restore_current.as_ref() == Some(&path);
+                let profile = self.profile.clone();
+                Ok(Task::perform(
+                    async move {
+                        Delivery::new(
+                            files::load_with_password(&profile, &path, None, Some(&value))
+                                .map_err(|e| format!("无法解锁「{}」\\n{e:#}", path.display())),
+                        )
+                    },
+                    move |r| {
+                        if restoring {
+                            Msg::RestoreLoaded(r)
+                        } else {
+                            Msg::Loaded(r)
+                        }
+                    },
+                ))
+            }
             Modal::Encoding { path, chosen, .. } => {
                 match self.interactions.reload_encoding.take() {
                     Some(id) => self.reload_disk(id, Some(chosen)),
@@ -519,6 +541,28 @@ id))
         Ok(t)
     }
     pub(super) fn command(&mut self, c: Command) -> Result<Task<Msg>> {
+        let active = self.active;
+        if let Body::Office(p) = &self.tab().body
+            && p.editable()
+        {
+            use wenlan_app::office::Message as O;
+            match c {
+                Command::Copy => return Ok(clipboard::write(p.copy_text()?)),
+                Command::Cut => {
+                    let copy = clipboard::write(p.copy_text()?);
+                    return Ok(Task::batch([copy, self.office_action(active, O::Cut)?]));
+                }
+                Command::Paste => {
+                    return Ok(clipboard::read().map(move |v: Option<String>| {
+                        Msg::Office(active, O::Clipboard(v.unwrap_or_default()))
+                    }));
+                }
+                Command::Undo | Command::Redo => {
+                    return self.office_action(active, O::Undo(c == Command::Redo));
+                }
+                _ => {}
+            }
+        }
         if let Some(task) = self.extra_command(c)? {
             return Ok(task);
         }
@@ -536,22 +580,24 @@ id))
             Command::Save => {
                 if matches!(self.tab().body, Body::Pdf(_)) {
                     self.pdf_msg(id, PdfMessage::SaveCopy)
-                } else if matches!(self.tab().body, Body::Office(_)) {
+                } else if matches!(&self.tab().body, Body::Office(p) if !p.editable() || p.import_notice.is_some())
+                {
                     self.save_as(id)
                 } else {
                     self.persist(id, true)
                 }
             }
             Command::SaveAs => self.save_as(id),
-            Command::Print if matches!(self.tab().body, Body::Pdf(_) | Body::Writing(_)) => self
-                .show_modal(Modal::Confirm {
+            Command::Print if !matches!(self.tab().body, Body::Home) => {
+                self.show_modal(Modal::Confirm {
                     title: "打印文稿".into(),
                     detail: format!(
                         "把《{}》的当前内容交给 Windows 打印程序？系统可能直接使用默认打印机。",
                         self.tab().title
                     ),
                     action: Confirm::Print(id),
-                }),
+                })
+            }
             Command::Close => self.request_close(id),
             Command::Ribbon => {
                 self.ribbon = Some(0);
@@ -643,7 +689,16 @@ id))
                     Ok(())
                 })
             }
-            _ => return Ok(Task::none()),
+            Body::Office(p) => {
+                let p = p.clone();
+                let path = dir.join(name).with_extension("pdf");
+                Box::new(move || {
+                    p.export_pdf(&path, &AtomicBool::new(false))?;
+                    platform::print_file(&path)?;
+                    Ok(())
+                })
+            }
+            Body::Home => return Ok(Task::none()),
         };
         self.external_busy += 1;
         self.focus(self.writer_present())?;
@@ -817,7 +872,51 @@ id))
         let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
+        if matches!(
+            msg,
+            Message::Slide(wenlan_app::office::SlideEvent::Cmd(
+                wenlan_app::office::SlideCmd::Show(_) | wenlan_app::office::SlideCmd::Stop
+            ))
+        ) {
+            let Body::Office(p) = &mut self.tabs[i].body else {
+                return Ok(Task::none());
+            };
+            let job = p.update(msg)?;
+            let on = p.presenting();
+            self.focus(false)?;
+            let mode = self
+                .window
+                .map(|win| {
+                    window::set_mode(
+                        win,
+                        if on {
+                            window::Mode::Fullscreen
+                        } else {
+                            window::Mode::Windowed
+                        },
+                    )
+                })
+                .unwrap_or_else(Task::none);
+            let render = job
+                .map(|job| Task::perform(async move { job.run() }, move |m| Msg::Office(id, m)))
+                .unwrap_or_else(Task::none);
+            return Ok(Task::batch([mode, render]));
+        }
         match msg {
+            Message::Word(wenlan_app::office::WordEvent::Cmd(
+                wenlan_app::office::WordCmd::Picture,
+            )) => self.pick_path(DialogKind::Open, move |s, path| {
+                let file = s.db()?.import_source(&path)?;
+                let mut bytes = Vec::new();
+                file.take((32 << 20) + 1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() <= 32 << 20, "图片超过 32 MiB");
+                s.office_action(
+                    id,
+                    Message::Word(wenlan_app::office::WordEvent::Cmd(
+                        wenlan_app::office::WordCmd::PictureData(Arc::new(bytes)),
+                    )),
+                )
+            }),
             Message::SaveAs => self.save_as(id),
             Message::ExportPdf => {
                 let name = Path::new(&self.tabs[i].title).with_extension("pdf");
@@ -838,9 +937,17 @@ id))
                 if let Body::Office(p) = &mut self.tabs[i].body
                     && let Some(job) = p.update(other)?
                 {
+                    let editing = p.has_entry();
+                    if id == self.active {
+                        self.focus(editing)?;
+                    }
                     return Ok(Task::perform(async move { job.run() }, move |m| {
                         Msg::Office(id, m)
                     }));
+                }
+                if id == self.active {
+                    let editing = matches!(&self.tab().body,Body::Office(p) if p.has_entry());
+                    self.focus(editing)?;
                 }
                 Ok(Task::none())
             }

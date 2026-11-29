@@ -1,0 +1,686 @@
+//! PresentationML theme palette resolution, slide tables (`a:tbl`), bullets, and
+//! editable slide operations (add/duplicate/delete/move slides, shape text & delete).
+use super::*;
+
+/// One cell inside a PowerPoint `a:tbl` table shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlideTableCell {
+    pub text: String,
+    pub col_span: usize,
+    pub row_span: usize,
+    pub h_merge: bool,
+    pub v_merge: bool,
+    pub fill: Option<String>,
+    pub bold: bool,
+    pub align: Option<String>,
+}
+
+/// Parsed PowerPoint table inside a `<p:graphicFrame>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlideTable {
+    pub object_id: ObjectId,
+    pub name: String,
+    pub geometry: Option<Geometry>,
+    pub col_widths: Vec<i64>,
+    pub rows: Vec<Vec<SlideTableCell>>,
+}
+
+/// Resolve a slide's `theme1.xml` color scheme + master `p:clrMap` into `slot -> 6-digit RGB hex`.
+pub(super) fn read_theme_colors<Rd: Read + Seek>(
+    pres: &mut Presentation<Rd>,
+    master_part: &str,
+) -> io::Result<BTreeMap<String, String>> {
+    let mut base_palette = default_theme_palette();
+    if let Some(theme_part) = one_rel(&pres.base, master_part, "theme")? {
+        if let Ok(t) = pres.tree(&theme_part) {
+            if let Some(scheme) = t.under(0, A, "clrScheme") {
+                for &child in &t.nodes[scheme].children {
+                    let slot = t.nodes[child].name.clone();
+                    if let Some(srgb) = t.direct(child, A, "srgbClr") {
+                        if let Some(val) = t.nodes[srgb].attr("val") {
+                            base_palette.insert(slot, val.to_ascii_uppercase());
+                        }
+                    } else if let Some(sys) = t.direct(child, A, "sysClr") {
+                        if let Some(val) = t.nodes[sys].attr("lastClr").or(t.nodes[sys].attr("val"))
+                        {
+                            if val.len() == 6 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                base_palette.insert(slot, val.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Apply slideMaster's `p:clrMap` aliases (e.g. bg1->lt1, tx1->dk1, bg2->lt2, tx2->dk2).
+    let mut resolved = base_palette.clone();
+    if let Ok(master_tree) = pres.tree(master_part) {
+        if let Some(cmap) = master_tree.direct(0, P, "clrMap") {
+            for alias in [
+                "bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4", "accent5",
+                "accent6", "hlink", "folHlink",
+            ] {
+                if let Some(target) = master_tree.nodes[cmap].attr(alias) {
+                    if let Some(rgb) = base_palette.get(target) {
+                        resolved.insert(alias.into(), rgb.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (alias, target) in [
+        ("bg1", "lt1"),
+        ("tx1", "dk1"),
+        ("bg2", "lt2"),
+        ("tx2", "dk2"),
+    ] {
+        if !resolved.contains_key(alias) {
+            if let Some(rgb) = resolved.get(target).cloned() {
+                resolved.insert(alias.into(), rgb);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn default_theme_palette() -> BTreeMap<String, String> {
+    [
+        ("dk1", "0F172A"),
+        ("lt1", "FFFFFF"),
+        ("dk2", "475569"),
+        ("lt2", "F1F5F9"),
+        ("accent1", "234B7A"),
+        ("accent2", "1E6146"),
+        ("accent3", "B54A2E"),
+        ("accent4", "593E8A"),
+        ("accent5", "49535E"),
+        ("accent6", "3B82F6"),
+        ("hlink", "1D4ED8"),
+        ("folHlink", "6D28D9"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect()
+}
+
+pub(super) fn resolve_color_ref(raw: &str, theme: &BTreeMap<String, String>) -> String {
+    if let Some(slot) = raw.strip_prefix("scheme:") {
+        theme.get(slot).cloned().unwrap_or_else(|| raw.to_owned())
+    } else {
+        raw.to_owned()
+    }
+}
+
+pub(super) fn apply_theme_to_layer(layer: &mut Layer, theme: &BTreeMap<String, String>) {
+    if let Some(bg) = &mut layer.background {
+        *bg = resolve_color_ref(bg, theme);
+    }
+    for obj in &mut layer.objects {
+        if let Some(f) = &mut obj.fill {
+            *f = resolve_color_ref(f, theme);
+        }
+        if let Some(s) = &mut obj.stroke {
+            *s = resolve_color_ref(s, theme);
+        }
+        for p in &mut obj.paragraphs {
+            if let Some(c) = &mut p.default_style.color {
+                *c = resolve_color_ref(c, theme);
+            }
+            for r in &mut p.runs {
+                if let Some(c) = &mut r.style.color {
+                    *c = resolve_color_ref(c, theme);
+                }
+            }
+        }
+    }
+}
+
+/// Extract structured `a:tbl` tables from a slide XML tree with theme colors resolved.
+pub(super) fn read_slide_tables(
+    t: &Tree,
+    theme: &BTreeMap<String, String>,
+) -> io::Result<Vec<SlideTable>> {
+    let mut tables = Vec::new();
+    let tree_id = sp_tree(t)?;
+    for &child in &t.nodes[tree_id].children {
+        if !t.nodes[child].is(P, "graphicFrame") {
+            continue;
+        }
+        let Some(tbl) = t.under(child, A, "tbl") else {
+            continue;
+        };
+        let cnv = t.under(child, P, "cNvPr");
+        let object_id = cnv
+            .and_then(|j| t.nodes[j].num::<u32>("id").ok())
+            .map(ObjectId)
+            .unwrap_or(ObjectId(0));
+        let name = cnv
+            .and_then(|j| t.nodes[j].attr("name"))
+            .unwrap_or("Table")
+            .to_owned();
+        let geometry = t.direct(child, P, "xfrm").and_then(|x| {
+            let o = t.direct(x, A, "off")?;
+            let e = t.direct(x, A, "ext")?;
+            Some(Geometry {
+                x: t.nodes[o].num("x").ok()?,
+                y: t.nodes[o].num("y").ok()?,
+                cx: t.nodes[e].num("cx").ok()?,
+                cy: t.nodes[e].num("cy").ok()?,
+                rotation: t.nodes[x]
+                    .attr("rot")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            })
+        });
+        let col_widths = t
+            .direct(tbl, A, "tblGrid")
+            .into_iter()
+            .flat_map(|g| t.all(g, A, "gridCol"))
+            .filter_map(|c| t.nodes[c].num::<i64>("w").ok())
+            .collect();
+        let mut rows = Vec::new();
+        for tr in t.all(tbl, A, "tr") {
+            let mut cells = Vec::new();
+            for tc in t.all(tr, A, "tc") {
+                let n = &t.nodes[tc];
+                let col_span = n
+                    .attr("gridSpan")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let row_span = n
+                    .attr("rowSpan")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let h_merge = matches!(n.attr("hMerge"), Some("1" | "true"));
+                let v_merge = matches!(n.attr("vMerge"), Some("1" | "true"));
+                let fill = t
+                    .direct(tc, A, "tcPr")
+                    .and_then(|pr| t.direct(pr, A, "solidFill"))
+                    .and_then(|sf| {
+                        if let Some(srgb) = t.direct(sf, A, "srgbClr") {
+                            t.nodes[srgb].attr("val").map(|v| v.to_ascii_uppercase())
+                        } else if let Some(sc) = t.direct(sf, A, "schemeClr") {
+                            let slot = t.nodes[sc].attr("val")?;
+                            Some(resolve_color_ref(&format!("scheme:{slot}"), theme))
+                        } else {
+                            None
+                        }
+                    });
+                let mut paras = Vec::new();
+                let mut align = None;
+                let mut all_bold = true;
+                let mut any_text = false;
+                if let Some(tx_body) = t.direct(tc, A, "txBody") {
+                    for p in t.all(tx_body, A, "p") {
+                        if align.is_none() {
+                            align = t
+                                .direct(p, A, "pPr")
+                                .and_then(|j| t.nodes[j].attr("algn"))
+                                .map(str::to_owned);
+                        }
+                        let mut line = String::new();
+                        for r in t.all(p, A, "r") {
+                            if let Some(tn) = t.direct(r, A, "t") {
+                                let txt = t.text(tn)?;
+                                if !txt.is_empty() {
+                                    any_text = true;
+                                    let is_b = t
+                                        .direct(r, A, "rPr")
+                                        .and_then(|rp| t.nodes[rp].attr("b"))
+                                        .is_some_and(|v| matches!(v, "1" | "true"));
+                                    all_bold &= is_b;
+                                    line.push_str(&txt);
+                                }
+                            }
+                        }
+                        if !line.is_empty() {
+                            paras.push(line);
+                        }
+                    }
+                }
+                cells.push(SlideTableCell {
+                    text: paras.join("\n"),
+                    col_span,
+                    row_span,
+                    h_merge,
+                    v_merge,
+                    fill,
+                    bold: any_text && all_bold,
+                    align,
+                });
+            }
+            rows.push(cells);
+        }
+        tables.push(SlideTable {
+            object_id,
+            name,
+            geometry,
+            col_widths,
+            rows,
+        });
+    }
+    Ok(tables)
+}
+
+/// Extract bullet / auto-number prefixes keyed by `(ObjectId, paragraph_index)`.
+pub(super) fn read_paragraph_bullets(t: &Tree) -> io::Result<BTreeMap<(ObjectId, usize), String>> {
+    let mut out = BTreeMap::new();
+    let tree_id = sp_tree(t)?;
+    for &child in &t.nodes[tree_id].children {
+        if !t.nodes[child].is(P, "sp") {
+            continue;
+        }
+        let Some(cnv) = t.under(child, P, "cNvPr") else {
+            continue;
+        };
+        let Ok(oid) = t.nodes[cnv].num::<u32>("id").map(ObjectId) else {
+            continue;
+        };
+        let Some(body) = t.direct(child, P, "txBody") else {
+            continue;
+        };
+        let mut auto_counter: BTreeMap<u8, u32> = BTreeMap::new();
+        for (p_idx, p) in t.all(body, A, "p").into_iter().enumerate() {
+            let Some(ppr) = t.direct(p, A, "pPr") else {
+                continue;
+            };
+            if t.direct(ppr, A, "buNone").is_some() {
+                continue;
+            }
+            let lvl = t.nodes[ppr]
+                .attr("lvl")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            if let Some(bu) = t.direct(ppr, A, "buChar") {
+                let raw = t.nodes[bu].attr("char").unwrap_or("•");
+                let sym = if raw.is_empty()
+                    || raw.chars().all(|c| c.is_control() || c as u32 >= 0xF000)
+                {
+                    "•"
+                } else {
+                    raw
+                };
+                out.insert((oid, p_idx), sym.to_owned());
+            } else if let Some(bu_num) = t.direct(ppr, A, "buAutoNum") {
+                let start = t.nodes[bu_num]
+                    .attr("startAt")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let num = match auto_counter.get(&lvl) {
+                    Some(&prev) => prev + 1,
+                    None => start,
+                };
+                auto_counter.insert(lvl, num);
+                out.insert((oid, p_idx), format!("{num}."));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl<Rd: Read + Seek> Presentation<Rd> {
+    /// Resolve `theme1.xml` colors (`dk1/lt1/dk2/lt2/accent1..6/bg1/tx1/hlink/folHlink`) for `page`.
+    pub fn theme_colors(&mut self, page: PageId) -> io::Result<BTreeMap<String, String>> {
+        let master = self.slide(page)?.master.clone();
+        read_theme_colors(self, &master)
+    }
+
+    /// Extract structured tables (`a:tbl`) on `page` with theme colors resolved.
+    pub fn slide_tables(&mut self, page: PageId) -> io::Result<Vec<SlideTable>> {
+        let info = self.slide(page)?.clone();
+        let theme = read_theme_colors(self, &info.master)?;
+        let t = self.tree(&info.part)?;
+        read_slide_tables(&t, &theme)
+    }
+
+    /// Extract paragraph bullet/auto-number prefixes keyed by `(ObjectId, paragraph_index)`.
+    pub fn paragraph_bullets(
+        &mut self,
+        page: PageId,
+    ) -> io::Result<BTreeMap<(ObjectId, usize), String>> {
+        let part = self.slide(page)?.part.clone();
+        let t = self.tree(&part)?;
+        read_paragraph_bullets(&t)
+    }
+
+    /// Allocate the next unused `ObjectId` on a slide part.
+    pub fn next_object_id(&mut self, part: &str) -> io::Result<ObjectId> {
+        let t = self.tree(part)?;
+        let tree = sp_tree(&t)?;
+        let max_id = t
+            .descendants(tree)
+            .filter(|&i| t.nodes[i].is(P, "cNvPr"))
+            .filter_map(|i| t.nodes[i].num::<u32>("id").ok())
+            .max()
+            .unwrap_or(1);
+        Ok(ObjectId(max_id.saturating_add(1).max(2)))
+    }
+
+    /// Replace all paragraph text inside a shape cleanly (supports multi-line `\n` edits).
+    pub fn set_shape_text(&mut self, part: &str, object: ObjectId, text: &str) -> io::Result<()> {
+        let t = self.tree(part)?;
+        let shape = object_node(&t, object)?;
+        let body = tx(&t, shape)?;
+        let paragraphs = t.all(body, A, "p");
+        // Preserve first run's style when rebuilding paragraphs.
+        let template_rpr = paragraphs
+            .first()
+            .and_then(|&p| t.down(p, &[(A, "r"), (A, "rPr")]))
+            .map(|rpr| t.raw(rpr).to_owned());
+        let template_ppr = paragraphs
+            .first()
+            .and_then(|&p| t.direct(p, A, "pPr"))
+            .map(|ppr| t.raw(ppr).to_owned());
+        let mut rebuilt = String::new();
+        for line in text.split('\n') {
+            rebuilt.push_str(&format!("<a:p xmlns:a=\"{A}\">"));
+            if let Some(ppr) = &template_ppr {
+                rebuilt.push_str(ppr);
+            }
+            rebuilt.push_str("<a:r>");
+            if let Some(rpr) = &template_rpr {
+                rebuilt.push_str(rpr);
+            }
+            rebuilt.push_str(&format!("<a:t>{}</a:t></a:r></a:p>", esc(line)));
+        }
+        let rebuilt = t.dialect(rebuilt);
+        if let (Some(&first_p), Some(&last_p)) = (paragraphs.first(), paragraphs.last()) {
+            let range = t.nodes[first_p].full.start..t.nodes[last_p].full.end;
+            self.store(part, apply(t.xml, vec![(range, rebuilt)])?)
+        } else {
+            let at = t.nodes[body].inside.end;
+            self.store(part, apply(t.xml, vec![(at..at, rebuilt)])?)
+        }
+    }
+
+    /// Delete a shape or picture object from a slide part.
+    pub fn delete_shape(&mut self, part: &str, object: ObjectId) -> io::Result<()> {
+        let t = self.tree(part)?;
+        let node = object_node(&t, object)?;
+        let range = t.nodes[node].full.clone();
+        self.store(part, apply(t.xml, vec![(range, String::new())])?)
+    }
+
+    /// Append a new editable slide (with title and body boxes) inheriting the deck's first layout.
+    pub fn add_blank_slide(&mut self, title: &str, body: &str) -> io::Result<PageId> {
+        if self.protected || self.base.is_signed() {
+            return Err(invalid("protected presentation is read-only"));
+        }
+        let (layout, master) = match self.pages.first() {
+            Some(first) => (first.layout.clone(), first.master.clone()),
+            None => return Err(invalid("presentation has no layout to inherit")),
+        };
+        let next_id = PageId(
+            self.pages
+                .iter()
+                .map(|s| s.id.0)
+                .max()
+                .unwrap_or(255)
+                .saturating_add(1)
+                .max(256),
+        );
+        let part = self.alloc_part("ppt/slides/wenlanSlide");
+        let main = self.main.clone();
+        let rid = self.alloc_rid(&main, "rIdWenLanSlide");
+        let main_tree = self.tree(&main)?;
+        let ns = main_tree.dialect(format!("xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\""));
+        let rel_base = if ns.contains("purl.oclc.org") {
+            "http://purl.oclc.org/ooxml/officeDocument/relationships"
+        } else {
+            R
+        };
+        let draft = SlideDraft::new(next_id, LayoutKind::Body, title, body, "");
+        let slide_xml = format!(
+            "<p:sld {ns}><p:cSld>{}</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>",
+            author::tree_xml(&draft.objects)?
+        );
+        self.insert_slide_entry(
+            main_tree, &main, next_id, &rid, &part, &layout, &master, rel_base, slide_xml,
+        )?;
+        Ok(next_id)
+    }
+
+    /// Duplicate an existing slide (XML shapes and styling) right after the source slide.
+    pub fn duplicate_slide(&mut self, page: PageId) -> io::Result<PageId> {
+        if self.protected || self.base.is_signed() {
+            return Err(invalid("protected presentation is read-only"));
+        }
+        let info = self.slide(page)?.clone();
+        let src_xml = self.tree(&info.part)?.xml;
+        let next_id = PageId(
+            self.pages
+                .iter()
+                .map(|s| s.id.0)
+                .max()
+                .unwrap_or(255)
+                .saturating_add(1)
+                .max(256),
+        );
+        let part = self.alloc_part("ppt/slides/wenlanSlide");
+        let main = self.main.clone();
+        let rid = self.alloc_rid(&main, "rIdWenLanSlide");
+        let main_tree = self.tree(&main)?;
+        let ns = main_tree.dialect(format!("xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\""));
+        let rel_base = if ns.contains("purl.oclc.org") {
+            "http://purl.oclc.org/ooxml/officeDocument/relationships"
+        } else {
+            R
+        };
+        // Copy image relationships belonging to the duplicated slide (both original and newly staged).
+        let mut copied_rels: Vec<(String, String, String, String)> = Vec::new();
+        for rel in self.base.relationships(&info.part) {
+            if !rel.external && is_rel(&rel.kind, "image") {
+                copied_rels.push((
+                    part.clone(),
+                    rel.id.clone(),
+                    rel.kind.clone(),
+                    rel.target.clone(),
+                ));
+            }
+        }
+        for (src, id, kind, target) in &self.new_rels {
+            if src == &info.part && is_rel(kind, "image") {
+                copied_rels.push((part.clone(), id.clone(), kind.clone(), target.clone()));
+            }
+        }
+        for pic in &self.pictures {
+            if pic.owner == info.part {
+                copied_rels.push((
+                    part.clone(),
+                    pic.rid.clone(),
+                    format!("{rel_base}/image"),
+                    pic.target.clone(),
+                ));
+            }
+        }
+        self.new_rels.extend(copied_rels);
+        self.insert_slide_entry(
+            main_tree,
+            &main,
+            next_id,
+            &rid,
+            &part,
+            &info.layout,
+            &info.master,
+            rel_base,
+            src_xml,
+        )?;
+        // Move newly appended slide right after source slide.
+        if let Some(src_idx) = self.pages.iter().position(|s| s.id == page) {
+            let target = (src_idx + 1).min(self.pages.len().saturating_sub(1));
+            self.move_slide(next_id, target)?;
+        }
+        Ok(next_id)
+    }
+
+    /// Remove a slide from the deck's presentation slide list (requires >= 2 slides).
+    pub fn delete_slide(&mut self, page: PageId) -> io::Result<()> {
+        if self.protected || self.base.is_signed() {
+            return Err(invalid("protected presentation is read-only"));
+        }
+        if self.pages.len() <= 1 {
+            return Err(invalid("presentation must retain at least one slide"));
+        }
+        let pos = self
+            .pages
+            .iter()
+            .position(|s| s.id == page)
+            .ok_or_else(|| invalid("unknown slide identity"))?;
+        let main = self.main.clone();
+        let t = self.tree(&main)?;
+        let list = t
+            .direct(0, P, "sldIdLst")
+            .ok_or_else(|| invalid("missing slide list"))?;
+        let nodes = t.all(list, P, "sldId");
+        let target_node = *nodes
+            .get(pos)
+            .ok_or_else(|| invalid("slide list out of sync"))?;
+        let range = t.nodes[target_node].full.clone();
+        self.store(&main, apply(t.xml, vec![(range, String::new())])?)?;
+        self.pages.remove(pos);
+        Ok(())
+    }
+
+    /// Move `page` to zero-based `target_index` cleanly.
+    pub fn move_slide(&mut self, page: PageId, target_index: usize) -> io::Result<()> {
+        let mut order: Vec<PageId> = self.pages.iter().map(|s| s.id).collect();
+        let Some(from) = order.iter().position(|&id| id == page) else {
+            return Err(invalid("unknown slide identity"));
+        };
+        let to = target_index.min(order.len().saturating_sub(1));
+        if from == to {
+            return Ok(());
+        }
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.reorder(&order)
+    }
+
+    fn alloc_part(&self, stem: &str) -> String {
+        for n in 1u64..1_000_000 {
+            let p = format!("{stem}{n}.xml");
+            if !self.new_parts.contains_key(&p)
+                && !self.base.names().any(|s| s.eq_ignore_ascii_case(&p))
+            {
+                return p;
+            }
+        }
+        format!("{stem}Overflow.xml")
+    }
+
+    fn alloc_rid(&self, src: &str, prefix: &str) -> String {
+        for n in 1u64..1_000_000 {
+            let id = format!("{prefix}{n}");
+            if !self.base.relationships(src).iter().any(|r| r.id == id)
+                && !self
+                    .new_rels
+                    .iter()
+                    .any(|(s, i, _, _)| s == src && i == &id)
+            {
+                return id;
+            }
+        }
+        format!("{prefix}Overflow")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_slide_entry(
+        &mut self,
+        main_tree: Tree,
+        main: &str,
+        next_id: PageId,
+        rid: &str,
+        part: &str,
+        layout: &str,
+        master: &str,
+        rel_base: &str,
+        slide_xml: String,
+    ) -> io::Result<()> {
+        let entry = format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", next_id.0);
+        let updated_main = if let Some(list) = main_tree.direct(0, P, "sldIdLst") {
+            let at = main_tree.nodes[list].inside.end;
+            apply(main_tree.xml, vec![(at..at, entry)])?
+        } else {
+            let at = main_tree
+                .direct(0, P, "sldSz")
+                .map(|i| main_tree.nodes[i].full.start)
+                .unwrap_or(main_tree.nodes[0].inside.end);
+            let frag = main_tree.dialect(format!(
+                "<p:sldIdLst xmlns:p=\"{P}\" xmlns:r=\"{R}\">{entry}</p:sldIdLst>"
+            ));
+            apply(main_tree.xml, vec![(at..at, frag)])?
+        };
+        self.new_parts.insert(
+            part.into(),
+            "application/vnd.openxmlformats-officedocument.presentationml.slide+xml".into(),
+        );
+        self.dirty.insert(part.into(), slide_xml);
+        self.dirty.insert(main.into(), updated_main);
+        self.new_rels.push((
+            main.into(),
+            rid.into(),
+            format!("{rel_base}/slide"),
+            part.into(),
+        ));
+        self.new_rels.push((
+            part.into(),
+            "rIdLayout".into(),
+            format!("{rel_base}/slideLayout"),
+            layout.into(),
+        ));
+        self.pages.push(SlideInfo {
+            id: next_id,
+            part: part.into(),
+            layout: layout.into(),
+            master: master.into(),
+            notes: None,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn resolves_theme_colors_and_edits_slides_tables_and_bullets() -> io::Result<()> {
+        let deck = DeckBuilder::default();
+        let mut buf = Vec::new();
+        deck.write(&mut buf)?;
+        let mut pres = Presentation::open(Cursor::new(buf), Limits::default())?;
+        let first = pres.slides()[0].id;
+        let palette = pres.theme_colors(first)?;
+        assert_eq!(palette.get("accent1").map(String::as_str), Some("1E40AF"));
+        assert_eq!(palette.get("bg1").map(String::as_str), Some("FFFFFF"));
+
+        let added = pres.add_blank_slide("第二页标题", "正文内容")?;
+        assert_eq!(pres.slides().len(), 2);
+        let added_part = pres.slide(added)?.part.clone();
+        pres.set_shape_text(&added_part, ObjectId(2), "更新后的标题\n副标题")?;
+        let layer = pres.resolved_layer(added)?;
+        assert!(
+            layer
+                .objects
+                .iter()
+                .any(|o| o.text().contains("更新后的标题"))
+        );
+
+        let dup = pres.duplicate_slide(added)?;
+        assert_eq!(pres.slides().len(), 3);
+        pres.move_slide(dup, 0)?;
+        assert_eq!(pres.slides()[0].id, dup);
+        pres.delete_slide(dup)?;
+        assert_eq!(pres.slides().len(), 2);
+
+        let digest = pres.digest();
+        let mut out = Vec::new();
+        pres.write_copy(digest, &mut out)?;
+        let reopened = Presentation::open(Cursor::new(out), Limits::default())?;
+        assert_eq!(reopened.slides().len(), 2);
+        Ok(())
+    }
+}

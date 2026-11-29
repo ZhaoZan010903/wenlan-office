@@ -2,6 +2,7 @@
 mod author;
 mod notes;
 mod shape;
+mod theme;
 mod timing;
 mod xml;
 use crate::opc::{Limits, Package, Parts, invalid};
@@ -15,6 +16,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
 };
+pub use theme::{SlideTable, SlideTableCell};
 pub use timing::{Effect, EffectKind, MotionSegment, Transition, TransitionKind, Trigger};
 use wenlan_model::id::{FileId, SlideId, SlideObjectId};
 use xml::*;
@@ -435,6 +437,7 @@ impl<Rd: Read + Seek> Presentation<Rd> {
                 }
             }
         }
+        let master_part = parts.master.clone();
         let mut owners = Vec::new();
         if slide.show_master_shapes {
             let mut shared: Vec<_> = if layout.show_master_shapes {
@@ -457,7 +460,9 @@ impl<Rd: Read + Seek> Presentation<Rd> {
             shared.append(&mut slide.objects);
             slide.objects = shared;
         }
+        let theme = theme::read_theme_colors(self, &master_part)?;
         owners.resize(slide.objects.len(), parts.part);
+        theme::apply_theme_to_layer(&mut slide, &theme);
         Ok((slide, owners))
     }
     pub fn set_run(

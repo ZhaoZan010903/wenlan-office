@@ -73,3 +73,43 @@
 | 66 | `Print` | `print.svg` | 快捷栏 · 打印 |
 | 67 | `Collapse` | `collapse.svg` | 工作栏 · 收起功能区 |
 | 68 | `Expand` | `expand.svg` | 工作栏 · 展开功能区 |
+
+## Wave 2 新增 Office 图标（35 枚，总计 103 枚）
+
+| # | `UiIcon` 枚举 | 文件名 | 语义用途 |
+| --- | --- | --- | --- |
+| 69 | `MergeCells` | `merge-cells.svg` | 表格 · 合并居中 |
+| 70 | `FontColor` | `font-color.svg` | 格式 · 字体颜色 |
+| 71 | `FillColor` | `fill-color.svg` | 格式 · 填充底色 |
+| 72 | `Currency` | `currency.svg` | 数字 · 货币 ¥ |
+| 73 | `Percent` | `percent.svg` | 数字 · 百分比 % |
+| 74 | `DecimalIncrease` | `decimal-increase.svg` | 数字 · 增加小数位 |
+| 75 | `DecimalDecrease` | `decimal-decrease.svg` | 数字 · 减少小数位 |
+| 76 | `AutoSum` | `auto-sum.svg` | 公式 · 自动求和 |
+| 77 | `FunctionLibrary` | `function-library.svg` | 公式 · 函数库 fx |
+| 78 | `SortDescending` | `sort-descending.svg` | 数据 · 降序排列 |
+| 79 | `Filter` | `filter.svg` | 数据 · 筛选 |
+| 80 | `FreezeRow` | `freeze-row.svg` | 视图 · 冻结首行 |
+| 81 | `FreezeColumn` | `freeze-column.svg` | 视图 · 冻结首列 |
+| 82 | `SheetAdd` | `sheet-add.svg` | 工作表 · 新建工作表 |
+| 83 | `SheetRename` | `sheet-rename.svg` | 工作表 · 重命名工作表 |
+| 84 | `SheetDelete` | `sheet-delete.svg` | 工作表 · 删除工作表 |
+| 85 | `MacroView` | `macro-view.svg` | 工作簿 · VBA 宏查看 |
+| 86 | `FontSize` | `font-size.svg` | 字体 · 字号 |
+| 87 | `Justify` | `justify.svg` | 段落 · 两端对齐 |
+| 88 | `Styles` | `styles.svg` | 段落 · 样式画廊 |
+| 89 | `PageBreak` | `page-break.svg` | 插入 · 分页符 |
+| 90 | `Margins` | `margins.svg` | 页面布局 · 页边距 |
+| 91 | `Orientation` | `orientation.svg` | 页面布局 · 纸张方向 |
+| 92 | `Ruler` | `ruler.svg` | 视图 · 水平标尺 |
+| 93 | `ZoomIn` | `zoom-in.svg` | 视图 · 放大 |
+| 94 | `ZoomOut` | `zoom-out.svg` | 视图 · 缩小 |
+| 95 | `SlideNew` | `slide-new.svg` | 演示 · 新建幻灯片 |
+| 96 | `SlideDuplicate` | `slide-duplicate.svg` | 演示 · 复制幻灯片 |
+| 97 | `SlideDelete` | `slide-delete.svg` | 演示 · 删除幻灯片 |
+| 98 | `Shape` | `shape.svg` | 演示 · 插入形状 |
+| 99 | `TextBox` | `text-box.svg` | 演示 · 插入文本框 |
+| 100 | `SlideTheme` | `slide-theme.svg` | 演示 · 主题配色 |
+| 101 | `SlideShow` | `slide-show.svg` | 放映 · 从头放映 |
+| 102 | `SlideShowCurrent` | `slide-show-current.svg` | 放映 · 从当前页放映 |
+| 103 | `SpeakerNotes` | `speaker-notes.svg` | 演示 · 演讲者备注 |

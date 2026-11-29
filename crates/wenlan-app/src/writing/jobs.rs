@@ -679,56 +679,15 @@ impl Writing {
         destination: impl Into<crate::local::ExportDestination>,
     ) -> io::Result<Effect> {
         let destination = destination.into();
-        use wenlan_ooxml::docx::{self, Element as E};
+        self.sync_images()?;
+        let refs = self.image_refs.clone();
+        let images = self.image_bytes.clone();
         let source = self
             .source()
             .ok_or_else(|| invalid("请选择 Markdown 文稿"))?
             .to_owned();
         Ok(self.worker("正在导出 Word…", move |cancel, progress| {
-            let mut out = docx::Document::new();
-            let mut doc = markdown::Document::open_with_disk(source, false)?;
-            for i in 0..doc.blocks().len() {
-                progress.store(
-                    (i * 100 / doc.blocks().len().max(1)) as u64,
-                    Ordering::Relaxed,
-                );
-                if cancel.load(Ordering::Acquire) {
-                    return Err(invalid("已取消导出"));
-                }
-                let Some(projection) = doc.print_blocks(i..i + 1)?.into_iter().next() else {
-                    continue;
-                };
-                let mut p = E::word("p");
-                if let BlockKind::Heading(n) = projection.kind {
-                    p.push(
-                        E::word("pPr")
-                            .with(E::word("pStyle").with_attr("w:val", format!("Heading{n}")))
-                            .with(E::word("outlineLvl").with_attr("w:val", (n - 1).to_string())),
-                    );
-                }
-                if projection.pieces.is_empty() {
-                    p.push(docx::run(&projection.text));
-                }
-                for piece in projection.pieces {
-                    let mut props = E::word("rPr");
-                    for style in &piece.marks {
-                        match style {
-                            markdown::InlineKind::Strong => props.push(E::word("b")),
-                            markdown::InlineKind::Emphasis => props.push(E::word("i")),
-                            markdown::InlineKind::Strike => props.push(E::word("strike")),
-                            _ => {}
-                        }
-                    }
-                    p.push(
-                        E::word("r").with(props).with(
-                            E::word("t")
-                                .with_attr("xml:space", "preserve")
-                                .with_text(piece.text),
-                        ),
-                    );
-                }
-                out.insert_block(p)?;
-            }
+            let out = super::word_export::document(&source, &refs, &images, cancel, progress)?;
             destination.write(|path| {
                 let mut temp = tempfile::NamedTempFile::new_in(
                     path.parent().ok_or_else(|| invalid("缺少输出目录"))?,

@@ -33,11 +33,32 @@ fn ribbon_and_quick_history_follow_current_pdf_state() {
     let _ = p.update(M::Redo);
     assert!(!p.history_available(true));
 }
+#[test]
+fn scrolling_thumbnail_sidebar_can_reach_last_page_with_bounded_renders() -> io::Result<()> {
+    let mut view = desk();
+    while view.page_count() < 24 {
+        let _ = view.append(Cursor::new(sample()))?;
+    }
+    view.sidebar = true;
+    view.outlines = false;
+    let count = view.page_count();
+    let _ = view.update(PdfMessage::ThumbnailViewport(0., 400.));
+    prepare(&mut view)?;
+    assert!(view.scene.thumbs.iter().any(|(i, _)| *i == 0));
+    let _ = view.update(PdfMessage::ThumbnailViewport(
+        (count - 3) as f32 * 122.,
+        400.,
+    ));
+    prepare(&mut view)?;
+    assert!(view.scene.thumbs.iter().any(|(i, _)| *i == count - 1));
+    assert!(view.scene.thumbs.len() <= 7 && view.scene.thumbs.iter().all(|(i, _)| *i >= count - 4));
+    Ok(())
+}
 fn prepare(view: &mut PdfView) -> io::Result<()> {
     let job = RenderJob::new(
         &view.history.sheets,
         &view.layout,
-        view.page,
+        view.thumbnail_range(),
         view.dpi,
         &view.scene,
         view.cache.clone(),
@@ -230,7 +251,7 @@ fn layer_annotation_and_neighbor_thumbnail_failures_keep_visible_page_ink() -> i
     let job = RenderJob::new(
         &view.history.sheets,
         &view.layout,
-        0,
+        0..2,
         1.,
         &view.scene,
         view.cache.clone(),

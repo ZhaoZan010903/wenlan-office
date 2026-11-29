@@ -549,7 +549,9 @@ impl Shell {
                 // Keep the file center's path spelling after it validates the original selection.
                 let path = match &item {
                     files::Loaded::Disk { binding, .. } => &binding.file.path,
-                    files::Loaded::Encoding(path, ..) => path,
+                    files::Loaded::Encoding(path, ..)
+                    | files::Loaded::Import(path, ..)
+                    | files::Loaded::Password(path, _) => path,
                 };
                 if self.desktop.restore_active == self.desktop.restore_current {
                     self.desktop.restore_active = Some(path.clone());
@@ -572,7 +574,7 @@ impl Shell {
                 .push(format!("无法打开「{}」：{error:#}", file.to_string_lossy()));
             Task::none()
         });
-        if matches!(&self.modal,Some(Modal::Encoding{path,..}) if Some(path)==self.desktop.restore_current.as_ref())
+        if matches!(&self.modal,Some(Modal::Encoding{path,..}|Modal::PdfPassword{path,..}) if Some(path)==self.desktop.restore_current.as_ref())
         {
             self.desktop.restore_waiting = true;
             Ok(task)

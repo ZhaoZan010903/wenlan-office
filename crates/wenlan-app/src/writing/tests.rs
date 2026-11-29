@@ -676,6 +676,24 @@ fn markdown_assets_require_verified_local_roots_and_match_theme_raster() -> Test
 }
 
 #[test]
+fn markdown_word_export_keeps_rich_runs_links_tables_and_fenced_code() -> Test {
+    let dir = tempdir()?;
+    let output = dir.path().join("实施记录.docx");
+    let mut writer = Writing::markdown("# 实施记录\n\n**结果**与[链接](https://example.org/report)\n\n|产品|状态|\n|---|---|\n|桌面|完成|\n\n~~~rust\nfn main() {}\n~~~".into())?;
+    let job = writer.start_word_export(output.clone())?;
+    finish(&mut writer, job)?;
+    let mut pkg =
+        wenlan_ooxml::opc::Package::open(std::fs::File::open(output)?, Default::default())?;
+    let doc = wenlan_ooxml::docx::Document::read(&mut pkg)?;
+    let body = doc.try_body()?;
+    assert_eq!(body.descendants("w", "tbl").len(), 1);
+    assert!(!body.descendants("w", "hyperlink").is_empty());
+    assert!(!body.descendants("w", "b").is_empty());
+    assert!(body.text().contains("fn main() {}"));
+    Ok(())
+}
+
+#[test]
 fn export_writes_a_pdf_with_searchable_chinese_and_a_real_outline() -> Test {
     let dir = tempdir()?;
     let output = dir.path().join("文澜报告.pdf");

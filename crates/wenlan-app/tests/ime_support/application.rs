@@ -461,6 +461,253 @@ fn desktop_probe_replaces_selection_and_undoes_exactly_once()
     Ok(())
 }
 
+fn wait_slide(
+    hwnd: HWND,
+    size: (i32, i32),
+    color: Option<[u8; 3]>,
+) -> anyhow::Result<frame::Frame> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let captured = frame::Frame::capture(hwnd)?;
+        if (captured.w, captured.h) == size {
+            let index = ((captured.h as usize * 9 / 10) * captured.w as usize
+                + captured.w as usize / 2)
+                * 4;
+            let bgr = &captured.bgra[index..index + 3];
+            if color.is_none_or(|rgb| {
+                [bgr[2], bgr[1], bgr[0]]
+                    .into_iter()
+                    .zip(rgb)
+                    .all(|(a, b)| a.abs_diff(b) < 12)
+            }) {
+                return Ok(captured);
+            }
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "放映未显示预期页面，目标 {size:?} / {color:?}，实测 {}×{}",
+            captured.w,
+            captured.h
+        );
+        thread::sleep(Duration::from_millis(160));
+    }
+}
+#[allow(
+    unsafe_code,
+    reason = "Read the active worker's monitor dimensions using its verified HWND"
+)]
+fn verify_show_keys(hwnd: HWND) -> anyhow::Result<()> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let window = frame::Frame::capture(hwnd)?;
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: hwnd belongs to the worker. GetMonitorInfoW only writes to this live stack object.
+    unsafe {
+        GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .ok()?;
+    }
+    let rect = monitor.rcMonitor;
+    let fullscreen = (rect.right - rect.left, rect.bottom - rect.top);
+    let first = Some([205, 241, 210]);
+    let second = Some([231, 210, 170]);
+    key(hwnd, VK_F5.0)?;
+    wait_slide(hwnd, fullscreen, first)?.save("F5第一页")?;
+    key(hwnd, VK_RIGHT.0)?;
+    wait_slide(hwnd, fullscreen, second)?;
+    key(hwnd, VK_LEFT.0)?;
+    wait_slide(hwnd, fullscreen, first)?;
+    key(hwnd, VK_SPACE.0)?;
+    wait_slide(hwnd, fullscreen, second)?;
+    key(hwnd, VK_ESCAPE.0)?;
+    wait_slide(hwnd, (window.w, window.h), None)?;
+    chord(hwnd, &[VK_SHIFT.0, VK_F5.0])?;
+    wait_slide(hwnd, fullscreen, second)?.save("Shift-F5当前页")?;
+    key(hwnd, VK_ESCAPE.0)?;
+    wait_slide(hwnd, (window.w, window.h), None)?;
+    println!(
+        "F5 / Right / Left / Space / Esc / Shift+F5 / Esc verified by owned client dimensions and slide pixels: {fullscreen:?}"
+    );
+    Ok(())
+}
+
+/// Confirm the text that was actually serialized, including shared spreadsheet strings.
+fn office_contains(path: &std::path::Path, text: &str) -> anyhow::Result<bool> {
+    use wenlan_ooxml::{docx::Document, opc::Package, pptx::Presentation, xlsx::Spreadsheet};
+    let file = std::fs::File::open(path)?;
+    if path.extension().is_some_and(|v| v == "pptx") {
+        let mut deck = Presentation::open(file, Default::default())?;
+        let page = deck.slides()[0].id;
+        return Ok(deck
+            .resolved_layer(page)?
+            .objects
+            .iter()
+            .any(|s| s.text().contains(text)));
+    }
+    let mut package = Package::open(file, Default::default())?;
+    if path.extension().is_some_and(|v| v == "docx") {
+        Ok(Document::read(&mut package)?
+            .try_body()?
+            .text()
+            .contains(text))
+    } else {
+        Ok(Spreadsheet::read(&mut package)?
+            .sheets
+            .iter()
+            .any(|s| s.cells.values().any(|v| v.value.to_string().contains(text))))
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and the installed Microsoft Pinyin profile"]
+#[allow(
+    unsafe_code,
+    reason = "Identify the test worker by its PID and route ordinary keyboard input only while that HWND owns focus"
+)]
+fn desktop_office_pinyin_commits_and_persists_in_all_three_packages() -> anyhow::Result<()> {
+    use wenlan_app::local::Local;
+    use wenlan_ooxml::{
+        docx::Document,
+        pptx::DeckBuilder,
+        xlsx::{Spreadsheet, Worksheet},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("documents");
+    let profile = temp.path().join("profile");
+    std::fs::create_dir(&root)?;
+    Local::open(&profile)?.select_root(&root)?;
+    let exe = std::env::var_os("WENLAN_IME_APP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_wenlan-app")));
+    let evidence = std::env::var_os("WENLAN_IME_EVIDENCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| temp.path().into());
+    std::fs::create_dir_all(&evidence)?;
+    // SAFETY: The foreground window is captured only to restore it on drop.
+    let old = unsafe { GetForegroundWindow() };
+    let mut previous: Option<Worker> = None;
+    for (ext, screen) in [
+        ("xlsx", "16-excel-edit"),
+        ("docx", "17-word-edit"),
+        ("pptx", "18-slides-edit"),
+    ] {
+        let path = root.join(format!("办公输入.{ext}"));
+        let mut bytes = Vec::new();
+        match ext {
+            "xlsx" => Spreadsheet::new(Worksheet::new(
+                wenlan_model::id::SheetId::from_u128(1)?,
+                "工作表1",
+                "xl/worksheets/sheet1.xml",
+            ))
+            .write(&mut bytes)?,
+            "docx" => Document::new().write_new(&mut bytes)?,
+            _ => {
+                use wenlan_ooxml::pptx::{LayoutKind, PageId, SlideDraft};
+                let mut deck = DeckBuilder::default();
+                let mut first = SlideDraft::new(PageId(256), LayoutKind::Cover, "首页", "", "");
+                first.background = Some("CDF1D2".into());
+                let mut second = SlideDraft::new(PageId(257), LayoutKind::Body, "第二页", "", "");
+                second.background = Some("E7D2AA".into());
+                deck.slides = vec![first, second];
+                deck.write(&mut bytes)?;
+            }
+        };
+        std::fs::write(&path, bytes)?;
+        let trace = evidence.join(format!("{ext}-tsf.log"));
+        std::fs::write(&trace, [])?;
+        let frames = temp.path().join(ext);
+        let mut cmd = Command::new(&exe);
+        if std::env::var_os("WENLAN_IME_SOFTWARE").is_some() {
+            cmd.arg("--software").env("ICED_BACKEND", "tiny-skia");
+        }
+        let child = cmd
+            .args(["--desktop-worker", "--measure-step6"])
+            .arg(&frames)
+            .args(["--capture-hold-ms", "120000", "--profile"])
+            .arg(&profile)
+            .arg(&path)
+            .env("WENLAN_PROBE_MICROSOFT_PINYIN", "1")
+            .env("WENLAN_STEP6_IME_TRACE", &trace)
+            .spawn()?;
+        let mut worker = Worker(child, HWND::default(), old);
+        let pid = worker.0.id();
+        anyhow::ensure!(
+            wait_log(
+                &frames.join(format!("{screen}.json")),
+                Duration::from_secs(35),
+                |s| {
+                    serde_json::from_str::<serde_json::Value>(s)
+                        .is_ok_and(|m| m["pid"] == pid && m["screen"] == screen)
+                }
+            ),
+            "{ext} editor did not reach its own window"
+        );
+        let mut found = (pid, HWND::default());
+        // SAFETY: EnumWindows only borrows this stack record synchronously.
+        unsafe {
+            EnumWindows(
+                Some(find),
+                LPARAM((&mut found as *mut (u32, HWND)) as isize),
+            )
+            .ok();
+        }
+        let hwnd = found.1;
+        anyhow::ensure!(!hwnd.is_invalid(), "{ext}: missing owned HWND");
+        worker.1 = hwnd;
+        activate_hit_checked(hwnd, true)?;
+        drop(previous.take());
+        key(hwnd, VK_F2.0)?;
+        thread::sleep(Duration::from_millis(420));
+        key(hwnd, b'N'.into())?;
+        let started = |s: &str| s.lines().any(|l| l.ends_with(" Start"));
+        if !wait_log(&trace, Duration::from_secs(2), started) {
+            chord(hwnd, &[VK_CONTROL.0, b'Z'.into()])?;
+            key(hwnd, VK_SHIFT.0)?;
+            thread::sleep(Duration::from_millis(300));
+            key(hwnd, b'N'.into())?;
+        }
+        anyhow::ensure!(
+            wait_log(&trace, Duration::from_secs(6), started),
+            "{ext}: no Microsoft Pinyin composition"
+        );
+        for ch in b"IHAO" {
+            key(hwnd, (*ch).into())?;
+            thread::sleep(Duration::from_millis(190));
+        }
+        key(hwnd, VK_SPACE.0)?;
+        anyhow::ensure!(
+            wait_log(&trace, Duration::from_secs(6), |s| s
+                .lines()
+                .any(|l| l.ends_with(" Commit"))),
+            "{ext}: no TSF commit"
+        );
+        chord(hwnd, &[VK_CONTROL.0, b'S'.into()])?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !office_contains(&path, "你好").unwrap_or(false) {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{ext}: package reopened without committed text"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::copy(&path, evidence.join(format!("中文输入回读.{ext}")))?;
+        if ext == "pptx" {
+            verify_show_keys(hwnd)?;
+        }
+        println!(
+            "{ext} PID {pid}: TSF Start / Preedit / Commit; Ctrl+S; reopened package contains 你好"
+        );
+        previous = Some(worker);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop and the installed Microsoft Pinyin profile"]
 #[allow(

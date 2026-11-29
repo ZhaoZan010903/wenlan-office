@@ -1,9 +1,17 @@
-//! Read-only Office pages. The screen and searchable PDF share a native display list.
+//! Editable Office documents and compatibility previews share the native print display lists.
+mod entry;
+pub mod legacy;
+pub mod workbook;
+pub use workbook::{SheetCmd, SheetEvent};
 mod sheets;
+pub mod slide_edit;
 mod slides;
+pub use slide_edit::{SlideCmd, SlideEvent};
 #[cfg(test)]
 mod tests;
 mod word;
+pub mod word_edit;
+pub use word_edit::{WordCmd, WordEvent};
 
 use crate::{
     render::{Assets, Frame},
@@ -32,8 +40,76 @@ use wenlan_model::{
     id::{AssetId, DocumentId},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeColor {
+    Automatic,
+    Red,
+    Blue,
+    Green,
+    Yellow,
+    Purple,
+}
+impl OfficeColor {
+    pub const ALL: [Self; 6] = [
+        Self::Automatic,
+        Self::Red,
+        Self::Blue,
+        Self::Green,
+        Self::Yellow,
+        Self::Purple,
+    ];
+    fn rgb(self) -> Option<[u8; 3]> {
+        Some(match self {
+            Self::Automatic => return None,
+            Self::Red => [158, 42, 43],
+            Self::Blue => [35, 75, 122],
+            Self::Green => [30, 97, 70],
+            Self::Yellow => [250, 232, 151],
+            Self::Purple => [89, 62, 138],
+        })
+    }
+    fn word_ink(self) -> String {
+        self.rgb().map_or_else(
+            || "auto".into(),
+            |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}"),
+        )
+    }
+    fn word_highlight(self) -> &'static str {
+        match self {
+            Self::Automatic => "none",
+            Self::Red => "red",
+            Self::Blue => "cyan",
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::Purple => "magenta",
+        }
+    }
+}
+impl std::fmt::Display for OfficeColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Automatic => "默认",
+            Self::Red => "红色",
+            Self::Blue => "蓝色",
+            Self::Green => "绿色",
+            Self::Yellow => "黄色",
+            Self::Purple => "紫色",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
+    Sheet(SheetEvent),
+    Word(WordEvent),
+    Slide(SlideEvent),
+    Layout(Arc<AtomicBool>, Result<LayoutReply, String>),
+    EntryBounds(iced::Rectangle),
+    EntryPoint(iced::Point, bool),
+    Key(iced::keyboard::Event),
+    Clipboard(String),
+    Cut,
+    Undo(bool),
     Page(usize),
     Wheel(iced::mouse::ScrollDelta),
     Rendered {
@@ -49,6 +125,8 @@ pub enum Message {
 #[derive(Default)]
 struct Document {
     pages: Vec<Page>,
+    word_hits: Vec<Vec<word_edit::Hit>>,
+    thumbs: Vec<image::Handle>,
     labels: Vec<String>,
     fonts: FontBook,
     assets: Assets,
@@ -144,6 +222,16 @@ fn rgb(value: &str) -> Option<Paint> {
 #[derive(Clone)]
 pub struct Preview {
     format: FileFormat,
+    source: Arc<[u8]>,
+    book: Option<workbook::Book>,
+    word: Option<word_edit::Word>,
+    slides: Option<slide_edit::Slides>,
+    layout_request: Option<(usize, Arc<AtomicBool>)>,
+    word_reflow: Option<std::time::Instant>,
+    entry: Option<entry::Entry>,
+    revision: u64,
+    pub ribbon_tab: usize,
+    pub import_notice: Option<String>,
     doc: Arc<Document>,
     current: usize,
     pending: Option<(usize, Arc<AtomicBool>)>,
@@ -152,7 +240,11 @@ pub struct Preview {
     handle: image::Handle,
 }
 impl Preview {
-    pub fn open(format: FileFormat, reader: impl Read + Seek) -> io::Result<Self> {
+    pub fn open(format: FileFormat, mut reader: impl Read + Seek) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let source: Arc<[u8]> = bytes.into();
+        let reader = Cursor::new(&*source);
         let mut doc = match format {
             FileFormat::Docx => word::read(reader)?,
             FileFormat::Xlsx | FileFormat::Xlsm => sheets::read(reader)?,
@@ -165,12 +257,27 @@ impl Preview {
             }
         };
         doc.bind_fonts()?;
+        if format == FileFormat::Pptx {
+            doc.thumbs = (0..doc.pages.len())
+                .map(|i| Self::render_limit(&doc, i, 160.))
+                .collect::<io::Result<_>>()?;
+        }
         if doc.pages.is_empty() {
             return Err(invalid("文稿中没有可显示的页面或工作表"));
         }
         let handle = Self::render_page(&doc, doc.initial_page)?;
         Ok(Self {
             format,
+            source,
+            book: None,
+            word: None,
+            slides: None,
+            layout_request: None,
+            word_reflow: None,
+            entry: None,
+            revision: 0,
+            ribbon_tab: 0,
+            import_notice: None,
             current: doc.initial_page,
             pending: None,
             wheel_pixels: 0.,
@@ -179,23 +286,309 @@ impl Preview {
             handle,
         })
     }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn format(&self) -> FileFormat {
+        self.format
+    }
+    pub fn desktop(format: FileFormat, mut reader: impl Read + Seek) -> io::Result<Self> {
+        if format == FileFormat::Pptx {
+            let mut p = Self::open(format, reader)?;
+            p.slides = Some(slide_edit::Slides::read(p.source.clone())?);
+            return Ok(p);
+        }
+        if format == FileFormat::Docx {
+            let mut p = Self::open(format, reader)?;
+            match word_edit::Word::read(&p.source) {
+                Ok(word) => p.word = Some(word),
+                Err(e) => p.import_notice = Some(format!("文稿受保护，已打开只读预览。{e}")),
+            }
+            return Ok(p);
+        }
+        if !matches!(format, FileFormat::Xlsx | FileFormat::Xlsm) {
+            return Self::open(format, reader);
+        }
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let book = workbook::Book::read(&bytes, format == FileFormat::Xlsm)?;
+        Ok(Self {
+            format,
+            source: bytes.into(),
+            book: Some(book),
+            word: None,
+            slides: None,
+            layout_request: None,
+            word_reflow: None,
+            entry: None,
+            revision: 0,
+            ribbon_tab: 0,
+            import_notice: None,
+            doc: Arc::new(Document::default()),
+            current: 0,
+            pending: None,
+            wheel_pixels: 0.,
+            zoomed: false,
+            handle: image::Handle::from_rgba(1, 1, vec![0; 4]),
+        })
+    }
+    /// A compatibility import becomes bound to its modern package on first save.
+    pub fn finish_import(&mut self) -> io::Result<()> {
+        if self.import_notice.is_some() && !self.editable() {
+            match self.format {
+                FileFormat::Docx => self.word = Some(word_edit::Word::read(&self.source)?),
+                FileFormat::Xlsx | FileFormat::Xlsm => {
+                    self.book = Some(workbook::Book::read(
+                        &self.source,
+                        self.format == FileFormat::Xlsm,
+                    )?)
+                }
+                FileFormat::Pptx => {
+                    self.slides = Some(slide_edit::Slides::read(self.source.clone())?)
+                }
+                _ => return Err(invalid("文稿没有对应的编辑器")),
+            }
+        }
+        self.import_notice = None;
+        Ok(())
+    }
+    pub(super) fn tool<'a>(
+        ui: &'a UiTheme,
+        icon: crate::ui::UiIcon,
+        label: &'static str,
+        event: Option<Message>,
+    ) -> Element<'a, Message> {
+        use iced::widget::{button, tooltip};
+        let token = if event.is_some() {
+            T::ImportantText
+        } else {
+            T::SecondaryText
+        };
+        tooltip(
+            button(icon.view(14., ui.color(token)))
+                .style(button::text)
+                .padding(5)
+                .on_press_maybe(event),
+            ui.label(label, 12., T::ImportantText),
+            tooltip::Position::Top,
+        )
+        .style(move |_| ui.panel(T::Paper, Some(T::Border), 6., false))
+        .into()
+    }
+    pub fn editable(&self) -> bool {
+        self.book.is_some() || self.word.is_some() || self.slides.is_some()
+    }
+    pub fn presenting(&self) -> bool {
+        self.slides.as_ref().is_some_and(|s| s.show)
+    }
+    pub fn has_entry(&self) -> bool {
+        self.entry.is_some()
+    }
+    pub fn snapshot(&self, dpi: f32) -> Option<crate::platform::Snapshot> {
+        self.entry.as_ref().map(|e| e.snapshot(dpi))
+    }
+    pub fn ime(&mut self, e: crate::platform::ImeEvent) {
+        if let Some(entry) = &mut self.entry {
+            let before = entry.editor.committed().to_owned();
+            entry.ime(e);
+            if before != entry.editor.committed() {
+                self.revision += 1;
+                self.schedule_word_reflow();
+            }
+        }
+    }
+    pub fn bytes(&self) -> io::Result<Arc<[u8]>> {
+        if self.revision == 0 && self.entry.is_none() {
+            return Ok(self.source.clone());
+        }
+        if let Some(s) = &self.slides {
+            let mut slide = s.clone();
+            if let Some(e) = &self.entry {
+                slide.write(e.editor.committed())?;
+            }
+            return Ok(slide.bytes());
+        }
+        if let Some(w) = &self.word {
+            let mut s = w.clone();
+            if let Some(e) = &self.entry {
+                s.write(e.editor.committed())?;
+            }
+            return s.bytes(&self.source);
+        }
+        if let Some(book) = &self.book {
+            let mut snapshot = book.clone();
+            if let Some(entry) = &self.entry {
+                snapshot.write(entry.editor.committed())?;
+            }
+            return snapshot.bytes(&self.source);
+        }
+        Ok(self.source.clone())
+    }
+    pub fn copy_text(&self) -> io::Result<String> {
+        if let Some(e) = &self.entry {
+            return Ok(e.editor.selected_text().to_owned());
+        }
+        self.book.as_ref().map_or(Ok(String::new()), |b| b.tsv())
+    }
+    fn commit_entry(&mut self) -> io::Result<()> {
+        if let (Some(b), Some(e)) = (&mut self.book, &self.entry) {
+            if b.write(e.editor.committed())? {
+                self.revision += 1;
+            }
+        }
+        if let (Some(w), Some(e)) = (&mut self.word, &self.entry)
+            && w.write(e.editor.committed())?
+        {
+            self.revision += 1;
+        }
+        if let (Some(s), Some(e)) = (&mut self.slides, &self.entry)
+            && s.write(e.editor.committed())?
+        {
+            self.revision += 1;
+        }
+        self.entry = None;
+        Ok(())
+    }
+    pub fn key_message(&self, k: &iced::keyboard::Event) -> Option<Message> {
+        use iced::keyboard::{Event, Key, key::Named};
+        let Event::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        } = k
+        else {
+            return None;
+        };
+        if let Some(slide) = &self.slides {
+            let action = match key {
+                Key::Named(Named::F5) => SlideEvent::Cmd(SlideCmd::Show(!modifiers.shift())),
+                Key::Named(Named::Escape) if slide.show => SlideEvent::Cmd(SlideCmd::Stop),
+                Key::Named(Named::ArrowRight | Named::Space | Named::PageDown) if slide.show => {
+                    SlideEvent::Cmd(SlideCmd::Step(1))
+                }
+                Key::Named(Named::ArrowLeft | Named::PageUp) if slide.show => {
+                    SlideEvent::Cmd(SlideCmd::Step(-1))
+                }
+                Key::Named(Named::F2) if !slide.show => SlideEvent::Edit(slide.edit_object()?),
+                Key::Named(Named::Enter) if self.has_entry() => {
+                    return Some(Message::Clipboard("\n".into()));
+                }
+                Key::Character(s) if s == "a" && modifiers.command() && self.has_entry() => {
+                    return Some(Message::Key(k.clone()));
+                }
+                Key::Named(Named::Escape) if self.has_entry() => SlideEvent::Select(slide.selected),
+                _ if self.has_entry() && !modifiers.command() => {
+                    return Some(Message::Key(k.clone()));
+                }
+                _ => return None,
+            };
+            return Some(Message::Slide(action));
+        }
+        if let Some(w) = &self.word {
+            if key == &Key::Named(Named::F2) {
+                return Some(Message::Word(WordEvent::Choose(w.target)));
+            }
+            if !modifiers.command() {
+                let page = match key {
+                    Key::Named(Named::PageUp) => Some(self.requested().saturating_sub(1)),
+                    Key::Named(Named::PageDown) => {
+                        Some((self.requested() + 1).min(self.page_count().saturating_sub(1)))
+                    }
+                    _ => None,
+                };
+                if let Some(page) = page {
+                    return Some(Message::Word(WordEvent::Page(page)));
+                }
+            }
+            if modifiers.command() {
+                match key.as_ref() {
+                    Key::Character("b") => {
+                        return Some(Message::Word(WordEvent::Cmd(WordCmd::Bold)));
+                    }
+                    Key::Character("i") => {
+                        return Some(Message::Word(WordEvent::Cmd(WordCmd::Italic)));
+                    }
+                    Key::Character("u") => {
+                        return Some(Message::Word(WordEvent::Cmd(WordCmd::Underline)));
+                    }
+                    Key::Character("a") if self.has_entry() => {
+                        return Some(Message::Key(k.clone()));
+                    }
+                    _ => return None,
+                }
+            }
+            if key == &Key::Named(Named::Enter) {
+                return Some(Message::Word(WordEvent::Cmd(WordCmd::Paragraph)));
+            }
+            if self.has_entry()
+                || text
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            {
+                return Some(Message::Key(k.clone()));
+            }
+        }
+        if self.book.is_some() {
+            let extend = modifiers.shift();
+            if modifiers.command() {
+                return match key.as_ref() {
+                    Key::Character("b") => Some(Message::Sheet(SheetEvent::Cmd(SheetCmd::Bold))),
+                    Key::Character("z") => Some(Message::Undo(false)),
+                    Key::Character("y") => Some(Message::Undo(true)),
+                    Key::Character("a") if self.has_entry() => Some(Message::Key(k.clone())),
+                    _ => None,
+                };
+            }
+            let action = match key {
+                Key::Named(Named::Escape) if self.has_entry() => SheetEvent::Cancel,
+                Key::Named(Named::F2) => SheetEvent::Edit(true),
+                Key::Named(Named::Delete) if !self.has_entry() => return Some(Message::Cut),
+                Key::Named(Named::Enter) => {
+                    SheetEvent::Navigate(if extend { -1 } else { 1 }, 0, false)
+                }
+                Key::Named(Named::Tab) => {
+                    SheetEvent::Navigate(0, if extend { -1 } else { 1 }, false)
+                }
+                _ if self.has_entry() => return Some(Message::Key(k.clone())),
+                Key::Named(Named::ArrowDown) => SheetEvent::Navigate(1, 0, extend),
+                Key::Named(Named::ArrowUp) => SheetEvent::Navigate(-1, 0, extend),
+                Key::Named(Named::ArrowRight) => SheetEvent::Navigate(0, 1, extend),
+                Key::Named(Named::ArrowLeft) => SheetEvent::Navigate(0, -1, extend),
+                _ if text
+                    .as_ref()
+                    .is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)) =>
+                {
+                    return Some(Message::Key(k.clone()));
+                }
+                _ => return None,
+            };
+            return Some(Message::Sheet(action));
+        }
+        None
+    }
     pub fn can_export(&self) -> bool {
-        !self.doc.pages.is_empty()
+        self.editable() || !self.doc.pages.is_empty()
     }
     pub fn page_count(&self) -> usize {
-        self.doc.pages.len()
+        self.book
+            .as_ref()
+            .map_or(self.doc.pages.len(), |b| b.sheet_count())
     }
     pub fn current_page(&self) -> usize {
         self.current
     }
     fn render_page(doc: &Document, i: usize) -> io::Result<image::Handle> {
+        Self::render_limit(doc, i, 1650.)
+    }
+    fn render_limit(doc: &Document, i: usize, max_side: f64) -> io::Result<image::Handle> {
         let page = &doc
             .pages
             .get(i)
             .ok_or_else(|| invalid("页码超出范围"))?
             .display;
         let rect = page.page;
-        let scale = (1650. / rect.height.max(rect.width))
+        let scale = (max_side / rect.height.max(rect.width))
             .min(2.)
             .max(f64::MIN_POSITIVE);
         let w = (rect.width * scale).ceil().max(1.) as u16;
@@ -210,9 +603,43 @@ impl Preview {
         Ok(image::Handle::from_rgba(w.into(), h.into(), rgba))
     }
     pub fn requested(&self) -> usize {
-        self.pending.as_ref().map_or(self.current, |p| p.0)
+        self.layout_request
+            .as_ref()
+            .or(self.pending.as_ref())
+            .map_or(self.current, |p| p.0)
+    }
+    pub fn sheet_zoom(&self) -> Option<u16> {
+        self.book.as_ref().map(|b| b.zoom)
+    }
+    pub fn word_page_controls<'a>(&self, ui: &'a UiTheme) -> Option<Element<'a, Message>> {
+        use crate::ui::UiIcon;
+        if self.word.is_none() || self.page_count() < 2 {
+            return None;
+        }
+        let page = self.requested();
+        let go = |i| Message::Word(WordEvent::Page(i));
+        Some(
+            iced::widget::row![
+                Self::tool(
+                    ui,
+                    UiIcon::Previous,
+                    "上一页  Page Up",
+                    page.checked_sub(1).map(go)
+                ),
+                Self::tool(
+                    ui,
+                    UiIcon::Next,
+                    "下一页  Page Down",
+                    (page + 1 < self.page_count()).then(|| go(page + 1))
+                )
+            ]
+            .into(),
+        )
     }
     pub fn status(&self) -> String {
+        if let Some(b) = &self.book {
+            return b.status();
+        }
         let page = self.current + 1;
         let total = self.page_count();
         let label = match self.format {
@@ -248,10 +675,282 @@ impl Preview {
             doc: self.doc.clone(),
             page: i,
             request,
+            rebuild: None,
         }))
     }
     pub fn update(&mut self, message: Message) -> io::Result<Option<PageRender>> {
+        let before = self.revision;
         match message {
+            Message::Layout(token, result) => {
+                if self
+                    .layout_request
+                    .as_ref()
+                    .is_some_and(|(_, v)| Arc::ptr_eq(v, &token))
+                {
+                    self.layout_request = None;
+                    let next = result.map_err(invalid)?;
+                    self.doc = next.doc;
+                    self.handle = next.handle;
+                    self.current = next.page;
+                    self.pending = None;
+                }
+            }
+            Message::Slide(event) if self.slides.is_some() => {
+                self.commit_entry()?;
+                let deck = self
+                    .slides
+                    .as_mut()
+                    .ok_or_else(|| invalid("请打开演示文稿"))?;
+                let edit = matches!(event, SlideEvent::Edit(_) | SlideEvent::EditNotes);
+                if deck.event(event)? {
+                    self.revision += 1;
+                }
+                if edit {
+                    self.entry = Some(entry::Entry::new(deck.value(), 16.));
+                }
+                let page = deck.page;
+                if self.revision != before {
+                    return Ok(Some(self.rebuild()));
+                }
+                if page != self.requested() && self.layout_request.is_some() {
+                    return Ok(Some(self.rebuild_at(page)));
+                }
+                if page != self.requested() && page < self.doc.pages.len() {
+                    return self.request(page);
+                }
+            }
+            Message::Word(WordEvent::Cmd(WordCmd::Picture)) => {}
+            Message::Word(event) if self.word.is_some() => {
+                let selection = self
+                    .entry
+                    .as_ref()
+                    .map(|e| e.editor.selection())
+                    .unwrap_or_else(|| {
+                        let end = self
+                            .word
+                            .as_ref()
+                            .and_then(|w| w.value().ok())
+                            .map_or(0, |s| s.len());
+                        end..end
+                    });
+                self.commit_entry()?;
+                let w = self
+                    .word
+                    .as_mut()
+                    .ok_or_else(|| invalid("请打开 Word 文档"))?;
+                match event {
+                    WordEvent::Page(i) => {
+                        let hits = self
+                            .doc
+                            .word_hits
+                            .get(i)
+                            .ok_or_else(|| invalid("页码超出范围"))?;
+                        if let Some(hit) = hits.first() {
+                            w.target = hit.target;
+                        }
+                        if before == self.revision && self.layout_request.is_none() {
+                            return self.request(i);
+                        }
+                        return Ok(Some(self.rebuild_at(i)));
+                    }
+                    WordEvent::Choose(t) => {
+                        w.target = t;
+                        self.entry = Some(w.entry()?);
+                        if !self
+                            .doc
+                            .word_hits
+                            .get(self.current)
+                            .is_some_and(|hits| hits.iter().any(|h| h.target == t))
+                            && let Some(i) = self
+                                .doc
+                                .word_hits
+                                .iter()
+                                .position(|hits| hits.iter().any(|h| h.target == t))
+                            && i != self.requested()
+                        {
+                            return if before == self.revision && self.layout_request.is_none() {
+                                self.request(i)
+                            } else {
+                                Ok(Some(self.rebuild_at(i)))
+                            };
+                        }
+                    }
+                    WordEvent::Place(t, point, bounds) => {
+                        w.target = t;
+                        let mut entry = w.entry()?;
+                        entry.bounds = bounds;
+                        entry.point(point, false);
+                        self.entry = Some(entry);
+                    }
+                    WordEvent::Point(_) => {
+                        if let Some(t) = self
+                            .doc
+                            .word_hits
+                            .get(self.current)
+                            .and_then(|v| v.first())
+                            .map(|h| h.target)
+                        {
+                            w.target = t;
+                        }
+                        self.entry = Some(w.entry()?);
+                    }
+                    WordEvent::Cmd(c) => {
+                        let enter = matches!(c, WordCmd::Paragraph);
+                        let keep_selection = c.character_property().is_some();
+                        let original = selection.clone();
+                        let caret = if w.target.cell.is_some() {
+                            selection.start + 1
+                        } else {
+                            0
+                        };
+                        if w.cmd(c, selection)? {
+                            self.revision += 1;
+                        }
+                        if keep_selection {
+                            let value = w.value()?;
+                            let to_acp =
+                                |byte| value.get(..byte).map_or(0, |s| s.encode_utf16().count());
+                            let range = to_acp(original.start)..to_acp(original.end);
+                            let mut entry = w.entry()?;
+                            entry.editor.select_acp(range);
+                            self.entry = Some(entry);
+                        }
+                        if enter {
+                            let value = w.value()?;
+                            let acp = value.get(..caret).map_or(0, |s| s.encode_utf16().count());
+                            let mut entry = w.entry()?;
+                            entry.editor.select_acp(acp..acp);
+                            self.entry = Some(entry);
+                        }
+                    }
+                }
+                if before != self.revision {
+                    return Ok(Some(self.rebuild()));
+                }
+            }
+            Message::Sheet(e) if self.book.is_some() => match e {
+                SheetEvent::Edit(inline) => {
+                    let b = self
+                        .book
+                        .as_mut()
+                        .ok_or_else(|| invalid("请先选择工作表"))?;
+                    b.inline = inline;
+                    if self.entry.is_none() {
+                        self.entry = Some(entry::Entry::new(b.value(), 14.));
+                    }
+                }
+                SheetEvent::Cancel => self.entry = None,
+                SheetEvent::Address(_) | SheetEvent::Name(_) | SheetEvent::Scroll(..) => {
+                    if let Some(b) = &mut self.book {
+                        b.event(e)?;
+                    }
+                }
+                other => {
+                    self.commit_entry()?;
+                    if let Some(b) = &mut self.book
+                        && b.event(other)?
+                    {
+                        self.revision += 1;
+                    }
+                }
+            },
+            Message::EntryBounds(bounds) => {
+                if let Some(e) = &mut self.entry {
+                    e.bounds = bounds;
+                }
+            }
+            Message::EntryPoint(p, extend) => {
+                if let Some(e) = &mut self.entry {
+                    e.point(p, extend);
+                }
+            }
+            Message::Key(k) => {
+                if self.entry.is_none()
+                    && let Some(w) = &self.word
+                {
+                    self.entry = Some(w.entry()?);
+                }
+                if self.entry.is_none()
+                    && let Some(b) = &mut self.book
+                {
+                    b.inline = true;
+                    self.entry = Some(entry::Entry::new(String::new(), 14.));
+                }
+                if let Some(e) = &mut self.entry {
+                    let old = e.editor.committed().to_owned();
+                    e.key(&k);
+                    if old != e.editor.committed() {
+                        self.revision += 1;
+                    }
+                }
+            }
+            Message::Undo(redo) => {
+                let entry_changed = self.entry.as_mut().is_some_and(|e| {
+                    if redo {
+                        e.editor.redo()
+                    } else {
+                        e.editor.undo()
+                    }
+                });
+                if entry_changed {
+                    self.revision += 1;
+                } else if redo
+                    && self
+                        .entry
+                        .as_ref()
+                        .is_some_and(|e| e.editor.undo_depth() != 0)
+                {
+                    return Ok(None);
+                } else if let Some(b) = &mut self.book
+                    && b.undo(redo)
+                {
+                    self.entry = None;
+                    self.revision += 1;
+                } else if let Some(s) = &mut self.slides
+                    && s.undo(redo)
+                {
+                    self.entry = None;
+                    self.revision += 1;
+                    return Ok(Some(self.rebuild()));
+                } else if let Some(w) = &mut self.word
+                    && w.undo(redo)
+                {
+                    self.entry = None;
+                    self.revision += 1;
+                    return Ok(Some(self.rebuild()));
+                }
+            }
+            Message::Cut => {
+                let changed = if let Some(e) = &mut self.entry {
+                    !e.editor.selection().is_empty() && e.editor.delete()
+                } else if let Some(b) = &mut self.book {
+                    b.clear_selection()?
+                } else {
+                    false
+                };
+                if changed {
+                    self.revision += 1;
+                }
+            }
+            Message::Clipboard(t) => {
+                if t.is_empty() {
+                    return Ok(None);
+                }
+                if self.entry.is_none()
+                    && let Some(w) = &self.word
+                {
+                    self.entry = Some(w.entry()?);
+                }
+                if let Some(e) = &mut self.entry {
+                    if e.editor.insert(&t) {
+                        self.revision += 1;
+                    }
+                } else if let Some(b) = &mut self.book
+                    && b.paste(&t)?
+                {
+                    self.revision += 1;
+                }
+            }
             Message::Page(i) => return self.request(i),
             Message::Wheel(delta) => {
                 let delta = match delta {
@@ -296,10 +995,53 @@ impl Preview {
             Message::Zoom(v) => self.zoomed = v,
             _ => {}
         }
+        if self.revision != before {
+            self.schedule_word_reflow();
+        }
         Ok(None)
+    }
+    fn schedule_word_reflow(&mut self) {
+        if self.word.is_some() && self.entry.is_some() {
+            if let Some((_, request)) = self.layout_request.take() {
+                request.store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.word_reflow =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        }
+    }
+    pub fn waiting_for_word_layout(&self) -> bool {
+        self.word_reflow.is_some()
+    }
+    pub fn take_word_layout(&mut self, now: std::time::Instant) -> Option<PageRender> {
+        self.word_reflow
+            .is_some_and(|due| now >= due)
+            .then(|| self.rebuild())
+    }
+    fn rebuild(&mut self) -> PageRender {
+        self.rebuild_at(self.slides.as_ref().map_or(self.current, |s| s.page))
+    }
+    fn rebuild_at(&mut self, page: usize) -> PageRender {
+        self.word_reflow = None;
+        if let Some((_, r)) = self.layout_request.take() {
+            r.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some((_, r)) = self.pending.take() {
+            r.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let request = Arc::new(AtomicBool::new(false));
+        self.layout_request = Some((page, request.clone()));
+        PageRender {
+            doc: self.doc.clone(),
+            page,
+            request,
+            rebuild: Some(Box::new(self.clone())),
+        }
     }
     /// Render to a caller-owned staging path. The shell publishes the confirmed destination.
     pub fn export_pdf(&self, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
+        if self.editable() {
+            return Self::open(self.format, Cursor::new(self.bytes()?))?.export_pdf(path, cancel);
+        }
         let mut options = ExportOptions::new(0);
         options.images = self.doc.images.clone();
         let marks = self
@@ -325,8 +1067,25 @@ impl Preview {
         )
         .map(|_| ())
     }
-    pub fn actual_size(&self) -> bool {
-        self.zoomed
+    pub fn ribbon_active(&self, message: &Message) -> bool {
+        match message {
+            Message::Zoom(v) => self.zoomed == *v,
+            Message::Sheet(SheetEvent::Cmd(c)) => {
+                self.book.as_ref().is_some_and(|b| b.active_command(*c))
+            }
+            Message::Word(WordEvent::Cmd(c)) => self.word.as_ref().is_some_and(|w| {
+                w.active(
+                    c,
+                    self.entry
+                        .as_ref()
+                        .map_or(0, |e| e.editor.selection().start),
+                )
+            }),
+            Message::Slide(SlideEvent::Cmd(SlideCmd::Notes)) => {
+                self.slides.as_ref().is_some_and(|s| s.notes)
+            }
+            _ => false,
+        }
     }
 
     pub fn page_selector(&self) -> Element<'_, Message> {
@@ -353,6 +1112,36 @@ impl Preview {
     }
 
     pub fn view<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, Message> {
+        let content = self.body_view(ui);
+        if let Some(notice) = &self.import_notice {
+            return iced::widget::column![
+                iced::widget::row![
+                    ui.label(notice, 13., T::ImportantText),
+                    ui.action(
+                        format!("另存为 .{}…", self.format.extension()),
+                        Message::SaveAs,
+                        crate::ui::Button::Outline
+                    )
+                ]
+                .spacing(14)
+                .padding([4, 10])
+                .align_y(iced::Alignment::Center),
+                content
+            ]
+            .into();
+        }
+        content
+    }
+    fn body_view<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, Message> {
+        if let Some(s) = &self.slides {
+            return s.view(self, ui);
+        }
+        if let Some(w) = &self.word {
+            return w.view(self, ui);
+        }
+        if let Some(book) = &self.book {
+            return book.view(ui, self.entry.as_ref());
+        }
         let handle = &self.handle;
         let dims = self.doc.pages[self.current].display.page;
         let sheet: Element<_> = if self.zoomed {
@@ -405,13 +1194,60 @@ impl Preview {
     }
 }
 
+#[derive(Clone)]
+pub struct LayoutReply {
+    doc: Arc<Document>,
+    page: usize,
+    handle: image::Handle,
+}
+impl std::fmt::Debug for LayoutReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("page layout")
+    }
+}
 pub struct PageRender {
+    rebuild: Option<Box<Preview>>,
     doc: Arc<Document>,
     page: usize,
     request: Arc<AtomicBool>,
 }
 impl PageRender {
     pub fn run(self) -> Message {
+        if let Some(p) = self.rebuild {
+            let result = (|| -> io::Result<_> {
+                if self.request.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(invalid("排版已更新"));
+                }
+                let fresh = Preview::open(p.format, Cursor::new(p.bytes()?))?;
+                let mut page = self.page.min(fresh.page_count().saturating_sub(1));
+                if p.entry.is_some()
+                    && let Some(word) = &p.word
+                    && !fresh
+                        .doc
+                        .word_hits
+                        .get(page)
+                        .is_some_and(|hits| hits.iter().any(|h| h.target == word.target))
+                    && let Some(i) = fresh
+                        .doc
+                        .word_hits
+                        .iter()
+                        .position(|hits| hits.iter().any(|h| h.target == word.target))
+                {
+                    page = i;
+                }
+                let handle = if page == fresh.current {
+                    fresh.handle
+                } else {
+                    Preview::render_page(&fresh.doc, page)?
+                };
+                Ok(LayoutReply {
+                    doc: fresh.doc,
+                    page,
+                    handle,
+                })
+            })();
+            return Message::Layout(self.request, result.map_err(|e| e.to_string()));
+        }
         let result = if self.request.load(std::sync::atomic::Ordering::Acquire) {
             Err("翻页已取消".into())
         } else {

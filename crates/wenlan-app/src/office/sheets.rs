@@ -1,10 +1,10 @@
 use super::*;
 use std::collections::BTreeSet;
 use wenlan_calc::{
-    FormulaBook, Rect as Area, Scalar,
+    FormulaBook, FormulaError, GridRead, Rect as Area, Scalar,
     axis::AxisIndex,
     print::{self, Band, Scale},
-    style::CellStyle,
+    style::{CellStyle, NumberFormat},
 };
 use wenlan_doc::{
     display::{self, PrintCell},
@@ -13,10 +13,10 @@ use wenlan_doc::{
 use wenlan_model::drawing::{CellAnchor, DrawItem, PaintedPath, Rect, Stroke};
 use wenlan_ooxml::{
     opc::Package,
-    xlsx::{Spreadsheet, Worksheet},
+    xlsx::{Cell, Spreadsheet, Worksheet, Xf},
 };
 
-fn column_name(mut rank: u32) -> String {
+pub(super) fn column_name(mut rank: u32) -> String {
     let mut letters = Vec::new();
     loop {
         letters.push((b'A' + (rank % 26) as u8) as char);
@@ -62,8 +62,89 @@ fn entries(axis: &AxisIndex, band: Band, mut origin: f64, scale: f64) -> io::Res
     }
     Ok(out)
 }
-fn cell_value(cell: &wenlan_ooxml::xlsx::Cell, style: &CellStyle) -> String {
-    match (&cell.value, style.number) {
+pub(super) fn update_formula_values(sheets: &mut [Worksheet], grid: &FormulaBook) {
+    for sheet in sheets {
+        for (&(row, col), cell) in &mut sheet.cells {
+            if cell.formula.is_none() {
+                continue;
+            }
+            let value = grid.cell(sheet.id, row, col);
+            // Imported UDFs and out-of-budget expressions may have a valid Excel cache.
+            if matches!(
+                value,
+                Scalar::Error(FormulaError::Name | FormulaError::Limit)
+            ) && !matches!(cell.value, Scalar::Blank | Scalar::Error(_))
+            {
+                continue;
+            }
+            cell.value = value;
+        }
+    }
+}
+
+pub(super) fn calculate(book: &mut Spreadsheet) -> io::Result<FormulaBook> {
+    if !book
+        .sheets
+        .iter()
+        .any(|s| s.cells.values().any(|c| c.formula.is_some()))
+    {
+        return book.preview_axes();
+    }
+    let grid = book.formula_book()?;
+    update_formula_values(&mut book.sheets, &grid);
+    Ok(grid)
+}
+
+/// Fixed-decimal formats authored by the desktop controls, including their unit.
+pub(super) fn decimal_format(xf: &Xf, value: &Scalar) -> Option<(NumberFormat, usize)> {
+    use NumberFormat::*;
+    if let Some(code) = &xf.format_code {
+        let (fmt, pattern) = if let Some(rest) = code.strip_prefix("\"¥\"") {
+            (Currency, rest)
+        } else if let Some(rest) = code.strip_suffix('%') {
+            (Percent, rest)
+        } else {
+            (Number, code.as_str())
+        };
+        let (integer, decimals) = pattern.split_once('.').unwrap_or((pattern, ""));
+        return (integer == "0" && decimals.bytes().all(|b| b == b'0'))
+            .then_some((fmt, decimals.len().min(15)));
+    }
+    Some(match xf.style.number.unwrap_or(General) {
+        Currency => (
+            Currency,
+            if matches!(xf.num_fmt, 5 | 6 | 37 | 38) {
+                0
+            } else {
+                2
+            },
+        ),
+        Percent => (Percent, 2),
+        PercentWhole => (Percent, 0),
+        Number => (Number, if xf.num_fmt == 1 { 0 } else { 2 }),
+        General => (
+            Number,
+            value
+                .to_string()
+                .split_once('.')
+                .map_or(0, |(_, f)| f.len().min(15)),
+        ),
+        _ => return None,
+    })
+}
+
+pub(super) fn cell_value(cell: &Cell, xf: Option<&Xf>) -> String {
+    if let (Scalar::Number(n), Some(xf)) = (&cell.value, xf)
+        && (xf.format_code.is_some() || xf.style.number.is_some())
+        && let Some((unit, digits)) = decimal_format(xf, &cell.value)
+    {
+        return match unit {
+            NumberFormat::Currency => format!("¥{n:.digits$}"),
+            NumberFormat::Percent => format!("{:.digits$}%", n * 100.),
+            _ => format!("{n:.digits$}"),
+        };
+    }
+    match (&cell.value, xf.and_then(|x| x.style.number)) {
         (Scalar::Number(n), Some(fmt)) => fmt.format(*n),
         (Scalar::Blank, _) => cell.formula.clone().unwrap_or_default(),
         (v, _) => v.to_string(),
@@ -174,11 +255,8 @@ fn sheet_page(
             let (rid, cid) = grid
                 .ids_at(sheet.id, row.rank, col.rank)
                 .ok_or_else(|| invalid("缺少单元格标识"))?;
-            let s = book
-                .styles
-                .get(cell.style)
-                .map(|xf| &xf.style)
-                .unwrap_or(&default_style);
+            let xf = book.styles.get(cell.style);
+            let s = xf.map(|xf| &xf.style).unwrap_or(&default_style);
             let mut style = TextStyle {
                 size_pt: s.size.unwrap_or(11.).clamp(1., 409.) * p.scale,
                 bold: s.bold.unwrap_or(false),
@@ -199,7 +277,7 @@ fn sheet_page(
                     row: rid,
                     col: cid,
                 },
-                value: cell_value(cell, s),
+                value: cell_value(cell, xf),
                 style,
                 fill: s.fill.map(paint),
             });
@@ -211,8 +289,8 @@ fn sheet_page(
 }
 pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
     let mut pkg = Package::open(reader, Default::default())?;
-    let book = Spreadsheet::read(&mut pkg)?;
-    let grid = book.preview_axes()?;
+    let mut book = Spreadsheet::read(&mut pkg)?;
+    let grid = calculate(&mut book)?;
     let mut doc = Document::default();
     if !book.objects.charts.is_empty() || !book.objects.unsupported.is_empty() {
         doc.warn("工作表中部分图表或嵌入对象暂未显示");

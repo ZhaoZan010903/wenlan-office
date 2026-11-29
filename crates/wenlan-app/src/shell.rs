@@ -116,6 +116,7 @@ impl Tab {
         match &self.body {
             Body::Writing(w) => w.revision(),
             Body::Pdf(p) => p.revision(),
+            Body::Office(p) => p.revision(),
             _ => 0,
         }
     }
@@ -137,10 +138,7 @@ impl Tab {
             Body::Writing(w) if w.is_markdown() => T::FileMarkdown,
             Body::Writing(_) => T::FileTxt,
             Body::Pdf(_) => T::FilePdf,
-            Body::Office(_) => match &self.origin {
-                Origin::Disk(b) => format_token(b.file.format),
-                _ => T::Text,
-            },
+            Body::Office(p) => format_token(p.format()),
         }
     }
     fn state(&self) -> &'static str {
@@ -228,6 +226,11 @@ enum Act {
 }
 enum Modal {
     Shortcuts,
+    PdfPassword {
+        path: PathBuf,
+        value: String,
+        wrong: bool,
+    },
     PageMenu(DocumentId),
     Search {
         query: String,
@@ -309,7 +312,7 @@ enum Msg {
     CancelPdfCopy(TabId),
     PrintDone(JobResult<()>),
     CaptureReady,
-    Shot(window::Screenshot),
+    Shot(window::Screenshot, Option<iced::Size>),
 }
 struct Shell {
     center_state: center::CenterState,
@@ -406,6 +409,7 @@ pub fn run() -> Result<()> {
             if s.desktop.now < s.desktop.until
                 || s.pdf_exports.contains_key(&s.active)
                 || matches!(&s.tab().body, Body::Writing(w) if w.job_progress().is_some())
+                || matches!(&s.tab().body, Body::Office(p) if p.waiting_for_word_layout())
             {
                 window::frames().map(|at| Msg::Desktop(desktop::Interaction::Frame(at)))
             } else {
@@ -594,7 +598,10 @@ impl Shell {
         }
         let resume = self.desktop.restore_waiting
             && matches!(msg, Msg::Cancel)
-            && matches!(self.modal, Some(Modal::Encoding { .. }));
+            && matches!(
+                self.modal,
+                Some(Modal::Encoding { .. } | Modal::PdfPassword { .. })
+            );
         let task = self.handle(msg)?;
         if resume {
             self.desktop.restore_waiting = false;
@@ -662,6 +669,16 @@ impl Shell {
                 self.desktop.interaction(interaction, self.mouse);
                 if frame && matches!(&self.tab().body,Body::Writing(w) if w.animation_due()) {
                     self.reframe()?;
+                }
+                if frame
+                    && let Some(i) = self.index(self.active)
+                    && let Body::Office(p) = &mut self.tabs[i].body
+                    && let Some(job) = p.take_word_layout(self.desktop.now)
+                {
+                    let id = self.active;
+                    return Ok(Task::perform(async move { job.run() }, move |m| {
+                        Msg::Office(id, m)
+                    }));
                 }
                 Ok(Task::none())
             }
@@ -765,7 +782,9 @@ impl Shell {
             }
             Msg::SearchHit(id, offset) => self.hit_search(id, offset),
             Msg::FormText(s) => {
-                if let Some(Modal::Form { value, .. }) = &mut self.modal {
+                if let Some(Modal::Form { value, .. } | Modal::PdfPassword { value, .. }) =
+                    &mut self.modal
+                {
                     *value = s
                 }
                 Ok(Task::none())
@@ -855,7 +874,7 @@ impl Shell {
                 Ok(Task::none())
             }
             Msg::CaptureReady => self.capture_ready(),
-            Msg::Shot(s) => self.capture_frame(s),
+            Msg::Shot(s, monitor) => self.capture_frame(s, monitor),
         }
     }
     fn writer_present(&self) -> bool {

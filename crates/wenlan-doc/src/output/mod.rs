@@ -1,5 +1,6 @@
 //! Native searchable PDF. Font and PDF implementation types stay behind this boundary.
 mod spool;
+pub mod word;
 use crate::shaping::FontBook;
 use krilla::{
     Document,
@@ -30,6 +31,7 @@ use wenlan_model::{
     drawing::{self, DisplayList, DrawCommand, PathElement, Rect, Theme},
     id::AssetId,
 };
+pub use word::{ExportBlock, ExportRun, parse_markdown_blocks};
 #[derive(Clone, Debug)]
 pub struct Link {
     pub bounds: Rect,

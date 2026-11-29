@@ -60,9 +60,28 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
     let file = FileId::from_u128(1).map_err(invalid)?;
     for (i, info) in source.slides().to_vec().into_iter().enumerate() {
         let id = info.id.in_file(file);
+        let palette = source.theme_colors(info.id)?;
+        let bullets = source.paragraph_bullets(info.id)?;
+        let tables = source.slide_tables(info.id)?;
+        let color = |v: &str| rgb(palette.get(v).map_or(v, String::as_str));
         let (native, owners) = source.resolved_layer_with_owners(info.id)?;
         let mut objects = Vec::new();
-        for (shape, owner) in native.objects.into_iter().zip(owners) {
+        for (mut shape, owner) in native.objects.into_iter().zip(owners) {
+            if tables.iter().any(|t| t.object_id == shape.id) {
+                continue;
+            }
+            for (i, p) in shape.paragraphs.iter_mut().enumerate() {
+                if let Some(marker) = bullets.get(&(shape.id, i))
+                    && let Some(r) = p.runs.first_mut()
+                {
+                    r.text = format!("{marker} {}", r.text);
+                }
+                for r in &mut p.runs {
+                    if let Some(v) = r.style.color.as_ref().and_then(|s| palette.get(s)) {
+                        r.style.color = Some(v.clone());
+                    }
+                }
+            }
             let Some(g) = shape.geometry.filter(|g| g.cx > 0 && g.cy > 0) else {
                 if !shape.text().trim().is_empty()
                     || !matches!(shape.kind, pptx::ObjectKind::Shape(_))
@@ -114,7 +133,7 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
                     height: pt(g.cy),
                 },
                 rotation_degrees: f64::from(g.rotation) / 60000.,
-                fill: shape.fill.as_deref().and_then(rgb),
+                fill: shape.fill.as_deref().and_then(color),
                 paragraphs: shape
                     .paragraphs
                     .into_iter()
@@ -125,7 +144,7 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
         let slide = Slide {
             id,
             master: None,
-            background: native.background.as_deref().and_then(rgb),
+            background: native.background.as_deref().and_then(color),
             objects,
             notes: String::new(),
             transition: Default::default(),
@@ -137,10 +156,71 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
             masters: vec![],
             slides: vec![slide],
         };
-        doc.push(
-            format!("幻灯片 {}", i + 1),
-            display::slide(&mut sh, document_id(), &model, 0)?,
-        );
+        let mut list = display::slide(&mut sh, document_id(), &model, 0)?;
+        for table in tables {
+            use wenlan_model::drawing::{DrawItem, PaintedPath, Stroke};
+            let Some(g) = table.geometry else { continue };
+            let count = table.rows.len().max(1);
+            let n = table
+                .col_widths
+                .len()
+                .max(table.rows.iter().map(Vec::len).max().unwrap_or(1))
+                .max(1);
+            let sum = table.col_widths.iter().copied().sum::<i64>();
+            let widths = (0..n)
+                .map(|i| {
+                    if sum > 0 {
+                        pt(g.cx) * (*table.col_widths.get(i).unwrap_or(&0) as f64) / sum as f64
+                    } else {
+                        pt(g.cx) / n as f64
+                    }
+                })
+                .collect::<Vec<_>>();
+            for (r, row) in table.rows.iter().enumerate() {
+                let mut x = pt(g.x);
+                for (c, cell) in row.iter().enumerate() {
+                    let width = widths.get(c).copied().unwrap_or_default();
+                    if !cell.h_merge && !cell.v_merge {
+                        let b = Rect {
+                            x,
+                            y: pt(g.y) + pt(g.cy) * r as f64 / count as f64,
+                            width: widths.iter().skip(c).take(cell.col_span.max(1)).sum(),
+                            height: pt(g.cy) * cell.row_span.max(1) as f64 / count as f64,
+                        };
+                        list.items.push(DrawItem {
+                            anchor: None,
+                            command: DrawCommand::Path(PaintedPath {
+                                path: display::rect_path(b),
+                                fill: cell.fill.as_deref().and_then(color),
+                                stroke: Some(Stroke {
+                                    width: 0.75,
+                                    paint: Paint::Theme(T::StrongBorder),
+                                }),
+                            }),
+                        });
+                        display::shaped_text(
+                            &mut list,
+                            &mut sh,
+                            &cell.text,
+                            &wenlan_doc::shaping::TextStyle {
+                                size_pt: 13.,
+                                bold: cell.bold,
+                                ..Default::default()
+                            },
+                            Rect {
+                                x: b.x + 3.,
+                                y: b.y + 2.,
+                                width: (b.width - 6.).max(1.),
+                                height: b.height,
+                            },
+                            None,
+                        )?;
+                    }
+                    x += width;
+                }
+            }
+        }
+        doc.push(format!("幻灯片 {}", i + 1), list);
     }
     if doc.pages.is_empty() {
         doc.push(

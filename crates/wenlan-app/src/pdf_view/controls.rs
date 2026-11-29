@@ -204,16 +204,20 @@ impl PdfView {
                 }
                 nav = nav.push(floating_scroll(items));
             } else {
-                let mut pages = Column::new().spacing(8);
-                for (i, handle) in &self.scene.thumbs {
-                    let bg = if *i == self.page {
-                        T::Selected
-                    } else {
-                        T::Card
-                    };
+                let range = self.thumbnail_range();
+                let mut pages = Column::new()
+                    .push(iced::widget::Space::new().height(range.start as f32 * 122.));
+                for i in range.clone() {
+                    let handle = self
+                        .scene
+                        .thumbs
+                        .iter()
+                        .find(|(j, _)| *j == i)
+                        .map(|(_, h)| h.clone());
+                    let bg = if i == self.page { T::Selected } else { T::Card };
                     let b = ui.panel(
                         bg,
-                        Some(if *i == self.page {
+                        Some(if i == self.page {
                             T::Primary
                         } else {
                             T::Border
@@ -223,8 +227,12 @@ impl PdfView {
                     );
                     let thumb = container(
                         column![
-                            image(handle.clone()).width(85).height(91),
-                            ui.label(self.page_label(*i), 12., T::ImportantText)
+                            if let Some(handle) = handle {
+                                iced::Element::from(image(handle).width(85).height(91))
+                            } else {
+                                iced::Element::from(iced::widget::Space::new().width(85).height(91))
+                            },
+                            ui.label(self.page_label(i), 12., T::ImportantText)
                         ]
                         .align_x(Alignment::Center),
                     )
@@ -233,13 +241,23 @@ impl PdfView {
                     .align_x(Alignment::Center)
                     .style(move |_| b);
                     pages = pages.push(
-                        iced::widget::mouse_area(thumb)
-                            .on_press(M::Goto(*i))
-                            .on_right_press(M::ContextPage(*i))
+                        iced::widget::mouse_area(container(thumb).height(122))
+                            .on_press(M::Goto(i))
+                            .on_right_press(M::ContextPage(i))
                             .interaction(iced::mouse::Interaction::Pointer),
                     );
                 }
-                nav = nav.push(floating_scroll(pages));
+                pages = pages.push(
+                    iced::widget::Space::new()
+                        .height(self.page_count().saturating_sub(range.end) as f32 * 122.),
+                );
+                nav = nav.push(
+                    floating_scroll(pages)
+                        .id("wenlan-pdf-thumbnails")
+                        .on_scroll(|v| {
+                            M::ThumbnailViewport(v.absolute_offset().y, v.bounds().height)
+                        }),
+                );
             }
             let bg = ui.panel(T::Sidebar, Some(T::Border), 0., false);
             content = content.push(

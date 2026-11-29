@@ -51,6 +51,7 @@ fn name(token: &[u8], expected: &[u8]) -> bool {
 struct Budget<'a> {
     limits: &'a Limits,
     cancel: &'a AtomicBool,
+    allow_encrypted: bool,
     nodes: usize,
     objects: usize,
     xrefs: usize,
@@ -142,7 +143,7 @@ impl Budget<'_> {
         Ok(())
     }
     fn trailer(&self, h: &Header<'_>) -> io::Result<usize> {
-        if h.encrypt {
+        if h.encrypt && !self.allow_encrypted {
             return Err(unsupported("encrypted PDF"));
         }
         let size = scalar(h.size, "missing PDF cross-reference size")?;
@@ -417,6 +418,15 @@ fn integer_objects(
 }
 
 pub(crate) fn envelope(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> io::Result<()> {
+    envelope_with_options(data, limits, cancel, false)
+}
+
+pub(crate) fn envelope_with_options(
+    data: &[u8],
+    limits: &Limits,
+    cancel: &AtomicBool,
+    allow_encrypted: bool,
+) -> io::Result<()> {
     cancelled(cancel)?;
     if !data.starts_with(b"%PDF-")
         || !data[data.len().saturating_sub(1024)..]
@@ -428,6 +438,7 @@ pub(crate) fn envelope(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> io:
     let mut budget = Budget {
         limits,
         cancel,
+        allow_encrypted,
         nodes: limits
             .max_objects
             .saturating_mul(64)
@@ -486,7 +497,16 @@ pub(crate) fn envelope(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> io:
                 return Err(invalid("incorrect PDF stream length or terminator"));
             }
             if h.kind.is_some_and(|v| name(v, b"ObjStm")) {
-                budget.object_stream(&h, raw)?;
+                if allow_encrypted {
+                    let n = scalar(h.count, "invalid object stream count")?;
+                    charge(
+                        &mut budget.objects,
+                        n,
+                        "compressed PDF objects exceed object budget",
+                    )?;
+                } else {
+                    budget.object_stream(&h, raw)?;
+                }
             }
             if h.kind.is_some_and(|v| name(v, b"XRef")) {
                 budget.xref_stream(&h)?;

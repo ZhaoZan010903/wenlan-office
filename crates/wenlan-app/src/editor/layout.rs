@@ -2,12 +2,13 @@ mod acp;
 use super::{Box2, Direction, Mark, Span, ceil, floor, units};
 use acp::AcpTable;
 use parley::{
-    Affinity, BoundingBox, Cursor, FontContext, FontStack, Layout, LayoutContext, LineHeight,
-    PositionedLayoutItem, Selection, StyleProperty,
+    Affinity, BoundingBox, Cursor, FontContext, FontStack, FontStyle, FontWeight, Layout,
+    LayoutContext, LineHeight, PositionedLayoutItem, Selection, StyleProperty,
 };
 use std::{ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use wenlan_model::id::AssetId;
+pub(crate) type StyledRange = (Range<usize>, wenlan_doc::pagination::RunStyle);
 
 #[derive(Clone, Debug)]
 pub struct Glyph {
@@ -36,6 +37,7 @@ pub struct TextScene {
     pub height: f32,
     pub lines: usize,
     pub preedit_bytes: Option<Range<usize>>,
+    pub(crate) styles: Vec<StyledRange>,
     layout: Arc<Layout<()>>,
     acp: Arc<AcpTable>,
     span: Span,
@@ -78,11 +80,19 @@ fn boxes(layout: &Layout<()>, s: Span) -> Vec<Box2> {
         .map(|(rect, _)| geometry(rect))
         .collect()
 }
+struct CachedLayout {
+    text: String,
+    width: f32,
+    size: f32,
+    styles: Vec<StyledRange>,
+    layout: Arc<Layout<()>>,
+    acp: Arc<AcpTable>,
+}
 pub struct TextEngine {
     fonts: FontContext,
     context: LayoutContext<()>,
     // A document editor and a formula editor can retain their layouts at the same time.
-    cache: Vec<(String, f32, f32, Arc<Layout<()>>, Arc<AcpTable>)>,
+    cache: Vec<CachedLayout>,
 }
 impl TextEngine {
     pub fn new() -> Self {
@@ -98,14 +108,18 @@ impl TextEngine {
             cache: Vec::new(),
         }
     }
-    fn layout(&mut self, text: &str, width: f32, size: f32) -> (Arc<Layout<()>>, Arc<AcpTable>) {
-        if let Some(i) = self
-            .cache
-            .iter()
-            .position(|(t, w, s, _, _)| t == text && *w == width && *s == size)
-        {
+    fn layout(
+        &mut self,
+        text: &str,
+        width: f32,
+        size: f32,
+        styles: &[StyledRange],
+    ) -> (Arc<Layout<()>>, Arc<AcpTable>) {
+        if let Some(i) = self.cache.iter().position(|c| {
+            c.text == text && c.width == width && c.size == size && c.styles == styles
+        }) {
             let item = self.cache.remove(i);
-            let found = (item.3.clone(), item.4.clone());
+            let found = (item.layout.clone(), item.acp.clone());
             self.cache.push(item);
             return found;
         }
@@ -115,8 +129,28 @@ impl TextEngine {
         builder.push_default(StyleProperty::FontStack(FontStack::Source("'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI Emoji', sans-serif".into())));
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-            1.45,
+            if styles.is_empty() { 1.45 } else { 1.15 },
         )));
+        for (range, style) in styles {
+            if let Some(family) = &style.family {
+                builder.push(
+                    StyleProperty::FontStack(FontStack::Source(family.as_str().into())),
+                    range.clone(),
+                );
+            }
+            if let Some(points) = style.size_half_points {
+                builder.push(
+                    StyleProperty::FontSize(f32::from(points) * size / 22.),
+                    range.clone(),
+                );
+            }
+            if style.bold {
+                builder.push(StyleProperty::FontWeight(FontWeight::BOLD), range.clone());
+            }
+            if style.italic {
+                builder.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone());
+            }
+        }
         for (start, g) in text.grapheme_indices(true) {
             if g.chars()
                 .any(|c| matches!(c, '\u{1F000}'..='\u{1FAFF}' | '\u{FE0F}'))
@@ -136,8 +170,14 @@ impl TextEngine {
             self.cache.remove(0);
         }
         let acp = Arc::new(AcpTable::build(text, &layout));
-        self.cache
-            .push((text.into(), width, size, layout.clone(), acp.clone()));
+        self.cache.push(CachedLayout {
+            text: text.into(),
+            width,
+            size,
+            styles: styles.to_vec(),
+            layout: layout.clone(),
+            acp: acp.clone(),
+        });
         (layout, acp)
     }
     pub(super) fn scene(
@@ -147,10 +187,11 @@ impl TextEngine {
         composition: Option<Range<usize>>,
         width: f32,
         size: f32,
+        styles: Vec<StyledRange>,
     ) -> TextScene {
         let width = if width.is_finite() { width.max(1.) } else { 1. };
         let size = if size.is_finite() { size.max(1.) } else { 16. };
-        let (layout, acp) = self.layout(&text, width, size);
+        let (layout, acp) = self.layout(&text, width, size, &styles);
         let mut runs = vec![];
         for line in layout.lines() {
             let mut previous = None;
@@ -230,6 +271,7 @@ impl TextEngine {
         let height = layout.height();
         TextScene {
             text,
+            styles,
             runs,
             caret,
             selection,
@@ -250,6 +292,24 @@ impl Default for TextEngine {
     }
 }
 impl TextScene {
+    pub(crate) fn boxes_for_bytes(&self, range: &Range<usize>) -> Vec<Box2> {
+        if range.is_empty() || self.text.get(range.clone()).is_none() {
+            return vec![];
+        }
+        boxes(
+            &self.layout,
+            Span {
+                anchor: Mark {
+                    byte: range.start,
+                    upstream: false,
+                },
+                focus: Mark {
+                    byte: range.end,
+                    upstream: true,
+                },
+            },
+        )
+    }
     pub fn active_at_start(&self) -> bool {
         self.span.focus.byte < self.span.anchor.byte
     }

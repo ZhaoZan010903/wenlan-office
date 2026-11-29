@@ -3,10 +3,29 @@ use wenlan_app::local::SaveTarget;
 pub(super) enum Loaded {
     Disk { binding: DiskBinding, body: Body },
     Encoding(PathBuf, EncodingPreview, Vec<TextEncoding>),
+    Import(PathBuf, Box<wenlan_app::office::Preview>),
+    Password(PathBuf, bool),
 }
 enum Payload {
     Text(writing::WritingSnapshot),
     Pdf(wenlan_app::pdf_view::PdfSnapshot),
+    Office(Box<wenlan_app::office::Preview>),
+}
+impl Payload {
+    fn write(self, out: &mut std::fs::File, digest: Option<[u8; 32]>) -> Result<()> {
+        match self {
+            Self::Text(w) => w.write_to(out)?,
+            Self::Pdf(p) => p.stage_writeback(
+                digest.context("未关联 PDF 原件")?,
+                out,
+                &AtomicBool::new(false),
+            )?,
+            Self::Office(p) => {
+                std::io::Write::write_all(out, &p.bytes()?)?;
+            }
+        }
+        Ok(())
+    }
 }
 pub(super) struct Completion {
     tab: TabId,
@@ -26,6 +45,7 @@ impl Shell {
             .and_then(|e| e.to_str())
             .and_then(FileFormat::from_extension)
             .is_none()
+            && !wenlan_app::office::legacy::import_extension(&path)
         {
             return self.show_modal(Modal::Info {
                 title: "暂不支持打开此格式".into(),
@@ -55,6 +75,28 @@ impl Shell {
     }
     pub(super) fn loaded(&mut self, loaded: Loaded) -> Result<Task<Msg>> {
         match loaded {
+            Loaded::Password(path, wrong) => self.show_modal(Modal::PdfPassword {
+                path,
+                value: String::new(),
+                wrong,
+            }),
+            Loaded::Import(path, office) => {
+                let format = office.format();
+                let title = path
+                    .with_extension(format.extension())
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.new_tab(
+                    title,
+                    Origin::Untitled {
+                        format,
+                        saving_to: None,
+                    },
+                    Body::Office(office),
+                )
+            }
             Loaded::Encoding(path, preview, choices) => {
                 let chosen = *choices.first().context("编码候选为空")?;
                 self.show_modal(Modal::Encoding {
@@ -271,7 +313,9 @@ impl Shell {
                 }
                 Payload::Pdf(p.snapshot())
             }
-            _ => bail!("此文件可预览，也可另存一份副本"),
+            Body::Office(p) if p.import_notice.is_some() => return self.save_as(id),
+            Body::Office(p) => Payload::Office(p.clone()),
+            Body::Home => return Ok(Task::none()),
         };
         self.tabs[i].working = true;
         let profile = self.profile.clone();
@@ -281,12 +325,7 @@ impl Shell {
                 let result = (|| -> Result<_> {
                     let mut local = Local::worker(&profile)?;
                     let mut stage = tempfile::tempfile()?;
-                    match payload {
-                        Payload::Text(w) => w.write_to(&mut stage)?,
-                        Payload::Pdf(p) => {
-                            p.stage_writeback(b.file.sha256, &mut stage, &AtomicBool::new(false))?
-                        }
-                    }
+                    payload.write(&mut stage, Some(b.file.sha256))?;
                     stage.rewind()?;
                     if let Some(target) = target {
                         local.save_bound_to_target(&mut b, &target, stage)?;
@@ -376,7 +415,12 @@ impl Shell {
         if matches!(tab.body, Body::Home) {
             return Ok(Task::none());
         }
-        let name = if matches!(tab.origin, Origin::Note { .. }) {
+        let name = if let Body::Office(p) = &tab.body {
+            Path::new(&tab.title)
+                .with_extension(p.format().extension())
+                .to_string_lossy()
+                .into_owned()
+        } else if matches!(tab.origin, Origin::Note { .. }) {
             format!("{}.md", tab.title)
         } else {
             tab.title.clone()
@@ -393,11 +437,17 @@ impl Shell {
                 other == id,
                 "目标文件已在另一个标签打开，请先关闭该标签再替换"
             );
-            if matches!(tab.body, Body::Writing(_)) {
+            if matches!(&tab.body, Body::Writing(_))
+                || matches!(&tab.body, Body::Office(p) if p.import_notice.is_none())
+            {
                 return self.persist_to(id, true, Some(target));
             }
         }
         let expected = match &tab.origin {
+            Origin::Disk(_) if matches!(tab.body, Body::Office(_)) => match &tab.body {
+                Body::Office(p) => p.format(),
+                _ => return Ok(Task::none()),
+            },
             Origin::Disk(b) => b.file.format,
             Origin::Note { .. } => FileFormat::Md,
             Origin::Untitled { .. } => return self.first_save_to(id, false, target),
@@ -414,7 +464,8 @@ impl Shell {
         );
         let profile = self.profile.clone();
         let source = match &tab.body {
-            Body::Writing(w) => Some(w.file_snapshot()),
+            Body::Writing(w) => Some(Payload::Text(w.file_snapshot())),
+            Body::Office(p) => Some(Payload::Office(p.clone())),
             _ => None,
         };
         let original = match &tab.origin {
@@ -427,7 +478,7 @@ impl Shell {
                     let db = Local::worker(&profile)?;
                     if let Some(s) = source {
                         let mut stage = tempfile::tempfile()?;
-                        s.write_to(&mut stage)?;
+                        s.write(&mut stage, None)?;
                         stage.rewind()?;
                         db.save_to_target(&target, stage)?;
                     } else {
@@ -463,10 +514,17 @@ impl Shell {
     }
     pub(super) fn new_file(&mut self, ext: &str) -> Result<Task<Msg>> {
         let format = FileFormat::from_extension(ext).context("未知文件类型")?;
-        let writing = match format {
-            FileFormat::Md => Writing::markdown(String::new())?,
-            FileFormat::Txt => {
-                Writing::txt(&mut std::io::Cursor::new([]), Some(TextEncoding::Utf8))?
+        let body = match format {
+            FileFormat::Md => Body::Writing(Box::new(Writing::markdown(String::new())?)),
+            FileFormat::Txt => Body::Writing(Box::new(Writing::txt(
+                &mut std::io::Cursor::new([]),
+                Some(TextEncoding::Utf8),
+            )?)),
+            FileFormat::Docx | FileFormat::Xlsx | FileFormat::Pptx => {
+                Body::Office(Box::new(wenlan_app::office::Preview::desktop(
+                    format,
+                    std::io::Cursor::new(blank_file(format.extension())?),
+                )?))
             }
             FileFormat::Pdf => return self.create_untitled_in(self.dialogs.documents()?, ext),
             _ => bail!("此格式支持打开已有文件进行预览"),
@@ -483,7 +541,7 @@ impl Shell {
                 format,
                 saving_to: None,
             },
-            Body::Writing(Box::new(writing)),
+            body,
         )
     }
     pub(super) fn pick_first_save(&mut self, id: TabId, close: bool) -> Result<Task<Msg>> {
@@ -518,11 +576,11 @@ impl Shell {
                 == Some(*format),
             "所选文件格式与当前文稿不一致"
         );
-        let Body::Writing(w) = &tab.body else {
-            bail!("文稿类型不匹配");
+        let (snapshot, revision) = match &tab.body {
+            Body::Writing(w) => (Payload::Text(w.file_snapshot()), w.revision()),
+            Body::Office(p) => (Payload::Office(p.clone()), p.revision()),
+            _ => bail!("文稿类型不匹配"),
         };
-        let snapshot = w.file_snapshot();
-        let revision = w.revision();
         *saving_to = Some(target.path().to_owned());
         tab.working = true;
         tab.close_after = close;
@@ -532,7 +590,7 @@ impl Shell {
                 let result = (|| -> Result<DiskBinding> {
                     let mut local = Local::worker(&profile)?;
                     let mut stage = tempfile::tempfile()?;
-                    snapshot.write_to(&mut stage)?;
+                    snapshot.write(&mut stage, None)?;
                     stage.rewind()?;
                     use sha2::{Digest, Sha256};
                     let mut hash = Sha256::new();
@@ -587,6 +645,11 @@ impl Shell {
             }
         };
         let path = binding.file.path.clone();
+        if let Body::Office(p) = &mut self.tabs[i].body
+            && let Err(e) = p.finish_import()
+        {
+            p.import_notice = Some(format!("副本已保存，当前文稿以只读方式打开。{e}"));
+        }
         self.tabs[i].title = path
             .file_name()
             .unwrap_or_default()
@@ -767,6 +830,8 @@ impl Shell {
             encoding,
         )?;
         match decoded {
+            Loaded::Password(path, wrong) => self.loaded(Loaded::Password(path, wrong)),
+            Loaded::Import(path, body) => self.loaded(Loaded::Import(path, body)),
             Loaded::Encoding(path, preview, choices) => {
                 self.interactions.reload_encoding = Some(id);
                 let chosen = *choices.first().context("未能识别编码")?;
@@ -873,7 +938,26 @@ impl Shell {
     }
 }
 pub(super) fn load(profile: &Path, path: &Path, encoding: Option<TextEncoding>) -> Result<Loaded> {
+    load_with_password(profile, path, encoding, None)
+}
+pub(super) fn load_with_password(
+    profile: &Path,
+    path: &Path,
+    encoding: Option<TextEncoding>,
+    password: Option<&str>,
+) -> Result<Loaded> {
     let mut local = Local::worker(profile)?;
+    if wenlan_app::office::legacy::import_extension(path) {
+        let file = local.import_source(path)?;
+        let office = wenlan_app::office::legacy::open(
+            FileFormat::Doc,
+            file,
+            wenlan_storage::conversion::Converter::discover()
+                .ok()
+                .as_ref(),
+        )?;
+        return Ok(Loaded::Import(path.to_owned(), Box::new(office)));
+    }
     let file = local.inspect(path)?;
     let metadata = file.metadata;
     let old = local.existing_binding(&metadata)?;
@@ -882,14 +966,24 @@ pub(super) fn load(profile: &Path, path: &Path, encoding: Option<TextEncoding>) 
     } else {
         file.reader
     };
-    finish_open(&mut local, metadata, input, old, encoding)
+    decode(&mut local, metadata, input, old, encoding, password)
 }
 fn finish_open(
+    local: &mut Local,
+    metadata: wenlan_storage::files::DiskFile,
+    input: std::fs::File,
+    previous: Option<DiskBinding>,
+    encoding: Option<TextEncoding>,
+) -> Result<Loaded> {
+    decode(local, metadata, input, previous, encoding, None)
+}
+fn decode(
     local: &mut Local,
     metadata: wenlan_storage::files::DiskFile,
     mut input: std::fs::File,
     mut previous: Option<DiskBinding>,
     encoding: Option<TextEncoding>,
+    password: Option<&str>,
 ) -> Result<Loaded> {
     loop {
         let body = match metadata.format {
@@ -912,26 +1006,35 @@ fn finish_open(
                 }
                 Err(e) => return Err(e.into()),
             },
-            FileFormat::Pdf => Body::Pdf(Box::new(PdfView::open(input)?)),
-            format => {
-                let preview = if let Some(modern) = format.conversion_target() {
-                    let converter = wenlan_storage::conversion::Converter::discover()
-                        .with_context(|| {
-                            format!(
-                                "预览 .{} 需要本机 LibreOffice，也可以用原应用另存为 .{} 后打开",
-                                format.extension(),
-                                modern.extension()
-                            )
-                        })?;
-                    let converted = converter.convert_reader(
-                        &mut input,
-                        format,
-                        modern,
-                        &AtomicBool::new(false),
-                    )?;
-                    wenlan_app::office::Preview::open(modern, converted)?
+            FileFormat::Pdf => {
+                let result = if let Some(password) = password {
+                    PdfView::open_unlocked(&mut input, password)
                 } else {
-                    wenlan_app::office::Preview::open(format, &mut input)?
+                    PdfView::open(&mut input)
+                };
+                match result {
+                    Ok(pdf) => Body::Pdf(Box::new(pdf)),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || (e.kind() == std::io::ErrorKind::Unsupported
+                                && e.to_string() == "encrypted PDF") =>
+                    {
+                        return Ok(Loaded::Password(metadata.path, password.is_some()));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            format => {
+                let preview = if format.conversion_target().is_some() {
+                    wenlan_app::office::legacy::open(
+                        format,
+                        &mut input,
+                        wenlan_storage::conversion::Converter::discover()
+                            .ok()
+                            .as_ref(),
+                    )?
+                } else {
+                    wenlan_app::office::Preview::desktop(format, &mut input)?
                 };
                 Body::Office(Box::new(preview))
             }

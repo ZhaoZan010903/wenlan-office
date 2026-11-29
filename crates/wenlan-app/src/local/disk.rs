@@ -49,6 +49,9 @@ fn modified(time: Option<SystemTime>) -> u64 {
 }
 
 impl Local {
+    pub fn import_source(&self, path: &Path) -> Result<std::fs::File> {
+        self.db.file_center()?.preview_source(path)
+    }
     pub fn inspect(&self, path: &Path) -> Result<OpenFile> {
         let center = self.db.file_center()?;
         center.open_path(path)

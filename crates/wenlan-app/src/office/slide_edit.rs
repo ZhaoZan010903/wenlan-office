@@ -1,0 +1,632 @@
+use super::*;
+use iced::{
+    Event, Point, Rectangle, Size, mouse,
+    widget::{
+        self, Action, Column,
+        canvas::{Frame, Geometry as CanvasGeometry, Path as CanvasPath, Program, Stroke},
+        column, row,
+    },
+};
+use std::{collections::VecDeque, time::Instant};
+use wenlan_ooxml::pptx::{Geometry, ObjectId, Presentation, Shape};
+#[derive(Clone, Debug)]
+pub enum SlideCmd {
+    New,
+    Duplicate,
+    Up,
+    Down,
+    Delete,
+    TextBox,
+    Shape,
+    RemoveShape,
+    Theme(&'static str),
+    Notes,
+    Show(bool),
+    Stop,
+    Step(i32),
+}
+#[derive(Clone, Debug)]
+pub enum SlideEvent {
+    Cmd(SlideCmd),
+    Select(Option<ObjectId>),
+    Edit(ObjectId),
+    Geometry(ObjectId, Geometry),
+    EditNotes,
+    Page(usize),
+}
+#[derive(Clone)]
+struct Meta {
+    objects: Vec<Shape>,
+    notes: String,
+}
+#[derive(Clone)]
+struct DeckState {
+    bytes: Arc<[u8]>,
+    pages: Vec<Meta>,
+    size: (i64, i64),
+}
+impl DeckState {
+    fn parse(bytes: Arc<[u8]>) -> io::Result<Self> {
+        let mut p = Presentation::open(Cursor::new(&*bytes), Default::default())?;
+        let size = p.page_size();
+        let mut pages = vec![];
+        for info in p.slides().to_vec() {
+            let (layer, owners) = p.resolved_layer_with_owners(info.id)?;
+            let objects = layer
+                .objects
+                .into_iter()
+                .zip(owners)
+                .filter_map(|(s, o)| (o == info.part).then_some(s))
+                .collect();
+            pages.push(Meta {
+                objects,
+                notes: p.notes(info.id)?,
+            });
+        }
+        if pages.is_empty() {
+            return Err(invalid("演示文稿中没有幻灯片"));
+        }
+        Ok(Self { bytes, pages, size })
+    }
+}
+#[derive(Clone)]
+pub struct Slides {
+    data: Arc<DeckState>,
+    past: VecDeque<Arc<DeckState>>,
+    future: Vec<Arc<DeckState>>,
+    pub page: usize,
+    pub selected: Option<ObjectId>,
+    pub notes: bool,
+    pub editing_notes: bool,
+    pub show: bool,
+}
+impl Slides {
+    pub fn read(bytes: Arc<[u8]>) -> io::Result<Self> {
+        Ok(Self {
+            data: Arc::new(DeckState::parse(bytes)?),
+            past: VecDeque::new(),
+            future: vec![],
+            page: 0,
+            selected: None,
+            notes: true,
+            editing_notes: false,
+            show: false,
+        })
+    }
+    fn meta(&self) -> &Meta {
+        &self.data.pages[self.page]
+    }
+    pub fn bytes(&self) -> Arc<[u8]> {
+        self.data.bytes.clone()
+    }
+    pub(super) fn edit_object(&self) -> Option<ObjectId> {
+        self.selected.or_else(|| {
+            self.meta()
+                .objects
+                .iter()
+                .find(|o| o.geometry.is_some())
+                .map(|o| o.id)
+        })
+    }
+    fn selected_shape(&self) -> Option<&Shape> {
+        let id = self.selected?;
+        self.meta().objects.iter().find(|s| s.id == id)
+    }
+    pub fn value(&self) -> String {
+        if self.editing_notes {
+            self.meta().notes.clone()
+        } else {
+            self.selected_shape().map(Shape::text).unwrap_or_default()
+        }
+    }
+    fn mutate(
+        &mut self,
+        f: impl FnOnce(&mut Presentation<Cursor<&[u8]>>, usize) -> io::Result<(usize, Option<ObjectId>)>,
+    ) -> io::Result<()> {
+        let mut p = Presentation::open(Cursor::new(&*self.data.bytes), Default::default())?;
+        let (page, selected) = f(&mut p, self.page)?;
+        let mut v = vec![];
+        p.write_copy(p.digest(), &mut v)?;
+        let new = Arc::new(DeckState::parse(v.into())?);
+        self.past.push_back(self.data.clone());
+        if self.past.len() > 25 {
+            self.past.pop_front();
+        }
+        self.future.clear();
+        self.data = new;
+        self.page = page.min(self.data.pages.len() - 1);
+        self.selected = selected;
+        Ok(())
+    }
+    pub fn undo(&mut self, redo: bool) -> bool {
+        let next = if redo {
+            self.future
+                .pop()
+                .inspect(|_| self.past.push_back(self.data.clone()))
+        } else {
+            self.past
+                .pop_back()
+                .inspect(|_| self.future.push(self.data.clone()))
+        };
+        if let Some(s) = next {
+            self.data = s;
+            self.page = self.page.min(self.data.pages.len() - 1);
+            self.selected = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn write(&mut self, text: &str) -> io::Result<bool> {
+        if self.value() == text {
+            return Ok(false);
+        }
+        let notes = self.editing_notes;
+        let selected = self.selected;
+        self.mutate(|p, i| {
+            let slide = p.slides()[i].clone();
+            if notes {
+                p.set_notes(slide.id, text)?;
+            } else if let Some(id) = selected {
+                p.set_shape_text(&slide.part, id, text)?;
+            } else {
+                return Err(invalid("请选择一个文本框"));
+            }
+            Ok((i, selected))
+        })?;
+        Ok(true)
+    }
+    pub fn event(&mut self, event: SlideEvent) -> io::Result<bool> {
+        let selected = self.selected;
+        let count = self.data.pages.len();
+        match event {
+            SlideEvent::Page(i) => {
+                self.page = i.min(count - 1);
+                self.selected = None;
+            }
+            SlideEvent::Select(id) => {
+                self.selected = id;
+                self.editing_notes = false;
+            }
+            SlideEvent::Edit(id) => {
+                self.selected = Some(id);
+                self.editing_notes = false;
+            }
+            SlideEvent::EditNotes => {
+                self.editing_notes = true;
+                self.notes = true;
+            }
+            SlideEvent::Cmd(SlideCmd::Show(first)) => {
+                self.show = true;
+                if first {
+                    self.page = 0;
+                }
+                self.selected = None;
+            }
+            SlideEvent::Cmd(SlideCmd::Stop) => self.show = false,
+            SlideEvent::Cmd(SlideCmd::Step(n)) => {
+                self.page = self.page.saturating_add_signed(n as isize).min(count - 1)
+            }
+            SlideEvent::Cmd(SlideCmd::Notes) => self.notes = !self.notes,
+            other => {
+                self.mutate(|p, i| {
+                    let s = p.slides()[i].clone();
+                    let mut next = i;
+                    let mut object = selected;
+                    match other {
+                        SlideEvent::Geometry(id, g) => {
+                            p.set_geometry(&s.part, id, g)?;
+                            object = Some(id);
+                        }
+                        SlideEvent::Cmd(SlideCmd::New | SlideCmd::Duplicate) => {
+                            let id = if matches!(other, SlideEvent::Cmd(SlideCmd::New)) {
+                                p.add_blank_slide("新幻灯片", "")?
+                            } else {
+                                p.duplicate_slide(s.id)?
+                            };
+                            next = i + 1;
+                            p.move_slide(id, next)?;
+                            object = None;
+                        }
+                        SlideEvent::Cmd(SlideCmd::Delete) => {
+                            if count <= 1 {
+                                return Err(invalid("至少保留一张幻灯片"));
+                            }
+                            p.delete_slide(s.id)?;
+                            next = i.min(count - 2);
+                            object = None;
+                        }
+                        SlideEvent::Cmd(SlideCmd::Up | SlideCmd::Down) => {
+                            next = if matches!(other, SlideEvent::Cmd(SlideCmd::Up)) {
+                                i.saturating_sub(1)
+                            } else {
+                                (i + 1).min(count - 1)
+                            };
+                            p.move_slide(s.id, next)?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::Theme(color)) => {
+                            p.set_background(&s.part, color)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::RemoveShape) => {
+                            let id = selected.ok_or_else(|| invalid("请选择对象"))?;
+                            p.delete_shape(&s.part, id)?;
+                            object = None;
+                        }
+                        SlideEvent::Cmd(SlideCmd::TextBox | SlideCmd::Shape) => {
+                            let shape = matches!(other, SlideEvent::Cmd(SlideCmd::Shape));
+                            let id = p.next_object_id(&s.part)?;
+                            let mut obj = Shape::text_box(
+                                id,
+                                if shape { "矩形" } else { "文本框" },
+                                if shape { "" } else { "输入文字" },
+                                Geometry::fractions(p.page_size(), 0.22, 0.35, 0.42, 0.18)?,
+                            );
+                            if shape {
+                                obj.fill = Some("E8EDF3".into());
+                                obj.stroke = Some("234B7A".into());
+                            }
+                            p.add_shape(&s.part, &obj)?;
+                            object = Some(id);
+                        }
+                        _ => return Err(invalid("无法执行幻灯片操作")),
+                    }
+                    Ok((next, object))
+                })?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn rect(&self, g: Geometry, size: Size) -> Rectangle {
+        let (w, h) = self.data.size;
+        Rectangle {
+            x: g.x as f32 / w as f32 * size.width,
+            y: g.y as f32 / h as f32 * size.height,
+            width: g.cx as f32 / w as f32 * size.width,
+            height: g.cy as f32 / h as f32 * size.height,
+        }
+    }
+    pub fn stage<'a>(&'a self, p: &'a Preview, ui: &'a UiTheme) -> Element<'a, Message> {
+        widget::responsive(move |area| {
+            let aspect = self.data.size.0 as f32 / self.data.size.1.max(1) as f32;
+            let w = area.width.min(area.height * aspect).max(1.);
+            let h = w / aspect;
+            let size = Size::new(w, h);
+            let handle = if p.current == self.page {
+                Some(p.handle.clone())
+            } else {
+                p.doc.thumbs.get(self.page).cloned()
+            };
+            let mut layers = widget::Stack::new().width(w).height(h);
+            if let Some(handle) = handle {
+                layers = layers.push(
+                    image(handle)
+                        .content_fit(iced::ContentFit::Fill)
+                        .width(w)
+                        .height(h),
+                );
+            }
+            if !self.show {
+                layers = layers.push(
+                    widget::canvas(Stage { slides: self, ui })
+                        .width(w)
+                        .height(h),
+                );
+                if !self.editing_notes
+                    && let Some(entry) = &p.entry
+                    && let Some(g) = self.selected_shape().and_then(|o| o.geometry)
+                {
+                    let b = self.rect(g, size);
+                    layers = layers.push(
+                        widget::pin(
+                            container(entry.view(ui))
+                                .width(b.width.max(40.))
+                                .height(b.height.max(28.))
+                                .style(move |_| ui.panel(T::Paper, Some(T::FilePpt), 0., false)),
+                        )
+                        .position(b.position()),
+                    );
+                }
+            }
+            container(layers)
+                .center(Fill)
+                .style(move |_| {
+                    ui.panel(
+                        if self.show {
+                            T::ImportantText
+                        } else {
+                            T::Canvas
+                        },
+                        None,
+                        0.,
+                        false,
+                    )
+                })
+                .into()
+        })
+        .into()
+    }
+    pub fn view<'a>(&'a self, p: &'a Preview, ui: &'a UiTheme) -> Element<'a, Message> {
+        if self.show {
+            return self.stage(p, ui);
+        }
+        let mut film = Column::new().spacing(8);
+        for i in 0..self.data.pages.len() {
+            let mut slide = Column::new();
+            if let Some(h) = p.doc.thumbs.get(i) {
+                slide = slide.push(image(h.clone()).width(122).height(70));
+            }
+            slide = slide.push(ui.label(format!("第 {} 张", i + 1), 12., T::SecondaryText));
+            film = film.push(
+                widget::button(slide)
+                    .padding(4)
+                    .style(move |_, status| {
+                        let mut style = widget::button::Style::default();
+                        if i == self.page || matches!(status, widget::button::Status::Hovered) {
+                            style.background = Some(ui.color(T::Selected).into());
+                            style.border = iced::Border::default()
+                                .color(ui.color(T::FilePpt))
+                                .width(1.)
+                                .rounded(4.);
+                        }
+                        style
+                    })
+                    .on_press(Message::Slide(SlideEvent::Page(i))),
+            );
+        }
+        use crate::ui::UiIcon as U;
+        let mut tools = widget::Row::new().spacing(2);
+        let total = self.data.pages.len();
+        for (icon, label, cmd, enabled) in [
+            (U::SlideNew, "新建幻灯片", SlideCmd::New, true),
+            (
+                U::SlideDuplicate,
+                "复制当前幻灯片",
+                SlideCmd::Duplicate,
+                true,
+            ),
+            (U::MovePrevious, "上移一页", SlideCmd::Up, self.page > 0),
+            (
+                U::MoveNext,
+                "下移一页",
+                SlideCmd::Down,
+                self.page + 1 < total,
+            ),
+            (
+                U::SlideDelete,
+                "删除当前幻灯片",
+                SlideCmd::Delete,
+                total > 1,
+            ),
+        ] {
+            tools = tools.push(Preview::tool(
+                ui,
+                icon,
+                label,
+                enabled.then_some(Message::Slide(SlideEvent::Cmd(cmd))),
+            ));
+        }
+        let strip = container(column![scrollable(film).height(Fill), tools].spacing(5))
+            .width(153)
+            .height(Fill)
+            .padding(7)
+            .style(move |_| ui.panel(T::Sidebar, Some(T::Border), 0., false));
+        let mut right = column![self.stage(p, ui)];
+        if self.notes {
+            let notes: Element<_> = if self.editing_notes
+                && let Some(entry) = &p.entry
+            {
+                entry.view(ui)
+            } else {
+                widget::mouse_area(
+                    container(ui.label(
+                        if self.meta().notes.is_empty() {
+                            "单击添加备注"
+                        } else {
+                            &self.meta().notes
+                        },
+                        14.,
+                        T::SecondaryText,
+                    ))
+                    .width(Fill)
+                    .height(Fill),
+                )
+                .on_press(Message::Slide(SlideEvent::EditNotes))
+                .into()
+            };
+            right = right.push(
+                container(column![ui.label("演讲者备注", 12., T::ImportantText), notes].spacing(3))
+                    .padding([4, 10])
+                    .height(70)
+                    .width(Fill)
+                    .style(move |_| ui.panel(T::Paper, Some(T::Border), 0., false)),
+            );
+        }
+        row![strip, right].into()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slide_edits_keep_geometry_notes_order_and_original_package() -> io::Result<()> {
+        let mut bytes = vec![];
+        wenlan_ooxml::pptx::DeckBuilder::default().write(&mut bytes)?;
+        let mut d = Slides::read(bytes.into())?;
+        d.event(SlideEvent::Cmd(SlideCmd::Duplicate))?;
+        assert_eq!(d.page, 1);
+        d.event(SlideEvent::Cmd(SlideCmd::TextBox))?;
+        let obj = d.selected.ok_or_else(|| invalid("未选中新文本框"))?;
+        d.write("演示回归")?;
+        let mut g = d
+            .selected_shape()
+            .and_then(|o| o.geometry)
+            .ok_or_else(|| invalid("没有控制柄"))?;
+        g.x += 65000;
+        g.cx += 78000;
+        d.event(SlideEvent::Geometry(obj, g))?;
+        d.event(SlideEvent::EditNotes)?;
+        d.write("本页备注")?;
+        d.event(SlideEvent::Cmd(SlideCmd::Up))?;
+        let reopened = Slides::read(d.bytes())?;
+        assert_eq!(reopened.meta().notes, "本页备注");
+        assert!(
+            reopened
+                .meta()
+                .objects
+                .iter()
+                .any(|o| o.text() == "演示回归" && o.geometry == Some(g))
+        );
+        d.event(SlideEvent::Cmd(SlideCmd::Show(false)))?;
+        assert!(d.show);
+        d.event(SlideEvent::Cmd(SlideCmd::Step(1)))?;
+        assert_eq!(d.page, 1);
+        d.event(SlideEvent::Cmd(SlideCmd::Stop))?;
+        assert!(!d.show);
+        Ok(())
+    }
+}
+fn handles(b: Rectangle) -> [Point; 8] {
+    let (x, y, w, h) = (b.x, b.y, b.width, b.height);
+    [
+        Point::new(x, y),
+        Point::new(x + w / 2., y),
+        Point::new(x + w, y),
+        Point::new(x + w, y + h / 2.),
+        Point::new(x + w, y + h),
+        Point::new(x + w / 2., y + h),
+        Point::new(x, y + h),
+        Point::new(x, y + h / 2.),
+    ]
+}
+#[derive(Default)]
+struct DragState {
+    drag: Option<(ObjectId, Geometry, Option<usize>, Point, Point)>,
+    last: Option<(ObjectId, Instant)>,
+}
+struct Stage<'a> {
+    slides: &'a Slides,
+    ui: &'a UiTheme,
+}
+fn moved(
+    g: Geometry,
+    handle: Option<usize>,
+    from: Point,
+    to: Point,
+    size: Size,
+    slide: (i64, i64),
+) -> Geometry {
+    let dx = ((to.x - from.x) / size.width * slide.0 as f32) as i64;
+    let dy = ((to.y - from.y) / size.height * slide.1 as f32) as i64;
+    let mut v = g;
+    if let Some(n) = handle {
+        if matches!(n, 0 | 6 | 7) {
+            let d = dx.min(g.cx - 91440);
+            v.x += d;
+            v.cx -= d;
+        }
+        if matches!(n, 2 | 3 | 4) {
+            v.cx = (v.cx + dx).max(91440);
+        }
+        if matches!(n, 0 | 1 | 2) {
+            let d = dy.min(g.cy - 91440);
+            v.y += d;
+            v.cy -= d;
+        }
+        if matches!(n, 4 | 5 | 6) {
+            v.cy = (v.cy + dy).max(91440);
+        }
+    } else {
+        v.x += dx;
+        v.y += dy;
+    }
+    v
+}
+impl Program<Message> for Stage<'_> {
+    type State = DragState;
+    fn update(
+        &self,
+        s: &mut DragState,
+        e: &Event,
+        b: Rectangle,
+        c: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        let pos = c.position_from(b.position());
+        let deck = self.slides;
+        let msg = match e {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let p = c.position_in(b)?;
+                let handle = deck.selected_shape().and_then(|sh| {
+                    let g = sh.geometry?;
+                    let n = handles(deck.rect(g, b.size()))
+                        .iter()
+                        .position(|v| v.distance(p) < 8.)?;
+                    Some((sh.id, g, Some(n)))
+                });
+                let hit = handle.or_else(|| {
+                    deck.meta().objects.iter().rev().find_map(|o| {
+                        let g = o.geometry?;
+                        deck.rect(g, b.size())
+                            .contains(p)
+                            .then_some((o.id, g, None))
+                    })
+                });
+                if let Some((id, g, h)) = hit {
+                    let double = h.is_none()
+                        && s.last
+                            .is_some_and(|(k, t)| k == id && t.elapsed().as_millis() < 420);
+                    s.last = Some((id, Instant::now()));
+                    if double {
+                        SlideEvent::Edit(id)
+                    } else {
+                        s.drag = Some((id, g, h, p, p));
+                        SlideEvent::Select(Some(id))
+                    }
+                } else {
+                    SlideEvent::Select(None)
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                s.drag.as_mut()?.4 = pos?;
+                return Some(Action::request_redraw());
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let (id, g, h, a, z) = s.drag.take()?;
+                let z = pos.unwrap_or(z);
+                if a.distance(z) < 2. {
+                    return None;
+                }
+                SlideEvent::Geometry(id, moved(g, h, a, z, b.size(), deck.data.size))
+            }
+            _ => return None,
+        };
+        Some(Action::publish(Message::Slide(msg)).and_capture())
+    }
+    fn draw(
+        &self,
+        state: &DragState,
+        r: &iced::Renderer,
+        _: &iced::Theme,
+        b: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<CanvasGeometry> {
+        let mut f = Frame::new(r, b.size());
+        let deck = self.slides;
+        let g = state
+            .drag
+            .map(|(_, g, h, a, z)| moved(g, h, a, z, b.size(), deck.data.size))
+            .or_else(|| deck.selected_shape()?.geometry);
+        if let Some(g) = g {
+            let rect = deck.rect(g, b.size());
+            let accent = self.ui.color(T::FilePpt);
+            let stroke = Stroke::default().with_color(accent).with_width(1.5);
+            f.stroke_rectangle(rect.position(), rect.size(), stroke);
+            for p in handles(rect) {
+                let dot = CanvasPath::circle(p, 4.);
+                f.fill(&dot, self.ui.color(T::Paper));
+                f.stroke(&dot, stroke);
+            }
+        }
+        vec![f.into_geometry()]
+    }
+}

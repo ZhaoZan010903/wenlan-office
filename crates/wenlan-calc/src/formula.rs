@@ -1,5 +1,6 @@
 //! Parsed formulas, stable references, sparse rectangle subscriptions and revision-scoped results.
 mod eval;
+mod functions;
 mod projection;
 pub use projection::FormulaProjection;
 mod structure;

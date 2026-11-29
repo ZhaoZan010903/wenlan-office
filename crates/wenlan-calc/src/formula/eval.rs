@@ -16,7 +16,7 @@ pub(super) struct Area {
     pub rect: Rect,
 }
 #[derive(Clone)]
-enum Arg {
+pub(super) enum Arg {
     Scalar(Scalar),
     Ref(Area, bool),
 }
@@ -25,7 +25,7 @@ pub(super) enum Fault {
     Error(E),
     Cancel,
 }
-type Res<T> = Result<T, Fault>;
+pub(super) type Res<T> = Result<T, Fault>;
 impl From<E> for Fault {
     fn from(e: E) -> Self {
         Self::Error(e)
@@ -38,14 +38,14 @@ pub(super) struct Runtime<'a> {
     pub cancel: &'a AtomicBool,
     pub active: &'a std::cell::RefCell<BTreeSet<usize>>,
 }
-fn scalar(v: Scalar) -> Res<Scalar> {
+pub(super) fn scalar(v: Scalar) -> Res<Scalar> {
     if let Scalar::Error(e) = v {
         Err(e.into())
     } else {
         Ok(v)
     }
 }
-fn num(v: Scalar) -> Res<f64> {
+pub(super) fn num(v: Scalar) -> Res<f64> {
     Ok(match v {
         Scalar::Number(n) => n,
         Scalar::Blank => 0.,
@@ -60,7 +60,7 @@ fn num(v: Scalar) -> Res<f64> {
         Scalar::Error(e) => return Err(e.into()),
     })
 }
-fn compare(a: &Scalar, b: &Scalar) -> Ordering {
+pub(super) fn compare(a: &Scalar, b: &Scalar) -> Ordering {
     use Scalar::*;
     match (a, b) {
         (Blank, Blank) => Ordering::Equal,
@@ -82,7 +82,7 @@ fn compare(a: &Scalar, b: &Scalar) -> Ordering {
         }
     }
 }
-fn relation(cmp: Ordering, op: &str) -> bool {
+pub(super) fn relation(cmp: Ordering, op: &str) -> bool {
     match op {
         "=" => cmp.is_eq(),
         "<>" => cmp.is_ne(),
@@ -99,13 +99,13 @@ enum Pattern {
     One,
     Literal(char),
 }
-struct Criterion {
+pub(super) struct Criterion {
     op: String,
     value: Scalar,
     pattern: Option<Vec<Pattern>>,
 }
 impl Criterion {
-    fn new(v: Scalar) -> Self {
+    pub(super) fn new(v: Scalar) -> Self {
         let text = v.to_string();
         let op = ["<>", "<=", ">=", "<", ">", "="]
             .into_iter()
@@ -155,7 +155,7 @@ impl Criterion {
         }
         self.matches(v)
     }
-    fn matches(&self, v: &Scalar) -> Res<bool> {
+    pub(super) fn matches(&self, v: &Scalar) -> Res<bool> {
         if let Scalar::Error(e) = v {
             return Err((*e).into());
         }
@@ -203,14 +203,14 @@ impl Criterion {
     }
 }
 impl Runtime<'_> {
-    fn check(&self) -> Res<()> {
+    pub(super) fn check(&self) -> Res<()> {
         if self.cancel.load(AtomicOrdering::Relaxed) {
             Err(Fault::Cancel)
         } else {
             Ok(())
         }
     }
-    fn read(&self, sheet: SheetId, r: u32, c: u32) -> Res<Scalar> {
+    pub(super) fn read(&self, sheet: SheetId, r: u32, c: u32) -> Res<Scalar> {
         let Some(cell) = self.book.key(sheet, r, c) else {
             return Err(E::Ref.into());
         };
@@ -225,23 +225,23 @@ impl Runtime<'_> {
         }
         Ok(self.book.cached(cell))
     }
-    fn scalar(&self, arg: &Arg) -> Res<Scalar> {
+    pub(super) fn scalar(&self, arg: &Arg) -> Res<Scalar> {
         match arg {
             Arg::Scalar(v) => scalar(v.clone()),
             Arg::Ref(a, false) => scalar(self.read(a.sheet, a.rect.top, a.rect.left)?),
             Arg::Ref(_, true) => Err(E::Value.into()),
         }
     }
-    fn at(&self, a: Area, r: u32, c: u32) -> Res<Scalar> {
+    pub(super) fn at(&self, a: Area, r: u32, c: u32) -> Res<Scalar> {
         self.read(a.sheet, a.rect.top + r, a.rect.left + c)
     }
-    fn area(&self, arg: &Arg) -> Res<Area> {
+    pub(super) fn area(&self, arg: &Arg) -> Res<Area> {
         match arg {
             Arg::Ref(a, _) => Ok(*a),
             _ => Err(E::Value.into()),
         }
     }
-    fn truth(&self, arg: &Arg) -> Res<bool> {
+    pub(super) fn truth(&self, arg: &Arg) -> Res<bool> {
         match self.scalar(arg)? {
             Scalar::Blank => Ok(false),
             Scalar::Boolean(b) => Ok(b),
@@ -272,7 +272,7 @@ impl Runtime<'_> {
             }
         }
     }
-    fn aggregate(&self, name: &str, args: &[&Arg]) -> Res<Scalar> {
+    pub(super) fn aggregate(&self, name: &str, args: &[&Arg]) -> Res<Scalar> {
         let (mut sum, mut count, mut nonblank, mut min, mut max) =
             (0., 0u64, 0u64, f64::INFINITY, f64::NEG_INFINITY);
         let mut add = |v: Scalar| -> Res<()> {
@@ -311,7 +311,7 @@ impl Runtime<'_> {
     }
     /// Single-criterion functions accept scalars and compare two flattened areas
     /// by row-major offset. Logical holes never enter the sparse value map.
-    fn flat_values(&self, arg: &Arg) -> Res<(u64, BTreeMap<u64, Scalar>)> {
+    pub(super) fn flat_values(&self, arg: &Arg) -> Res<(u64, BTreeMap<u64, Scalar>)> {
         let Arg::Ref(area, _) = arg else {
             return Ok((1, BTreeMap::from([(0, self.scalar(arg)?)])));
         };
@@ -326,7 +326,7 @@ impl Runtime<'_> {
         })?;
         Ok((len, values))
     }
-    fn criterion(&self, arg: &Arg, count: bool) -> Res<Criterion> {
+    pub(super) fn criterion(&self, arg: &Arg, count: bool) -> Res<Criterion> {
         let value = self.scalar(arg)?;
         if count
             && self.book.excel_count_criteria
@@ -534,7 +534,7 @@ impl Runtime<'_> {
                 Ok(Scalar::number(v))
             }
             "ABS" | "ROUND" => Err(E::Value.into()),
-            _ => Err(E::Name.into()),
+            _ => self.call_extended(name, args),
         }
     }
     pub fn evaluate(&self, f: &Formula) -> Res<Scalar> {
@@ -572,9 +572,9 @@ impl Runtime<'_> {
                         work.extend([Work::Finish(i), Work::Visit(*b), Work::Visit(*a)]);
                         continue;
                     }
-                    Expr::Call(n, args) if n == "IF" || n == "IFERROR" => {
+                    Expr::Call(n, args) if n == "IF" || n == "IFERROR" || n == "IFNA" => {
                         if (n == "IF" && !(2..=3).contains(&args.len()))
-                            || (n == "IFERROR" && args.len() != 2)
+                            || ((n == "IFERROR" || n == "IFNA") && args.len() != 2)
                         {
                             (i, Err(Fault::Error(E::Value)))
                         } else {
@@ -592,9 +592,12 @@ impl Runtime<'_> {
                     let Expr::Call(name, args) = &f.expr[i] else {
                         return Err(E::Value.into());
                     };
-                    if name == "IFERROR" {
+                    if name == "IFERROR" || name == "IFNA" {
                         match self.scalar(&values[args[0]]) {
-                            Err(Fault::Error(e)) if !matches!(e, E::Cycle | E::Limit) => {
+                            Err(Fault::Error(e))
+                                if !matches!(e, E::Cycle | E::Limit)
+                                    && (name == "IFERROR" || e == E::Na) =>
+                            {
                                 work.extend([Work::Selected(i, args[1]), Work::Visit(args[1])]);
                                 continue;
                             }

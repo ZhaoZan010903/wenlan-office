@@ -21,12 +21,17 @@ struct Import<'a, R> {
     blocks: Vec<Block>,
     sections: Vec<Section>,
     next: u128,
+    block_index: usize,
+    owners: BTreeMap<BlockId, usize>,
+    lists: docx::ListTracker,
     pictures: BTreeMap<BlockId, VecDeque<AssetId>>,
 }
 impl<R: Read + Seek> Import<'_, R> {
     fn id(&mut self) -> BlockId {
         self.next += 1;
-        BlockId::from_u128(self.next).expect("positive block identity")
+        let id = BlockId::from_u128(self.next).expect("positive block identity");
+        self.owners.insert(id, self.block_index);
+        id
     }
     fn paragraph(&mut self, owner: &Element) -> io::Result<()> {
         let pr = owner.child("w", "pPr");
@@ -55,8 +60,23 @@ impl<R: Read + Seek> Import<'_, R> {
             p.keep_next = pr.child("w", "keepNext").is_some_and(enabled);
             p.keep_lines = pr.child("w", "keepLines").is_some_and(enabled);
         }
+        let runs = self.source.resolved_runs(owner)?;
+        if let Some(first) = runs.first() {
+            let s = &first.style;
+            p.alignment = alignment(s.alignment.as_deref());
+            p.indent_left = s.indent_left.map_or(0, |x| twip(x.0));
+            p.first_line_indent = s.first_line_indent.map_or(0, |x| twip(x.0));
+            if let Some(num) = s.list_num_id {
+                p.list_marker =
+                    self.source
+                        .resolve_list_marker(num, s.list_ilvl.unwrap_or(0), &mut self.lists);
+            }
+        }
         let mut content = Vec::new();
         inline(owner, &mut content);
+        let plain_runs = content
+            .iter()
+            .all(|n| n.is("w", "t") || n.is("w", "drawing"));
         let mut text = String::new();
         let mut emitted = false;
         for e in content {
@@ -98,7 +118,16 @@ impl<R: Read + Seek> Import<'_, R> {
             }
         }
         if !text.is_empty() || !p.floats.is_empty() || !emitted {
-            p.spans = vec![Span::Text(text)];
+            p.spans = if plain_runs && !runs.is_empty() {
+                runs.into_iter()
+                    .map(|r| Span::Styled {
+                        text: r.text,
+                        style: run_style(r.style),
+                    })
+                    .collect()
+            } else {
+                vec![Span::Text(text)]
+            };
             self.blocks.push(Block::Paragraph(p));
         }
         if let Some(s) = pr.and_then(|p| p.child("w", "sectPr")) {
@@ -262,43 +291,39 @@ impl<R: Read + Seek> Import<'_, R> {
             return self.section(Some(e));
         }
         if e.is("w", "tbl") {
-            let mut rows = Vec::new();
-            let mut headers = 0;
-            for row in e.children_named("w", "tr") {
-                if row
-                    .child("w", "trPr")
-                    .and_then(|p| p.child("w", "tblHeader"))
-                    .is_some_and(enabled)
-                    && rows.len() == headers
-                {
-                    headers += 1;
-                }
-                let mut cells = Vec::new();
-                for c in row.children_named("w", "tc") {
-                    cells.push(visible_text(c));
-                }
-                if !cells.is_empty() {
-                    rows.push(cells);
-                }
-            }
-            if let Some(n) = rows.iter().map(Vec::len).max() {
-                if n <= 256 {
-                    for r in &mut rows {
-                        r.resize(n, String::new());
-                    }
-                    let id = self.id();
-                    self.blocks.push(Block::Table(Table {
-                        id,
-                        rows,
-                        header_rows: headers,
-                    }));
-                } else {
-                    for r in rows {
-                        let id = self.id();
-                        self.blocks
-                            .push(Block::Paragraph(Paragraph::new(id, r.join("\t"))));
-                    }
-                }
+            let table = self.source.parse_table(e)?;
+            let rows = table
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.cells
+                        .into_iter()
+                        .map(|c| RichCell {
+                            // A blank cell needs a shaped line for caret placement, just like a blank paragraph.
+                            text: if c.text.is_empty() {
+                                "\u{a0}".to_owned()
+                            } else {
+                                c.text
+                            },
+                            col_span: c.col_span.max(1),
+                            row_span: c.row_span.max(1),
+                            covered: c.v_merge == docx::VerticalMerge::Continue,
+                            fill: c.fill.as_deref().and_then(rgb),
+                            border: c.borders.top.as_deref().and_then(rgb).map(|p| (p, twip(8))),
+                            bold: c.bold,
+                            alignment: alignment(c.alignment.as_deref()),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                let id = self.id();
+                self.blocks.push(Block::RichTable(RichTable {
+                    id,
+                    column_widths: table.grid_cols.into_iter().map(|w| twip(w.0)).collect(),
+                    rows,
+                    header_rows: table.header_rows,
+                }));
             }
         } else if !e.is("w", "del") {
             for child in e.elements() {
@@ -306,6 +331,43 @@ impl<R: Read + Seek> Import<'_, R> {
             }
         }
         Ok(())
+    }
+}
+fn alignment(s: Option<&str>) -> ParagraphAlignment {
+    match s {
+        Some("center") => ParagraphAlignment::Center,
+        Some("right" | "end") => ParagraphAlignment::Right,
+        Some("both" | "distribute") => ParagraphAlignment::Justify,
+        _ => ParagraphAlignment::Left,
+    }
+}
+pub(super) fn run_style(s: docx::ResolvedStyle) -> RunStyle {
+    RunStyle {
+        family: s.east_asia.or(s.ascii),
+        size_half_points: s.size.map(|v| v.0.clamp(1, 1600) as u16),
+        bold: s.bold,
+        italic: s.italic,
+        underline: s.underline,
+        strike: s.strike,
+        color: s.color.as_deref().and_then(word_color),
+        highlight: s.highlight.as_deref().and_then(word_color),
+    }
+}
+pub(super) fn word_color(s: &str) -> Option<Rgba> {
+    let value = match s {
+        "yellow" => "FFFF00",
+        "green" => "00FF00",
+        "cyan" => "00FFFF",
+        "magenta" => "FF00FF",
+        "blue" => "0000FF",
+        "red" => "FF0000",
+        "black" => "000000",
+        "white" => "FFFFFF",
+        other => other,
+    };
+    match rgb(value)? {
+        Paint::Authored(c) => Some(c),
+        _ => None,
     }
 }
 fn enabled(e: &Element) -> bool {
@@ -323,6 +385,27 @@ fn inline<'a>(e: &'a Element, out: &mut Vec<&'a Element>) {
             inline(c, out);
         }
     }
+}
+// Preserve the paginator's actual column widths (including merged and aligned cells).
+// Vertical table edges have two path elements and their coordinates are in points.
+fn table_borders(display: &DisplayList) -> BTreeMap<(i64, i64), Vec<i64>> {
+    use wenlan_model::drawing::PathElement;
+    let mut rows = BTreeMap::<_, Vec<i64>>::new();
+    let emu = |p: f64| (p * 12700.).round() as i64;
+    for item in &display.items {
+        if let DrawCommand::Path(path) = &item.command
+            && let [PathElement::Move(a), PathElement::Line(b)] = path.path.elements.as_slice()
+            && a.x == b.x
+            && b.y > a.y
+        {
+            rows.entry((emu(a.y), emu(b.y))).or_default().push(emu(a.x));
+        }
+    }
+    for edges in rows.values_mut() {
+        edges.sort_unstable();
+        edges.dedup();
+    }
+    rows
 }
 fn visible_text(e: &Element) -> String {
     let mut paragraphs = Vec::new();
@@ -358,25 +441,103 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
         sections: vec![],
         pictures: BTreeMap::new(),
         next: 0,
+        block_index: 0,
+        owners: BTreeMap::new(),
+        lists: Default::default(),
     };
-    for el in source.body().elements() {
+    for (index, el) in source.try_body()?.elements().enumerate() {
+        importer.block_index = index;
         importer.visit(el)?;
     }
     if importer.sections.is_empty() || !importer.blocks.is_empty() {
         importer.section(None)?;
     }
-    let model = WordDocument {
+    let model = Arc::new(WordDocument {
         id: document_id(),
         revision: 0,
         sections: importer.sections,
         notes: Default::default(),
         view: View::Final,
-    };
+    });
     let mut images = importer.pictures;
+    let owners = importer.owners;
+    let mut cells = BTreeMap::<usize, usize>::new();
     let mut paginator = Paginator::default();
-    for page in paginator.paginate(Arc::new(model))?.pages {
+    for page in paginator.paginate(model.clone())?.pages {
         let mut display = page.display.clone();
+        let mut hits: Vec<super::word_edit::Hit> = Vec::new();
+        let mut header_cells = BTreeMap::<usize, usize>::new();
+        let borders = table_borders(&display);
         for place in &page.placements {
+            if let Some(block) = place.block.and_then(|id| owners.get(&id)).copied()
+                && matches!(
+                    place.role,
+                    Role::Body | Role::TableCell | Role::RepeatedHeader
+                )
+            {
+                if place.role != Role::RepeatedHeader {
+                    header_cells.remove(&block);
+                }
+                let cell = if place.role == Role::Body {
+                    None
+                } else {
+                    let counts = if place.role == Role::RepeatedHeader {
+                        &mut header_cells
+                    } else {
+                        &mut cells
+                    };
+                    let n = counts.entry(block).or_default();
+                    if place.source.start == 0 {
+                        *n += 1;
+                    }
+                    Some(n.saturating_sub(1))
+                };
+                let b = place.bounds;
+                let pt = |n: i64| n as f32 / 12700.;
+                let width = if cell.is_none() {
+                    model
+                        .sections
+                        .get(page.section)
+                        .filter(|s| matches!(s.page.columns, Columns::Equal { count: 1, .. }))
+                        .map_or(b.width, |s| {
+                            (s.page.width - s.page.margins[1] - b.x).max(b.width)
+                        })
+                } else {
+                    b.width
+                };
+                let mut hit = super::word_edit::Hit {
+                    target: super::word_edit::Target { block, cell },
+                    rect: iced::Rectangle {
+                        x: pt(b.x),
+                        y: pt(b.y),
+                        width: pt(width).max(24.),
+                        height: pt(b.height).max(12.),
+                    },
+                };
+                if cell.is_some()
+                    && let Some((&(top, bottom), edges)) =
+                        borders.range(..=(b.y, i64::MAX)).next_back()
+                    && b.y < bottom
+                {
+                    let index = edges.partition_point(|&x| x <= b.x);
+                    if let (Some(left), Some(right)) = (
+                        index.checked_sub(1).and_then(|i| edges.get(i)),
+                        edges.get(index),
+                    ) {
+                        hit.rect = iced::Rectangle {
+                            x: pt(*left),
+                            y: pt(top),
+                            width: pt(right - left),
+                            height: pt(bottom - top),
+                        };
+                    }
+                }
+                if let Some(last) = hits.last_mut().filter(|h| h.target == hit.target) {
+                    last.rect = last.rect.union(&hit.rect);
+                } else {
+                    hits.push(hit);
+                }
+            }
             if place.role == Role::Float
                 && place.text.is_empty()
                 && let Some(asset) = place
@@ -400,6 +561,7 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
                 });
             }
         }
+        doc.word_hits.push(hits);
         doc.push(format!("第 {} 页", page.number), display);
     }
     doc.fonts = paginator.fonts().clone();

@@ -69,6 +69,7 @@ pub enum PdfMessage {
     Tab(PdfTab),
     Comments,
     ToggleSidebar,
+    ThumbnailViewport(f32, f32),
     ShowOutlines(bool),
     OutlineOffset(usize),
     Rotate(i32),
@@ -125,6 +126,9 @@ pub struct PdfView {
     pub tab: PdfTab,
     comments: bool,
     sidebar: bool,
+    thumbnail_offset: f32,
+    thumbnail_height: f32,
+    unlocked: bool,
     outlines: bool,
     outline_offset: usize,
     note_mode: bool,
@@ -190,6 +194,9 @@ impl PdfView {
             tab: PdfTab::Read,
             comments: false,
             sidebar: true,
+            thumbnail_offset: 0.,
+            thumbnail_height: 560.,
+            unlocked: false,
             outlines: false,
             outline_offset: 0,
             note_mode: false,
@@ -210,11 +217,31 @@ impl PdfView {
     pub fn revision(&self) -> u64 {
         self.history.revision()
     }
+    pub fn open_unlocked(source: impl Read + Seek, password: &str) -> io::Result<Self> {
+        let bytes = wenlan_pdf::PdfDocument::decrypt_bytes(
+            source,
+            password,
+            Default::default(),
+            &AtomicBool::new(false),
+        )?;
+        let mut p = Self::open(std::io::Cursor::new(bytes))?;
+        p.unlocked = true;
+        p.status = "已解锁 · 可另存解密副本".into();
+        Ok(p)
+    }
+    fn thumbnail_range(&self) -> std::ops::Range<usize> {
+        let n = self.page_count();
+        if !self.sidebar || self.outlines || n == 0 {
+            return 0..0;
+        }
+        let first = ((self.thumbnail_offset / 122.).floor() as usize).min(n - 1);
+        first.saturating_sub(1)..(first + (self.thumbnail_height / 122.).ceil() as usize + 2).min(n)
+    }
     pub fn signed(&self) -> bool {
         self.history.signed()
     }
     pub fn copy_only(&self) -> bool {
-        self.history.copy_only()
+        self.unlocked || self.history.copy_only()
     }
     pub fn snapshot(&self) -> PdfSnapshot {
         self.history.snapshot()
@@ -227,6 +254,9 @@ impl PdfView {
     }
     pub fn visible_page(&self) -> usize {
         self.page + 1
+    }
+    pub fn thumbnail_loaded(&self, page: usize) -> bool {
+        self.scene.thumbs.iter().any(|(i, _)| *i == page)
     }
     pub fn loaded(&self) -> bool {
         !self.scene.tiles.is_empty() && !self.rendering
@@ -337,7 +367,7 @@ impl PdfView {
         let job = RenderJob::new(
             &self.history.sheets,
             &self.layout,
-            self.page,
+            self.thumbnail_range(),
             self.dpi,
             &self.scene,
             self.cache.clone(),
@@ -530,6 +560,7 @@ impl PdfView {
                 }
             }
             Size(w, h) => {
+                self.thumbnail_height = (h as f32 - 36.).max(122.);
                 if [w, h] != self.layout.viewport && w >= 32. && h >= 32. {
                     let page = self.page;
                     self.layout
@@ -661,10 +692,22 @@ impl PdfView {
             }
             Tab(tab) => self.tab = tab,
             Comments => self.comments = !self.comments,
-            ToggleSidebar => self.sidebar = !self.sidebar,
+            ToggleSidebar => {
+                self.sidebar = !self.sidebar;
+                task = self.refresh();
+            }
+            ThumbnailViewport(offset, height) => {
+                let old = self.thumbnail_range();
+                self.thumbnail_offset = offset.max(0.);
+                self.thumbnail_height = height.max(1.);
+                if old != self.thumbnail_range() {
+                    task = self.refresh();
+                }
+            }
             ShowOutlines(b) => {
                 self.outlines = b;
                 self.outline_offset = 0;
+                task = self.refresh();
             }
             OutlineOffset(start) => self.outline_offset = start,
             Rotate(d) => {

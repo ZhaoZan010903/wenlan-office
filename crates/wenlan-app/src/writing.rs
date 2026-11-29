@@ -9,6 +9,7 @@ mod scene;
 #[cfg(test)]
 mod tests;
 mod views;
+mod word_export;
 
 use crate::{
     platform::Snapshot,

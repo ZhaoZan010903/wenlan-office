@@ -325,6 +325,12 @@ impl Shell {
         .into()
     }
     pub(super) fn view(&self) -> E<'_> {
+        if let Body::Office(p) = &self.tab().body
+            && p.presenting()
+        {
+            let id = self.active;
+            return p.view(&self.ui).map(move |m| Msg::Office(id, m));
+        }
         let contents = self.contents();
         if platform::caption_state().maximized {
             return contents;
@@ -647,6 +653,23 @@ impl Shell {
                         .max_height((self.height - 160.).max(70.)),
                 );
             }
+            Modal::PdfPassword { path, value, wrong } => {
+                c = c.push(self.ui.heading("解锁 PDF", 20.)).push(self.ui.label(
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    14.,
+                    T::SecondaryText,
+                ));
+                if *wrong {
+                    c = c.push(self.ui.label("密码不正确，请重新输入。", 13., T::Danger));
+                }
+                c = c.push(
+                    text_input("打开密码", value)
+                        .secure(true)
+                        .id("wenlan-modal-input")
+                        .on_input(Msg::FormText)
+                        .on_submit(Msg::Confirm),
+                );
+            }
             Modal::Encoding {
                 path,
                 preview,
@@ -693,7 +716,7 @@ impl Shell {
         }
         let choices = self.modal_actions(m);
         let offset = match m {
-            Modal::Form { .. } => 1,
+            Modal::Form { .. } | Modal::PdfPassword { .. } => 1,
             Modal::Search { query, rows } => {
                 1 + rows.len().min(60)
                     + self.center_state.hits.len()

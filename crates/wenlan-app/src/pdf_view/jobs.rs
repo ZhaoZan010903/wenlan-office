@@ -94,7 +94,7 @@ impl RenderJob {
     pub fn new(
         sheets: &[Sheet],
         layout: &Layout,
-        current: usize,
+        thumbnail_range: std::ops::Range<usize>,
         dpi: f64,
         scene: &Scene,
         cache: Arc<Mutex<TileRenderer>>,
@@ -115,7 +115,7 @@ impl RenderJob {
                 })
             })
             .collect();
-        let thumbs = (current.saturating_sub(1)..current.saturating_add(2).min(sheets.len()))
+        let thumbs = thumbnail_range
             .filter_map(|i| {
                 sheets
                     .get(i)

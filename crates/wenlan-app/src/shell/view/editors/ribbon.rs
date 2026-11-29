@@ -21,7 +21,7 @@ impl Shell {
             (Msg::Command(Command::Find), Body::Writing(w)) => w.ribbon_active(&W::OpenFind),
             (Msg::Command(Command::Goto), Body::Writing(w)) => w.ribbon_active(&W::OpenGoto),
             (Msg::Pdf(_, m), Body::Pdf(p)) => p.ribbon_active(m),
-            (Msg::Office(_, O::Zoom(actual)), Body::Office(p)) => p.actual_size() == *actual,
+            (Msg::Office(_, m), Body::Office(p)) => p.ribbon_active(m),
             _ => false,
         }
     }
@@ -161,6 +161,14 @@ impl Shell {
                     | U::Find
                     | U::Encoding
                     | U::Bookmark
+                    | U::AutoSum
+                    | U::FreezeRow
+                    | U::SlideNew
+                    | U::SlideShow
+                    | U::SlideTheme
+                    | U::Styles
+                    | U::Margins
+                    | U::FunctionLibrary
             ) {
                 group = group.push(self.ribbon_button(icon, name, msg, true));
             } else {
@@ -429,8 +437,308 @@ impl Shell {
             }
         }
     }
+    fn office_colors<'a>(&'a self, word: bool) -> E<'a> {
+        use wenlan_app::office::{OfficeColor, SheetCmd, SheetEvent, WordCmd, WordEvent};
+        let id = self.active;
+        let picker = |label, icon: U, ink| {
+            let choices =
+                iced::widget::pick_list(OfficeColor::ALL, None::<OfficeColor>, move |color| {
+                    let event = if word {
+                        O::Word(WordEvent::Cmd(if ink {
+                            WordCmd::Color(color)
+                        } else {
+                            WordCmd::Highlight(color)
+                        }))
+                    } else {
+                        O::Sheet(SheetEvent::Cmd(if ink {
+                            SheetCmd::FontColor(color)
+                        } else {
+                            SheetCmd::Fill(color)
+                        }))
+                    };
+                    Msg::Office(id, event)
+                })
+                .placeholder(label)
+                .text_size(11)
+                .padding([1, 5]);
+            row![icon.view(14., self.ui.color(T::ImportantText)), choices]
+                .spacing(3)
+                .align_y(Alignment::Center)
+        };
+        self.ribbon_group(
+            "颜色",
+            row![
+                column![
+                    picker("字色", U::FontColor, true),
+                    picker(
+                        if word { "高亮" } else { "填充" },
+                        if word { U::Highlight } else { U::FillColor },
+                        false
+                    )
+                ]
+                .spacing(2)
+            ],
+        )
+    }
+    fn suite_groups<'a>(&'a self, p: &Preview) -> Row<'a, Msg> {
+        use wenlan_app::office::{SheetCmd as S, SheetEvent as E};
+        let id = self.active;
+        if p.format() == FileFormat::Pptx {
+            use wenlan_app::office::{SlideCmd as C, SlideEvent};
+            let group = |name, items: Vec<(U, &'static str, C)>| {
+                self.ribbon_actions(
+                    name,
+                    items.into_iter().map(move |(u, n, c)| {
+                        (u, n, Msg::Office(id, O::Slide(SlideEvent::Cmd(c))))
+                    }),
+                )
+            };
+            let row = Row::new().align_y(Alignment::Center);
+            return match p.ribbon_tab {
+                0 => row
+                    .push(group(
+                        "幻灯片",
+                        vec![
+                            (U::SlideNew, "新建", C::New),
+                            (U::SlideDuplicate, "复制页", C::Duplicate),
+                            (U::SlideDelete, "删除页", C::Delete),
+                        ],
+                    ))
+                    .push(group(
+                        "顺序",
+                        vec![
+                            (U::MovePrevious, "上移", C::Up),
+                            (U::MoveNext, "下移", C::Down),
+                        ],
+                    ))
+                    .push(group(
+                        "对象",
+                        vec![
+                            (U::TextBox, "文本框", C::TextBox),
+                            (U::Shape, "形状", C::Shape),
+                            (U::DeletePage, "删除对象", C::RemoveShape),
+                        ],
+                    )),
+                1 => row.push(group(
+                    "插入",
+                    vec![
+                        (U::TextBox, "文本框", C::TextBox),
+                        (U::Shape, "矩形", C::Shape),
+                        (U::SlideNew, "新幻灯片", C::New),
+                    ],
+                )),
+                2 => row.push(group(
+                    "背景",
+                    vec![
+                        (U::SlideTheme, "白瓷", C::Theme("FFFFFF")),
+                        (U::SlideTheme, "天青", C::Theme("E6EFF7")),
+                        (U::SlideTheme, "暖砂", C::Theme("F2E9E2")),
+                    ],
+                )),
+                _ => row.push(group(
+                    "放映",
+                    vec![
+                        (U::SlideShow, "从头开始", C::Show(true)),
+                        (U::SlideShowCurrent, "从当前页", C::Show(false)),
+                        (U::SpeakerNotes, "演讲者备注", C::Notes),
+                    ],
+                )),
+            };
+        }
+        if p.format() == FileFormat::Docx {
+            use wenlan_app::office::{WordCmd as W, WordEvent};
+            let send = move |c| Msg::Office(id, O::Word(WordEvent::Cmd(c)));
+            let group = |label, items: Vec<(U, &'static str, W)>| {
+                self.ribbon_actions(label, items.into_iter().map(|(u, n, c)| (u, n, send(c))))
+            };
+            let row = Row::new().align_y(Alignment::Center);
+            return match p.ribbon_tab {
+                0 => row
+                    .push(self.ribbon_actions(
+                        "剪贴板",
+                        [
+                            (U::Paste, "粘贴", Msg::Command(Command::Paste)),
+                            (U::Cut, "剪切", Msg::Command(Command::Cut)),
+                            (U::Copy, "复制", Msg::Command(Command::Copy)),
+                        ],
+                    ))
+                    .push(self.ribbon_group(
+                        "字体字号",
+                        row![column![
+                                iced::widget::pick_list(
+                                    ["微软雅黑", "宋体", "等线", "Arial"],
+                                    None::<&str>,
+                                    move |s| send(W::Font(s.to_string()))
+                                )
+                                .placeholder("字体")
+                                .text_size(11),
+                                iced::widget::pick_list(
+                                    [9u16, 10, 11, 12, 14, 16, 18, 22, 28, 36],
+                                    None::<u16>,
+                                    move |n| send(W::Size(n))
+                                )
+                                .placeholder("字号")
+                                .text_size(11)
+                            ]],
+                    ))
+                    .push(group(
+                        "文字",
+                        vec![
+                            (U::Bold, "加粗", W::Bold),
+                            (U::Italic, "斜体", W::Italic),
+                            (U::Underline, "下划线", W::Underline),
+                            (U::Strikethrough, "删除线", W::Strike),
+                        ],
+                    ))
+                    .push(self.office_colors(true))
+                    .push(group(
+                        "段落",
+                        vec![
+                            (U::AlignLeft, "左对齐", W::Align("left")),
+                            (U::AlignCenter, "居中", W::Align("center")),
+                            (U::AlignRight, "右对齐", W::Align("right")),
+                            (U::Justify, "两端对齐", W::Align("both")),
+                            (U::OrderedList, "编号", W::List(true)),
+                            (U::UnorderedList, "项目符号", W::List(false)),
+                        ],
+                    ))
+                    .push(group(
+                        "样式",
+                        vec![
+                            (U::Styles, "正文", W::Style(0)),
+                            (U::Styles, "标题 1", W::Style(1)),
+                            (U::Styles, "标题 2", W::Style(2)),
+                        ],
+                    )),
+                1 => row.push(group(
+                    "插入",
+                    vec![
+                        (U::Table, "表格", W::Table),
+                        (U::Image, "图片", W::Picture),
+                        (U::PageBreak, "分页符", W::PageBreak),
+                        (U::Formula, "公式", W::Equation),
+                    ],
+                )),
+                2 => row
+                    .push(group(
+                        "页边距",
+                        vec![
+                            (U::Margins, "普通", W::Margins(false)),
+                            (U::Margins, "窄", W::Margins(true)),
+                        ],
+                    ))
+                    .push(group(
+                        "纸张方向",
+                        vec![
+                            (U::Orientation, "纵向", W::Landscape(false)),
+                            (U::Orientation, "横向", W::Landscape(true)),
+                        ],
+                    )),
+                _ => row
+                    .push(group(
+                        "显示",
+                        vec![
+                            (U::Outline, "导航大纲", W::Outline),
+                            (U::ZoomIn, "放大", W::Zoom(true)),
+                            (U::ZoomOut, "缩小", W::Zoom(false)),
+                        ],
+                    ))
+                    .push(self.ribbon_actions(
+                        "输出",
+                        [
+                            (U::ExportPdf, "导出 PDF", Msg::Office(id, O::ExportPdf)),
+                            (U::Print, "打印", Msg::Command(Command::Print)),
+                        ],
+                    )),
+            };
+        }
+        let group = |label, items: &[(U, &'static str, S)]| {
+            self.ribbon_actions(
+                label,
+                items
+                    .iter()
+                    .copied()
+                    .map(|(icon, name, c)| (icon, name, Msg::Office(id, O::Sheet(E::Cmd(c))))),
+            )
+        };
+        let row = Row::new().align_y(Alignment::Center);
+        match p.ribbon_tab {
+            0 => row
+                .push(self.ribbon_actions(
+                    "剪贴板",
+                    [
+                        (U::Paste, "粘贴", Msg::Command(Command::Paste)),
+                        (U::Cut, "剪切", Msg::Command(Command::Cut)),
+                        (U::Copy, "复制", Msg::Command(Command::Copy)),
+                    ],
+                ))
+                .push(group("字体", &[(U::Bold, "加粗", S::Bold)]))
+                .push(self.office_colors(false))
+                .push(group(
+                    "对齐",
+                    &[
+                        (U::AlignLeft, "左对齐", S::Left),
+                        (U::AlignCenter, "居中", S::Center),
+                        (U::AlignRight, "右对齐", S::Right),
+                        (U::MergeCells, "合并", S::Merge),
+                    ],
+                ))
+                .push(group(
+                    "数字",
+                    &[
+                        (U::Currency, "货币", S::Currency),
+                        (U::Percent, "百分比", S::Percent),
+                        (U::DecimalIncrease, "增加小数位", S::MoreDecimal),
+                        (U::DecimalDecrease, "减少小数位", S::LessDecimal),
+                    ],
+                )),
+            1 => row.push(group(
+                "函数",
+                &[
+                    (U::AutoSum, "自动求和", S::Sum),
+                    (U::FunctionLibrary, "平均值", S::Average),
+                    (U::Statistics, "计数", S::Count),
+                ],
+            )),
+            2 => row
+                .push(group(
+                    "排序和筛选",
+                    &[
+                        (U::SortAscending, "升序", S::SortUp),
+                        (U::SortDescending, "降序", S::SortDown),
+                        (U::Filter, "按选中值筛选", S::Filter),
+                    ],
+                ))
+                .push(group(
+                    "工作表",
+                    &[
+                        (U::SheetAdd, "新建", S::Add),
+                        (U::SheetRename, "重命名", S::Rename),
+                        (U::SheetDelete, "删除", S::Delete),
+                    ],
+                )),
+            _ => row
+                .push(group(
+                    "冻结窗格",
+                    &[
+                        (U::FreezeRow, "冻结首行", S::FreezeRow),
+                        (U::FreezeColumn, "冻结首列", S::FreezeColumn),
+                    ],
+                ))
+                .push(group(
+                    "缩放",
+                    &[
+                        (U::ZoomIn, "放大", S::ZoomIn),
+                        (U::ZoomOut, "缩小", S::ZoomOut),
+                    ],
+                )),
+        }
+    }
     fn office_groups<'a>(&'a self, preview: &'a Preview) -> Row<'a, Msg> {
         let id = self.active;
+        if preview.editable() {
+            return self.suite_groups(preview);
+        }
         let page = preview.requested();
         let send = move |m| Msg::Office(id, m);
         Row::new()
@@ -667,7 +975,9 @@ impl Shell {
             (U::Redo, "重做", "Ctrl+Y", Command::Redo),
             (U::Print, "打印", "Ctrl+P", Command::Print),
         ] {
-            if (office.is_some() && c != Command::Save) || (pdf.is_none() && c == Command::Print) {
+            if (office.is_some_and(|p| !p.editable()) && matches!(c, Command::Undo | Command::Redo))
+                || (office.is_none() && pdf.is_none() && c == Command::Print)
+            {
                 continue;
             }
             let enabled = match (pdf, c) {
@@ -685,7 +995,7 @@ impl Shell {
                 .on_press_maybe(enabled.then_some(Msg::Command(c)));
             quick = quick.push(self.smart_tip(
                 b,
-                if office.is_some() {
+                if office.is_some_and(|p| !p.editable()) && c == Command::Save {
                     "保存副本"
                 } else {
                     label
@@ -722,8 +1032,24 @@ impl Shell {
                 ));
             }
         }
-        if office.is_some() {
-            tabs = tabs.push(self.ribbon_tab("只读预览", true, base, Msg::Act(Act::EditorTab(0))));
+        if let Some(p) = office {
+            let names: &[&str] = if !p.editable() {
+                &["兼容预览"]
+            } else if p.format() == FileFormat::Pptx {
+                &["开始", "插入", "设计", "幻灯片放映"]
+            } else if p.format() == FileFormat::Docx {
+                &["开始", "插入", "页面布局", "视图"]
+            } else {
+                &["开始", "公式", "数据", "视图"]
+            };
+            for (i, &name) in names.iter().enumerate() {
+                tabs = tabs.push(self.ribbon_tab(
+                    name,
+                    p.ribbon_tab == i,
+                    base,
+                    Msg::Act(Act::EditorTab(i)),
+                ));
+            }
         }
         let collapse: E<'_> = if w.is_some() || pdf.is_some() || office.is_some() {
             let (icon, label) = if self.collapsed {
