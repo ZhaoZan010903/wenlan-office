@@ -289,4 +289,148 @@ impl Spreadsheet {
         }
         Ok(axes)
     }
+
+    /// Delete the worksheet at `index` (guards >= 1 remaining sheet and PivotTable sources).
+    pub fn delete_sheet(&mut self, index: usize) -> io::Result<Worksheet> {
+        if self.sheets.len() <= 1 {
+            return Err(bad("workbook must retain at least one worksheet"));
+        }
+        let sheet_id = self
+            .sheets
+            .get(index)
+            .ok_or_else(|| bad("worksheet index out of range"))?
+            .id;
+        self.objects.check_remove_sheet(sheet_id)?;
+        self.objects.charts.retain(|c| c.sheet != sheet_id);
+        self.objects.pivots.retain(|p| p.sheet != sheet_id);
+        let removed = self.sheets.remove(index);
+        if self.active >= self.sheets.len() {
+            self.active = self.sheets.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        Ok(removed)
+    }
+
+    /// Resolve chart series on `sheet_index` against live cell values (falling back to cached chart points).
+    pub fn chart_summaries(&self, sheet_index: usize) -> Vec<ChartSummary> {
+        let Some(ws) = self.sheets.get(sheet_index) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for chart in self.objects.charts.iter().filter(|c| c.sheet == ws.id) {
+            let mut series_out = Vec::with_capacity(chart.series.len());
+            for s in &chart.series {
+                let mut labels = self.resolve_ref_strings(&s.category_ref);
+                let mut values = self.resolve_ref_numbers(&s.value_ref);
+                if labels.is_empty() && !s.categories.is_empty() {
+                    labels = s.categories.values().cloned().collect();
+                }
+                if values.is_empty() && !s.values.is_empty() {
+                    values = s.values.values().copied().collect();
+                }
+                series_out.push(ChartSeriesSummary {
+                    title: s.title.clone(),
+                    color: s.color,
+                    labels,
+                    values,
+                });
+            }
+            out.push(ChartSummary {
+                title: chart.title.clone(),
+                kind: chart.kind,
+                anchor: chart.anchor,
+                series: series_out,
+            });
+        }
+        out
+    }
+
+    /// Read-only access to conditional formatting rules on `sheet_index`.
+    pub fn conditional_rules(&self, sheet_index: usize) -> &[Conditional] {
+        self.sheets
+            .get(sheet_index)
+            .map(|s| s.conditions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Read-only access to data validation rules on `sheet_index`.
+    pub fn validation_rules(&self, sheet_index: usize) -> &[Validation] {
+        self.sheets
+            .get(sheet_index)
+            .map(|s| s.validations.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn resolve_sheet_rect(&self, reference: &str) -> Option<(&Worksheet, Rect)> {
+        let (raw_sheet, raw_area) = reference.rsplit_once('!')?;
+        let sheet_name = raw_sheet
+            .trim()
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(raw_sheet.trim())
+            .replace("''", "'");
+        let ws = self
+            .sheets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&sheet_name))?;
+        let area = raw_area.replace('$', "");
+        let rect = rect(&area).ok()?;
+        Some((ws, rect))
+    }
+
+    fn resolve_ref_strings(&self, reference: &str) -> Vec<String> {
+        let Some((ws, area)) = self.resolve_sheet_rect(reference) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in area.top..=area.bottom {
+            for c in area.left..=area.right {
+                let text = ws
+                    .cells
+                    .get(&(r, c))
+                    .map(|cell| cell.value.to_string())
+                    .unwrap_or_default();
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    fn resolve_ref_numbers(&self, reference: &str) -> Vec<f64> {
+        let Some((ws, area)) = self.resolve_sheet_rect(reference) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in area.top..=area.bottom {
+            for c in area.left..=area.right {
+                let v = match ws.cells.get(&(r, c)).map(|c| &c.value) {
+                    Some(Scalar::Number(n)) => *n,
+                    Some(Scalar::Boolean(b)) => f64::from(*b as u8),
+                    Some(Scalar::Text(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                out.push(v);
+            }
+        }
+        out
+    }
+}
+
+/// Render-ready chart series extracted from a worksheet's DrawingML chart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartSeriesSummary {
+    pub title: String,
+    pub color: Option<[u8; 3]>,
+    pub labels: Vec<String>,
+    pub values: Vec<f64>,
+}
+
+/// Render-ready chart summary bound to a worksheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartSummary {
+    pub title: String,
+    pub kind: crate::objects::ChartKind,
+    pub anchor: crate::objects::Anchor,
+    pub series: Vec<ChartSeriesSummary>,
 }

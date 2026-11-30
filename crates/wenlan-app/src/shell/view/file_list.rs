@@ -300,7 +300,18 @@ impl Shell {
                 body = body.push(self.chip("添加文件夹…", Msg::Act(Act::AddRoot), false));
             }
             1 => {
-                body = body.push(self.ui.label("Markdown 默认主题", 14., T::Text));
+                let mut choices = Row::new().spacing(5);
+                for theme in desktop::AppTheme::ALL {
+                    choices = choices.push(self.chip(
+                        &theme.to_string(),
+                        Msg::Preference(Preference::Theme(theme)),
+                        p.app_theme == theme,
+                    ));
+                }
+                body = body
+                    .push(self.ui.heading("应用主题", 14.))
+                    .push(choices.wrap())
+                    .push(self.ui.label("Markdown 默认主题", 14., T::Text));
                 let mut themes = Row::new().spacing(5);
                 for (key, title) in [
                     ("clear", "清朗白"),

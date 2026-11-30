@@ -123,7 +123,11 @@ impl ManuscriptTheme {
     }
     pub fn apply(self, base: &Theme) -> Theme {
         use ColorToken::*;
-        let mut result = base.clone();
+        let mut result = match self {
+            Self::Paper | Self::Academic => Theme::corporate_clean_light(),
+            Self::Clear => base.clone(),
+            Self::Night => Theme::corporate_dark(),
+        };
         let colors: &[(ColorToken, u32)] = match self {
             Self::Clear => &[],
             Self::Paper => &[(Paper, 0xf9f5eaff), (Text, 0x37332dff)],
@@ -154,6 +158,33 @@ impl ManuscriptTheme {
         };
         for &(role, color) in colors {
             result.colors[role as usize] = Rgba::from_rgba32(color);
+        }
+        // Manuscript highlights sit behind the text. PDF annotations keep the original swatch.
+        let ink = result.color(Text);
+        let paper = result.color(Paper);
+        for role in [
+            HighlightYellow,
+            HighlightGreen,
+            HighlightBlue,
+            HighlightPink,
+        ] {
+            let mut swatch = result.color(role);
+            if ink.contrast_ratio(swatch).is_some_and(|v| v < 4.5)
+                && ink.contrast_ratio(paper).is_some_and(|v| v >= 4.5)
+            {
+                let mix = |a: u8, b: u8| ((u16::from(a) + 2 * u16::from(b)) / 3) as u8;
+                swatch = Rgba::rgb(
+                    mix(swatch.r, paper.r),
+                    mix(swatch.g, paper.g),
+                    mix(swatch.b, paper.b),
+                );
+                result.colors[role as usize] =
+                    if ink.contrast_ratio(swatch).is_some_and(|v| v >= 4.5) {
+                        swatch
+                    } else {
+                        paper
+                    };
+            }
         }
         // The reference gray has only 4.27:1 on the reference code paper.
         // Adjust rendered comments just enough for AA, preserving the nominal token in custom themes.
@@ -198,6 +229,118 @@ impl Theme {
     pub fn corporate_clean_light() -> Self {
         Self {
             colors: std::array::from_fn(|index| ColorToken::ALL[index].corporate_clean()),
+        }
+    }
+
+    pub fn corporate_dark() -> Self {
+        use ColorToken::*;
+        Self {
+            colors: std::array::from_fn(|i| {
+                Rgba::from_rgba32(match ColorToken::ALL[i] {
+                    AppShell => 0x17212cff,
+                    Sidebar => 0x1b2632ff,
+                    Toolbar => 0x202d3aff,
+                    Canvas => 0x101720ff,
+                    SurfaceMuted | CodeGutter => 0x25323fff,
+                    Paper => 0x1a2531ff,
+                    Card => 0x202c38ff,
+                    Popover => 0x23303dff,
+                    Border => 0x405363ff,
+                    StrongBorder | InputBorder => 0x657b8fff,
+                    Shadow => 0x00000055,
+                    Hover => 0x2c3948ff,
+                    Selected => 0x30465dff,
+                    Text | ImportantText => 0xf2f5f9ff,
+                    SecondaryText => 0xc5d1dcff,
+                    Primary | Action | Link | Active => 0xa6ceffff,
+                    Focus => 0xa6ceffff,
+                    Interaction => 0x81b8ffff,
+                    Success => 0x79d9a8ff,
+                    Warning => 0xffcc75ff,
+                    Danger => 0xff9892ff,
+                    OnPrimary | OnInteraction | OnSuccess | OnDanger => 0x14202bff,
+                    OnWarning => 0x14202bff,
+                    FileWord | WorkspaceDocument => 0xa8cdffff,
+                    FileExcel | WorkspaceSheet => 0x96dcacff,
+                    FilePpt | WorkspaceDeck => 0xffbb96ff,
+                    FilePdf => 0xffaca8ff,
+                    FileMarkdown | WorkspaceBase => 0xdfc1ffff,
+                    FileTxt => 0xc4d1ddff,
+                    Whiteboard => 0x8bded5ff,
+                    BrandInk => 0xe4edf6ff,
+                    FileMarkdownHover => 0xead6ffff,
+                    FileTxtHover => 0xdce6eeff,
+                    FilePdfHover => 0xffc9c3ff,
+                    CodeSurface => 0x18222cff,
+                    SyntaxKeyword => 0xffaaa4ff,
+                    SyntaxFunction => 0xdab8ffff,
+                    SyntaxType => 0x93d8faff,
+                    SyntaxString => 0xa8dfabff,
+                    SyntaxNumber => 0xffc295ff,
+                    SyntaxMacro => 0xf4d586ff,
+                    SyntaxComment => 0xafbecaff,
+                    HighlightYellow => 0xffdf66ff,
+                    HighlightGreen => 0x8de5a1ff,
+                    HighlightBlue => 0x81c8fcff,
+                    HighlightPink => 0xf9a8c5ff,
+                })
+            }),
+        }
+    }
+
+    pub fn xuan_paper_warm() -> Self {
+        use ColorToken::*;
+        Self {
+            colors: std::array::from_fn(|i| {
+                Rgba::from_rgba32(match ColorToken::ALL[i] {
+                    AppShell => 0xf3ede1ff,
+                    Sidebar => 0xf5f0e6ff,
+                    Toolbar => 0xf6f1e8ff,
+                    Canvas => 0xe5ddcfff,
+                    SurfaceMuted | CodeGutter => 0xebe3d6ff,
+                    Paper => 0xfffaeeff,
+                    Card => 0xfffcf5ff,
+                    Popover => 0xfffdf8ff,
+                    Border => 0xcfc3afff,
+                    StrongBorder | InputBorder => 0xaa9981ff,
+                    Shadow => 0x342b201c,
+                    Hover => 0xefe7d8ff,
+                    Selected => 0xe7ddc8ff,
+                    Text | ImportantText => 0x322d26ff,
+                    SecondaryText => 0x574f43ff,
+                    Primary | Action | Link | Active => 0x65452aff,
+                    Focus => 0x704923ff,
+                    Interaction => 0x945b27ff,
+                    Success => 0x38634aff,
+                    Warning => 0xf1bd65ff,
+                    Danger => 0x9c3436ff,
+                    OnPrimary | OnInteraction | OnSuccess | OnDanger => 0xfffcf5ff,
+                    OnWarning => 0x322d26ff,
+                    FileWord | WorkspaceDocument => 0x304f70ff,
+                    FileExcel | WorkspaceSheet => 0x305e43ff,
+                    FilePpt | WorkspaceDeck => 0x884326ff,
+                    FilePdf => 0x893735ff,
+                    FileMarkdown | WorkspaceBase => 0x644479ff,
+                    FileTxt => 0x4a504eff,
+                    Whiteboard => 0x2d615cff,
+                    BrandInk => 0x372f29ff,
+                    FileMarkdownHover => 0x503260ff,
+                    FileTxtHover => 0x353b3aff,
+                    FilePdfHover => 0x702b2aff,
+                    CodeSurface => 0xf4edddff,
+                    SyntaxKeyword => 0x94352cff,
+                    SyntaxFunction => 0x70468bff,
+                    SyntaxType => 0x32615dff,
+                    SyntaxString => 0x3e623bff,
+                    SyntaxNumber => 0x365986ff,
+                    SyntaxMacro => 0x814717ff,
+                    SyntaxComment => 0x60594fff,
+                    HighlightYellow => 0xf6d770ff,
+                    HighlightGreen => 0xabe0a4ff,
+                    HighlightBlue => 0xa9d6efff,
+                    HighlightPink => 0xf0b1bfff,
+                })
+            }),
         }
     }
 
@@ -253,13 +396,10 @@ impl Validate for Theme {
                 )))
             }
         };
-        for background in [AppShell, Sidebar, Toolbar, Paper, Card, Popover] {
-            check(SecondaryText, background)?;
-        }
         for background in [
             AppShell, Sidebar, Toolbar, Paper, Card, Popover, Hover, Selected,
         ] {
-            for foreground in [Text, ImportantText, Link] {
+            for foreground in [Text, SecondaryText, ImportantText, Link] {
                 check(foreground, background)?;
             }
         }
@@ -766,6 +906,111 @@ impl Validate for DisplayList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn built_in_palettes_cover_readable_chrome_and_preserve_authored_ink() {
+        use super::*;
+        use ColorToken::*;
+        assert_eq!(ColorToken::ALL.len(), 59);
+        let ink = Paint::Authored(Rgba::rgb(32, 65, 22));
+        for theme in [
+            Theme::corporate_clean_light(),
+            Theme::corporate_dark(),
+            Theme::xuan_paper_warm(),
+        ] {
+            assert!(theme.validate().is_ok());
+            for surface in [
+                AppShell,
+                Sidebar,
+                Toolbar,
+                Canvas,
+                SurfaceMuted,
+                Card,
+                Popover,
+                Paper,
+                Hover,
+                Selected,
+            ] {
+                for text in [Text, ImportantText, SecondaryText, Link] {
+                    assert!(
+                        theme
+                            .color(text)
+                            .contrast_ratio(theme.color(surface))
+                            .is_some_and(|r| r >= 4.5),
+                        "{text:?} on {surface:?}"
+                    );
+                }
+            }
+            for accent in [
+                FileWord,
+                FileExcel,
+                FilePpt,
+                FilePdf,
+                FileMarkdown,
+                FileTxt,
+                FileMarkdownHover,
+                FileTxtHover,
+                FilePdfHover,
+            ] {
+                assert!(
+                    theme
+                        .color(OnPrimary)
+                        .contrast_ratio(theme.color(accent))
+                        .is_some_and(|r| r >= 4.5),
+                    "{accent:?}"
+                );
+            }
+            for choice in [
+                ManuscriptTheme::Clear,
+                ManuscriptTheme::Paper,
+                ManuscriptTheme::Academic,
+                ManuscriptTheme::Night,
+            ] {
+                let manuscript = choice.apply(&theme);
+                for role in [Text, ImportantText, SecondaryText, Link] {
+                    assert!(
+                        manuscript
+                            .color(role)
+                            .contrast_ratio(manuscript.color(Paper))
+                            .is_some_and(|r| r >= 4.5),
+                        "{choice:?} {role:?}"
+                    );
+                }
+                for role in [
+                    HighlightYellow,
+                    HighlightGreen,
+                    HighlightBlue,
+                    HighlightPink,
+                ] {
+                    assert!(
+                        manuscript
+                            .color(Text)
+                            .contrast_ratio(manuscript.color(role))
+                            .is_some_and(|r| r >= 4.5),
+                        "{choice:?} {role:?}"
+                    );
+                }
+                for syntax in [
+                    SyntaxKeyword,
+                    SyntaxFunction,
+                    SyntaxType,
+                    SyntaxString,
+                    SyntaxNumber,
+                    SyntaxMacro,
+                    SyntaxComment,
+                ] {
+                    assert!(
+                        manuscript
+                            .color(syntax)
+                            .contrast_ratio(manuscript.color(CodeSurface))
+                            .is_some_and(|r| r >= 4.5),
+                        "{choice:?} {syntax:?}"
+                    );
+                }
+            }
+            assert_eq!(ink.resolve(&theme), Rgba::rgb(32, 65, 22));
+        }
+    }
+
     use super::*;
     use crate::codec::{decode, encode};
 

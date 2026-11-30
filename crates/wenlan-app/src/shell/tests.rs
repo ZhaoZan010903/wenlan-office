@@ -2,6 +2,7 @@
 //! tasks. Only OS picker choices are substituted; all files and profiles are real.
 use super::*;
 mod office;
+mod wave3;
 use iced::futures::StreamExt;
 use std::{cell::RefCell, collections::VecDeque, fs};
 use tempfile::TempDir;

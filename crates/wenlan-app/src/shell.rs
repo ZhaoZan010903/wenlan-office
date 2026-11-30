@@ -6,6 +6,7 @@ mod commands;
 mod context;
 mod desktop;
 mod dialogs;
+mod editor_dialog;
 mod files;
 mod input;
 mod region;
@@ -225,7 +226,8 @@ enum Act {
     Up,
 }
 enum Modal {
-    Shortcuts,
+    Editor(editor_dialog::Form),
+    Shortcuts(String),
     PdfPassword {
         path: PathBuf,
         value: String,
@@ -258,6 +260,7 @@ enum Modal {
 }
 #[derive(Clone, Debug)]
 enum Confirm {
+    DeleteSheet(TabId, usize),
     ReplaceNew(String, wenlan_app::local::SaveTarget),
     Purge(String),
     SaveCopy(TabId),
@@ -284,6 +287,7 @@ enum Msg {
     EditorMenu(Option<view::EditorMenu>),
     Act(Act),
     Select(TabId),
+    ReorderTab(TabId, TabId),
     Close(TabId),
     Writing(TabId, WritingMsg),
     Office(TabId, wenlan_app::office::Message),
@@ -296,6 +300,8 @@ enum Msg {
     SearchRows([u8; 16], String, Delivery<JobResult<Vec<SearchRow>>>),
     SearchHit(DocumentId, usize),
     FormText(String),
+    EditorField(usize, Delivery<String>),
+    ShortcutFilter(String),
     Confirm,
     Cancel,
     ChooseEncoding(TextEncoding),
@@ -428,19 +434,18 @@ impl Shell {
             .err()
             .map(|e| format!("无法打开个人资料 · {e:#}"))
             .unwrap_or_default();
+        let desktop = desktop::Desktop::new(profile);
+        let mut ui = UiTheme::new(desktop.prefs.app_theme.model());
+        ui.software = config.software;
         let mut s = Self {
             center_state: Default::default(),
-            desktop: desktop::Desktop::new(profile),
+            desktop,
             interactions: context::Interactions::default(),
             profile: profile.into(),
             local: db.ok(),
             dialogs: Box::new(NativeDialogs),
             on_selection: None,
-            ui: {
-                let mut ui = UiTheme::default();
-                ui.software = config.software;
-                ui
-            },
+            ui,
             tabs: vec![Tab::home()],
             home_fallback: std::cell::OnceCell::new(),
             active: 0,
@@ -711,6 +716,10 @@ impl Shell {
                 {
                     let hwnd = result.map_err(anyhow::Error::msg)?;
                     platform::attach_caption(hwnd)?;
+                    platform::set_caption_dark(
+                        hwnd,
+                        self.desktop.prefs.app_theme == desktop::AppTheme::Dark,
+                    );
                     self.desktop.hwnd = Some(hwnd);
                     if self.capture.is_none() && self.desktop.prefs.remember_session {
                         let saved = desktop::Session::read(&self.profile);
@@ -724,6 +733,12 @@ impl Shell {
                 let _ = result;
                 Ok(Task::none())
             }
+            Msg::ShortcutFilter(query) => {
+                if let Some(Modal::Shortcuts(text)) = &mut self.modal {
+                    *text = query;
+                }
+                Ok(Task::none())
+            }
             Msg::EditorMenu(menu) => {
                 self.interactions.modal_index = None;
                 self.editor_menu = menu.filter(|menu| self.editor_menu != Some(*menu));
@@ -732,6 +747,17 @@ impl Shell {
             }
             Msg::Act(a) => self.action(a),
             Msg::Command(c) => self.command(c),
+            Msg::ReorderTab(a, b) => {
+                if a != 0
+                    && b != 0
+                    && let (Some(from), Some(to)) = (self.index(a), self.index(b))
+                {
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(to, tab);
+                    return Ok(self.reveal_tab(to));
+                }
+                Ok(Task::none())
+            }
             Msg::Select(id) => {
                 self.center_state.reset_search();
                 self.select(id)
@@ -781,6 +807,17 @@ impl Shell {
                 Ok(Task::none())
             }
             Msg::SearchHit(id, offset) => self.hit_search(id, offset),
+            Msg::EditorField(i, s) => {
+                if let Some(Modal::Editor(form)) = &mut self.modal
+                    && let Some(field) = form.fields.get_mut(i)
+                    && let Some(value) = s.take()
+                {
+                    *field = value;
+                    form.error = None;
+                    self.interactions.modal_index = Some(i);
+                }
+                Ok(Task::none())
+            }
             Msg::FormText(s) => {
                 if let Some(Modal::Form { value, .. } | Modal::PdfPassword { value, .. }) =
                     &mut self.modal

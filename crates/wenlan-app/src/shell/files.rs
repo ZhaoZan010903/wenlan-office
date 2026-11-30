@@ -625,6 +625,20 @@ impl Shell {
         let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
+        let images = if self
+            .desktop
+            .pending_images
+            .as_ref()
+            .is_some_and(|(tab, _)| *tab == id)
+        {
+            self.desktop
+                .pending_images
+                .take()
+                .map(|(_, v)| v)
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         let binding = match result {
             Ok(binding) => binding,
             Err(error) => {
@@ -680,6 +694,7 @@ impl Shell {
         {
             let resources = w
                 .bind_resources(&path, &self.roots)
+                .and_then(|()| images.iter().try_for_each(|image| w.insert_picture(image)))
                 .map_err(anyhow::Error::from)
                 .and_then(|()| {
                     if id == self.active {
@@ -692,7 +707,11 @@ impl Shell {
                 self.report_error(format!("文稿已保存，关联内容未能刷新。\n{e:#}"));
             }
         }
-        Ok(task)
+        Ok(if images.is_empty() {
+            task
+        } else {
+            Task::batch([task, self.debounce()])
+        })
     }
     pub(super) fn create_at_target(
         &mut self,

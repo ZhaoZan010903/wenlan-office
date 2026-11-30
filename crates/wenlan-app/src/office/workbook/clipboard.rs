@@ -75,6 +75,9 @@ fn parse_tsv(text: &str) -> io::Result<Vec<Vec<String>>> {
 
 impl Book {
     pub fn tsv(&self) -> io::Result<String> {
+        self.selection_tsv(false)
+    }
+    pub fn selection_tsv(&self, values: bool) -> io::Result<String> {
         let a = self.area();
         if u64::from(a.bottom - a.top + 1) * u64::from(a.right - a.left + 1)
             > MAX_CLIPBOARD_CELLS as u64
@@ -84,7 +87,14 @@ impl Book {
         Ok((a.top..=a.bottom)
             .map(|r| {
                 (a.left..=a.right)
-                    .map(|c| quote(raw(self.sheet().cells.get(&(r, c)))))
+                    .map(|c| {
+                        let cell = self.sheet().cells.get(&(r, c));
+                        quote(if values {
+                            cell.map(|v| v.value.to_string()).unwrap_or_default()
+                        } else {
+                            raw(cell)
+                        })
+                    })
                     .collect::<Vec<_>>()
                     .join("\t")
             })
@@ -116,6 +126,12 @@ impl Book {
     }
 
     pub fn paste(&mut self, text: &str) -> io::Result<bool> {
+        self.paste_cells(text, false)
+    }
+    pub fn paste_values(&mut self, text: &str) -> io::Result<bool> {
+        self.paste_cells(text, true)
+    }
+    fn paste_cells(&mut self, text: &str, values: bool) -> io::Result<bool> {
         if text.is_empty() {
             return Ok(false);
         }
@@ -130,6 +146,13 @@ impl Book {
         self.change(true, |d, i| {
             for (r, row) in rows.iter().enumerate() {
                 for (c, text) in row.iter().enumerate() {
+                    let literal;
+                    let text = if values && text.starts_with(['=', '\'']) {
+                        literal = format!("'{text}");
+                        &literal
+                    } else {
+                        text
+                    };
                     Self::set_cell(
                         d,
                         i,

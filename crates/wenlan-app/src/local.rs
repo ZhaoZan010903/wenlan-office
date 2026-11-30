@@ -55,6 +55,11 @@ impl Local {
         std::env::var_os("WENLAN_PROFILE")
             .map(PathBuf::from)
             .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let dir = exe.parent()?.join("portable-data");
+                dir.is_dir().then_some(dir)
+            })
+            .or_else(|| {
                 std::env::var_os("APPDATA")
                     .or_else(|| std::env::var_os("XDG_DATA_HOME"))
                     .map(|d| PathBuf::from(d).join("WenLan"))

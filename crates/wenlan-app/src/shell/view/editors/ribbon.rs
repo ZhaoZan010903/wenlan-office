@@ -84,6 +84,30 @@ impl Shell {
             Msg::Command(Command::Copy) => (label, "Ctrl+C"),
             Msg::Command(Command::Cut) => (label, "Ctrl+X"),
             Msg::Writing(_, W::Bookmark) => (label, "Ctrl+F2"),
+            Msg::Office(_, O::Find(wenlan_app::office::FindEvent::Open(replace))) => {
+                (label, if *replace { "Ctrl+H" } else { "Ctrl+F" })
+            }
+            Msg::Office(_, O::Word(wenlan_app::office::WordEvent::Cmd(cmd))) => (
+                label,
+                match cmd {
+                    wenlan_app::office::WordCmd::Bold => "Ctrl+B",
+                    wenlan_app::office::WordCmd::Italic => "Ctrl+I",
+                    wenlan_app::office::WordCmd::Underline => "Ctrl+U",
+                    _ => "",
+                },
+            ),
+            Msg::Office(
+                _,
+                O::Sheet(wenlan_app::office::SheetEvent::Cmd(wenlan_app::office::SheetCmd::Bold)),
+            ) => (label, "Ctrl+B"),
+            Msg::Office(
+                _,
+                O::Slide(wenlan_app::office::SlideEvent::Cmd(wenlan_app::office::SlideCmd::Show(
+                    first,
+                ))),
+            ) => (label, if *first { "F5" } else { "Shift+F5" }),
+            Msg::Pdf(_, P::Underline) => (label, "U"),
+            Msg::Pdf(_, P::Strikeout) => (label, "S"),
             Msg::Pdf(_, P::Find) => (label, "Ctrl+F"),
             Msg::Pdf(_, P::CopySelection) => (label, "Ctrl+C"),
             Msg::Pdf(_, P::AddHighlight(_)) => (label, "Alt+H"),
@@ -480,9 +504,68 @@ impl Shell {
             ],
         )
     }
+    fn slide_palettes(&self) -> E<'_> {
+        use wenlan_app::office::{SlideCmd, SlideEvent};
+        let mut swatches = Row::new().spacing(4);
+        for palette in wenlan_ooxml::pptx::ThemePalette::presets() {
+            let mut chips = Row::new();
+            for hex in [
+                palette.accent1,
+                palette.accent2,
+                palette.accent3,
+                palette.accent4,
+            ] {
+                if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                    let [_, r, g, b] = rgb.to_be_bytes();
+                    chips = chips.push(container(Space::new()).width(12).height(13).style(
+                        move |_| {
+                            widget::container::Style::default()
+                                .background(iced::Color::from_rgb8(r, g, b))
+                        },
+                    ));
+                }
+            }
+            let name = palette
+                .name
+                .split('·')
+                .next()
+                .unwrap_or(palette.name)
+                .trim();
+            let control = button(
+                column![chips, self.ui.label(name, 11., T::ImportantText)]
+                    .align_x(Alignment::Center)
+                    .spacing(3),
+            )
+            .padding(3)
+            .style(button::text)
+            .on_press(Msg::Office(
+                self.active,
+                O::Slide(SlideEvent::Cmd(SlideCmd::Palette(palette))),
+            ));
+            swatches = swatches.push(self.smart_tip(control, palette.name, ""));
+        }
+        self.ribbon_group("演示文稿主题", swatches)
+    }
     fn suite_groups<'a>(&'a self, p: &Preview) -> Row<'a, Msg> {
-        use wenlan_app::office::{SheetCmd as S, SheetEvent as E};
+        use wenlan_app::office::{SheetCmd as S, SheetEvent as E, workbook::Analysis};
         let id = self.active;
+        let search = || {
+            self.ribbon_actions(
+                "查找与替换",
+                [
+                    (
+                        U::Find,
+                        "查找",
+                        Msg::Office(id, O::Find(wenlan_app::office::FindEvent::Open(false))),
+                    ),
+                    (
+                        U::Replace,
+                        "替换",
+                        Msg::Office(id, O::Find(wenlan_app::office::FindEvent::Open(true))),
+                    ),
+                ],
+            )
+        };
         if p.format() == FileFormat::Pptx {
             use wenlan_app::office::{SlideCmd as C, SlideEvent};
             let group = |name, items: Vec<(U, &'static str, C)>| {
@@ -524,15 +607,48 @@ impl Shell {
                     vec![
                         (U::TextBox, "文本框", C::TextBox),
                         (U::Shape, "矩形", C::Shape),
+                        (U::Table, "表格", C::Table),
                         (U::SlideNew, "新幻灯片", C::New),
                     ],
                 )),
-                2 => row.push(group(
+                2 => row.push(self.slide_palettes()).push(group(
                     "背景",
+                    wenlan_app::office::slide_edit::SLIDE_BACKGROUNDS
+                        .into_iter()
+                        .map(|(name, rgb)| (U::SlideTheme, name, C::Theme(rgb)))
+                        .collect(),
+                )),
+                3 => row.push(group(
+                    "切换效果",
                     vec![
-                        (U::SlideTheme, "白瓷", C::Theme("FFFFFF")),
-                        (U::SlideTheme, "天青", C::Theme("E6EFF7")),
-                        (U::SlideTheme, "暖砂", C::Theme("F2E9E2")),
+                        (U::Transition, "直接切换", C::Transition(false, None)),
+                        (U::Transition, "淡入", C::Transition(true, None)),
+                        (
+                            U::Next,
+                            "淡入 · 5 秒后换页",
+                            C::Transition(true, Some(5000)),
+                        ),
+                    ],
+                )),
+                4 => row.push(group(
+                    "选中对象的入场动画",
+                    vec![
+                        (
+                            U::Animation,
+                            "出现",
+                            C::Animate(Some(wenlan_app::office::Animation::Appear)),
+                        ),
+                        (
+                            U::Animation,
+                            "淡入",
+                            C::Animate(Some(wenlan_app::office::Animation::Fade)),
+                        ),
+                        (
+                            U::MoveNext,
+                            "飞入",
+                            C::Animate(Some(wenlan_app::office::Animation::FlyIn)),
+                        ),
+                        (U::DeletePage, "清除对象动画", C::Animate(None)),
                     ],
                 )),
                 _ => row.push(group(
@@ -552,6 +668,22 @@ impl Shell {
                 self.ribbon_actions(label, items.into_iter().map(|(u, n, c)| (u, n, send(c))))
             };
             let row = Row::new().align_y(Alignment::Center);
+            let row = if p.in_table() {
+                row.push(group(
+                    "表格工具",
+                    vec![
+                        (U::InsertRow, "下方插入行", W::TableRow(true)),
+                        (U::DeleteRow, "删除行", W::TableRow(false)),
+                        (U::InsertColumn, "右侧插入列", W::TableColumn(true)),
+                        (U::DeleteColumn, "删除列", W::TableColumn(false)),
+                        (U::AlignLeft, "单元格左对齐", W::Align("left")),
+                        (U::AlignCenter, "单元格居中", W::Align("center")),
+                        (U::AlignRight, "单元格右对齐", W::Align("right")),
+                    ],
+                ))
+            } else {
+                row
+            };
             return match p.ribbon_tab {
                 0 => row
                     .push(self.ribbon_actions(
@@ -609,12 +741,14 @@ impl Shell {
                             (U::Styles, "标题 1", W::Style(1)),
                             (U::Styles, "标题 2", W::Style(2)),
                         ],
-                    )),
+                    ))
+                    .push(search()),
                 1 => row.push(group(
                     "插入",
                     vec![
                         (U::Table, "表格", W::Table),
                         (U::Image, "图片", W::Picture),
+                        (U::HeaderFooter, "页眉页脚", W::HeaderFooter),
                         (U::PageBreak, "分页符", W::PageBreak),
                         (U::Formula, "公式", W::Equation),
                     ],
@@ -631,9 +765,30 @@ impl Shell {
                         "纸张方向",
                         vec![
                             (U::Orientation, "纵向", W::Landscape(false)),
+                            (U::HeaderFooter, "页眉页脚", W::HeaderFooter),
                             (U::Orientation, "横向", W::Landscape(true)),
                         ],
                     )),
+                4 => row
+                    .push(group(
+                        "审阅",
+                        vec![
+                            (U::Comments, "批注与修订", W::Review),
+                            (U::CommentAdd, "添加批注", W::Comment(None)),
+                            (U::TrackChanges, "跟踪修订", W::Track),
+                            (
+                                U::AcceptChange,
+                                "全部接受",
+                                W::Resolve(wenlan_ooxml::docx::Decision::Accept),
+                            ),
+                            (
+                                U::RejectChange,
+                                "全部拒绝",
+                                W::Resolve(wenlan_ooxml::docx::Decision::Reject),
+                            ),
+                        ],
+                    ))
+                    .push(search()),
                 _ => row
                     .push(group(
                         "显示",
@@ -691,16 +846,52 @@ impl Shell {
                         (U::DecimalIncrease, "增加小数位", S::MoreDecimal),
                         (U::DecimalDecrease, "减少小数位", S::LessDecimal),
                     ],
-                )),
+                ))
+                .push(search()),
             1 => row.push(group(
                 "函数",
                 &[
                     (U::AutoSum, "自动求和", S::Sum),
-                    (U::FunctionLibrary, "平均值", S::Average),
+                    (U::FunctionLibrary, "函数库", S::Functions),
+                    (U::Statistics, "平均值", S::Average),
                     (U::Statistics, "计数", S::Count),
                 ],
             )),
             2 => row
+                .push(group(
+                    "分析",
+                    &[
+                        (U::ChartBar, "图表", S::Analysis(Analysis::Charts)),
+                        (U::PivotTable, "透视表", S::Analysis(Analysis::Pivots)),
+                        (
+                            U::ConditionalFormat,
+                            "条件格式",
+                            S::Analysis(Analysis::Conditions),
+                        ),
+                        (
+                            U::DataValidation,
+                            "数据验证",
+                            S::Analysis(Analysis::Validations),
+                        ),
+                        (U::Statistics, "全部分析", S::Inspect),
+                    ],
+                ))
+                .push(self.ribbon_actions(
+                    "CSV",
+                    [
+                        (U::ImportCsv, "导入新表", Msg::Office(id, O::ImportCsv)),
+                        (
+                            U::ExportCsv,
+                            "导出 UTF-8",
+                            Msg::Office(id, O::ExportCsv(false)),
+                        ),
+                        (
+                            U::ExportCsv,
+                            "导出带 BOM",
+                            Msg::Office(id, O::ExportCsv(true)),
+                        ),
+                    ],
+                ))
                 .push(group(
                     "排序和筛选",
                     &[
@@ -775,6 +966,12 @@ impl Shell {
     fn pdf_groups<'a>(&'a self, group: PdfTab) -> Row<'a, Msg> {
         let p = |event| Msg::Pdf(self.active, event);
         let row = Row::new().align_y(Alignment::Center);
+        let toolkit = || {
+            self.ribbon_actions(
+                "文档保护",
+                wenlan_app::pdf_view::PdfView::copy_tools().map(|(u, l, m)| (u, l, p(m))),
+            )
+        };
         match group {
             PdfTab::Read => row
                 .push(self.ribbon_actions(
@@ -829,6 +1026,7 @@ impl Shell {
                             (U::Comments, "批注列表", p(P::Comments)),
                         ],
                     ))
+                    .push(toolkit())
             }
             PdfTab::Organize => row
                 .push(self.ribbon_actions(
@@ -853,7 +1051,8 @@ impl Shell {
                         (U::Extract, "提取", p(P::Extract)),
                         (U::Merge, "合并", p(P::Merge)),
                     ],
-                )),
+                ))
+                .push(toolkit()),
         }
     }
     fn ribbon_tab<'a>(&self, label: &'static str, active: bool, format: T, message: Msg) -> E<'a> {
@@ -1036,9 +1235,9 @@ impl Shell {
             let names: &[&str] = if !p.editable() {
                 &["兼容预览"]
             } else if p.format() == FileFormat::Pptx {
-                &["开始", "插入", "设计", "幻灯片放映"]
+                &["开始", "插入", "设计", "切换", "动画", "放映"]
             } else if p.format() == FileFormat::Docx {
-                &["开始", "插入", "页面布局", "视图"]
+                &["开始", "插入", "页面布局", "视图", "审阅"]
             } else {
                 &["开始", "公式", "数据", "视图"]
             };
@@ -1072,10 +1271,25 @@ impl Shell {
             } else {
                 Length::Shrink
             }),
-            container(tabs).center_x(Fill),
-            container(collapse)
-                .width(if wide { 168. } else { 24. })
-                .align_x(iced::alignment::Horizontal::Right)
+            container(
+                scrollable(tabs).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(1).scroller_width(1)
+                ))
+            )
+            .center_x(Fill),
+            container(row![
+                self.smart_tip(
+                    button(U::Shortcuts.view(16., self.ui.color(T::ImportantText)))
+                        .style(button::text)
+                        .padding([3, 4])
+                        .on_press(Msg::Command(Command::Shortcuts)),
+                    "快捷键速查",
+                    "F1"
+                ),
+                collapse
+            ])
+            .width(if wide { 63. } else { 47. })
+            .align_x(iced::alignment::Horizontal::Right)
         ]
         .align_y(Alignment::Center)
         .padding([0, 7]);

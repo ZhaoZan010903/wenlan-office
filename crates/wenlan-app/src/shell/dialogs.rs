@@ -65,6 +65,7 @@ impl Shell {
         let next = match result {
             Ok(Some(item)) => selected(self, item),
             Ok(None) => {
+                self.desktop.pending_images = None;
                 self.closing = false;
                 self.interactions.close_queue.clear();
                 return Ok(Task::none());
@@ -72,6 +73,7 @@ impl Shell {
             Err(error) => Err(anyhow::Error::msg(error)),
         };
         if next.is_err() {
+            self.desktop.pending_images = None;
             self.closing = false;
             self.interactions.close_queue.clear();
         }

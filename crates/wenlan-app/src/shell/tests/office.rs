@@ -2,6 +2,121 @@ use super::*;
 use wenlan_app::office::{Message as O, SlideEvent};
 use wenlan_ooxml::{docx::Document, opc::Package, pptx::Presentation, xlsx::Spreadsheet};
 
+#[test]
+fn theme_switch_persists_migrates_preferences_and_rebuilds_both_frame_paths() -> Result<()> {
+    use desktop::{AppTheme, Preference, Preferences};
+    let temp = TempDir::new()?;
+    let profile = temp.path().join("profile");
+    fs::create_dir_all(&profile)?;
+    fs::write(
+        profile.join("desktop-preferences.json"),
+        r#"{"smooth_motion":false}"#,
+    )?;
+    let path = temp.path().join("主题.md");
+    fs::write(&path, "主题正文")?;
+    let mut s = start(&profile);
+    open_text(&mut s, &path)?;
+    for software in [false, true] {
+        send(
+            &mut s,
+            Msg::Region(
+                Rectangle::new(Point::ORIGIN, Size::new(256., 84.)),
+                software,
+            ),
+        )?;
+        for choice in [AppTheme::Dark, AppTheme::Warm, AppTheme::Light] {
+            send(&mut s, Msg::Preference(Preference::Theme(choice)))?;
+            assert_eq!(s.ui.model, choice.model());
+            assert_eq!(s.bitmap.is_some(), software);
+            let frame = s.frame.as_ref().context("编辑画面")?;
+            let pixels = frame.cpu(256, 84, 4. / 3.)?;
+            let paper = choice.model().color(T::Paper);
+            assert_eq!(&pixels[..4], &[paper.r, paper.g, paper.b, paper.a]);
+            assert_eq!(Preferences::read(&profile).app_theme, choice);
+            assert!(!s.desktop.prefs.smooth_motion);
+        }
+    }
+    send(&mut s, Msg::Preference(Preference::Theme(AppTheme::Warm)))?;
+    assert_eq!(start(&profile).ui.model, AppTheme::Warm.model());
+    Ok(())
+}
+#[test]
+fn image_drop_embeds_content_in_word_and_slides_and_links_markdown() -> Result<()> {
+    let temp = TempDir::new()?;
+    let pic = temp.path().join("样例.png");
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).save(&pic)?;
+    let mut s = start(&temp.path().join("profile"));
+    for ext in ["docx", "pptx", "md"] {
+        send(&mut s, Msg::Act(Act::NewFile(ext.into())))?;
+        if ext == "md" {
+            s.dialogs = Box::new(Picker {
+                save: RefCell::new([temp.path().join("图文.md")].into()),
+                ..Default::default()
+            });
+        }
+        let count = s.tabs.len();
+        let job = s.drop_file(pic.clone())?;
+        settle(&mut s, job)?;
+        assert_eq!(s.tabs.len(), count);
+        match &s.tab().body {
+            Body::Office(p) => {
+                let pkg = Package::open(std::io::Cursor::new(p.bytes()?), Default::default())?;
+                assert!(
+                    pkg.names()
+                        .any(|name| name.contains("/media/") && name.ends_with(".png"))
+                );
+            }
+            Body::Writing(w) => assert!(w.source().unwrap_or_default().contains("![")),
+            _ => anyhow::bail!("预期编辑器"),
+        }
+    }
+    Ok(())
+}
+#[test]
+fn office_context_targets_and_tab_reorder_keep_stable_document_ids() -> Result<()> {
+    use context::Target;
+    use wenlan_app::office::ContextTarget as C;
+    let temp = TempDir::new()?;
+    let mut s = start(temp.path());
+    let mut ids = vec![];
+    for ext in ["docx", "xlsx", "pptx"] {
+        send(&mut s, Msg::Act(Act::NewFile(ext.into())))?;
+        let id = s.active;
+        ids.push(id);
+        let targets: Vec<(Target, &str)> = match ext {
+            "docx" => vec![(
+                Target::Office(id, C::Word(Default::default())),
+                "批注与修订",
+            )],
+            "xlsx" => vec![
+                (Target::Office(id, C::Grid((1, 3))), "仅粘贴值"),
+                (Target::Office(id, C::SheetTab(0)), "重命名工作表"),
+            ],
+            _ => vec![
+                (Target::Office(id, C::Shape(None)), "插入文本框"),
+                (Target::Office(id, C::SlideThumb(0)), "从当前页放映"),
+            ],
+        };
+        for (target, label) in targets {
+            assert!(
+                s.context_items(&target, None)
+                    .iter()
+                    .any(|r| r.label == label),
+                "{label}"
+            );
+        }
+    }
+    send(&mut s, Msg::ReorderTab(ids[0], ids[2]))?;
+    assert_eq!(
+        s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [0, ids[1], ids[2], ids[0]]
+    );
+    assert_eq!(s.active, ids[2]);
+    send(&mut s, Msg::ReorderTab(ids[1], 0))?;
+    assert_eq!(s.tabs[0].id, 0);
+    Ok(())
+}
+
 fn persisted_text(path: &Path, ext: &str) -> Result<String> {
     let file = fs::File::open(path)?;
     if ext == "pptx" {

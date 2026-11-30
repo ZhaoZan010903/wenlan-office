@@ -60,7 +60,57 @@ pub struct PdfSnapshot {
     changes: Vec<Change>,
     pub(super) expected: [u8; 32],
 }
+#[derive(Clone)]
+pub enum CopyTool {
+    Watermark(wenlan_pdf::WatermarkOptions),
+    Encrypt { user: String, owner: String },
+}
+impl std::fmt::Debug for CopyTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Watermark(_) => "Watermark",
+            Self::Encrypt { .. } => "Encrypt",
+        })
+    }
+}
 impl PdfSnapshot {
+    /// Transform the current page order and annotations, then atomically publish an independent file.
+    pub fn export_tool(
+        &self,
+        tool: &CopyTool,
+        path: &Path,
+        ack: bool,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let scratch = tempfile::tempdir_in(parent)?;
+        let staged = scratch.path().join("pages.pdf");
+        self.export_copy(None, &staged, ack, cancel, &mut |_, _| {})?;
+        let source = std::fs::File::open(staged)?;
+        let bytes = match tool {
+            CopyTool::Watermark(opts) => PdfDocument::open(source, Limits::default(), cancel)?
+                .apply_text_watermark(opts, cancel)?,
+            CopyTool::Encrypt { user, owner } => {
+                PdfDocument::encrypt_bytes(source, user, owner, Limits::default(), cancel)?
+            }
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        for chunk in bytes.chunks(64 * 1024) {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            temp.write_all(chunk)?;
+        }
+        temp.as_file().sync_all()?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        temp.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(())
+    }
     fn edits(&self) -> io::Result<PageEdits<'_>> {
         self.edits_checked(&AtomicBool::new(false))
     }

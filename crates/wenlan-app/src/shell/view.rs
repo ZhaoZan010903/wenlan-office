@@ -68,10 +68,12 @@ impl Shell {
         let mut tabs = Row::new()
             .spacing(desktop::TAB_GAP)
             .align_y(Alignment::Center);
+        let mut keys = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
             let gap = self.desktop.closed_gap(index);
             if gap > 0.5 {
                 tabs = tabs.push(Space::new().width(gap));
+                keys.push(None);
             }
             let open = self.desktop.tab_progress(tab.id);
             let width = if tab.id == 0 {
@@ -137,6 +139,7 @@ impl Shell {
                 )
                 .width((width * open).max(1.))
                 .clip(true);
+            keys.push((tab.id != 0).then_some(tab.id));
             tabs = tabs.push(
                 widget::mouse_area(self.entrance(face.into(), open, T::AppShell)).on_right_press(
                     Msg::Context(context::Event::Open(context::Target::Tab(tab.id))),
@@ -147,6 +150,7 @@ impl Shell {
         if gap > 0.5 {
             tabs = tabs.push(Space::new().width(gap));
         }
+        let tabs = wenlan_app::ui::reorderable(tabs, keys, Msg::ReorderTab);
         let strip = floating_scroll(container(tabs).center_y(CAPTION_HEIGHT))
             .id(desktop::TAB_STRIP)
             .on_scroll(|viewport| {
@@ -193,9 +197,34 @@ impl Shell {
                 .on_double_click(Msg::Maximize)
                 .on_right_release(Msg::SystemMenu),
             self.smart_tip(
+                row![
+                    match self.desktop.prefs.app_theme {
+                        desktop::AppTheme::Dark => wenlan_app::ui::UiIcon::ThemeDark,
+                        desktop::AppTheme::Warm => wenlan_app::ui::UiIcon::ThemeWarm,
+                        desktop::AppTheme::Light => wenlan_app::ui::UiIcon::SlideTheme,
+                    }
+                    .view(15., self.ui.color(T::ImportantText)),
+                    widget::pick_list(
+                        desktop::AppTheme::ALL,
+                        Some(self.desktop.prefs.app_theme),
+                        |v| Msg::Preference(desktop::Preference::Theme(v))
+                    )
+                    .text_size(12)
+                    .padding([2, 5])
+                ]
+                .align_y(Alignment::Center)
+                .spacing(3),
+                "切换应用主题",
+                ""
+            ),
+            self.smart_tip(
                 self.ui
                     .action(
-                        "搜索文档或正文  Ctrl+K",
+                        if self.width < 760. {
+                            "搜索"
+                        } else {
+                            "搜索文档或正文  Ctrl+K"
+                        },
                         Msg::Command(Command::Search),
                         Button::Outline
                     )
@@ -220,25 +249,38 @@ impl Shell {
             };
             let bg = bg.map(|t| self.ui.color(t));
             bar = bar.push(
-                button(
-                    container(self.glyph(
-                        glyph,
-                        10.,
-                        if closing {
-                            T::OnDanger
-                        } else {
-                            T::ImportantText
-                        },
-                    ))
-                    .center_x(CAPTION_BUTTON_WIDTH)
-                    .center_y(CAPTION_HEIGHT),
-                )
-                .style(move |theme, status| button::Style {
-                    background: bg.map(Into::into),
-                    ..button::text(theme, status)
-                })
-                .padding(0)
-                .on_press(msg),
+                self.smart_tip(
+                    button(
+                        container(self.glyph(
+                            glyph,
+                            10.,
+                            if closing {
+                                T::OnDanger
+                            } else {
+                                T::ImportantText
+                            },
+                        ))
+                        .center_x(CAPTION_BUTTON_WIDTH)
+                        .center_y(CAPTION_HEIGHT),
+                    )
+                    .style(move |theme, status| button::Style {
+                        background: bg.map(Into::into),
+                        ..button::text(theme, status)
+                    })
+                    .padding(0)
+                    .on_press(msg),
+                    match role {
+                        CaptionButton::Minimize => "最小化",
+                        CaptionButton::Maximize if caption.maximized => "还原窗口",
+                        CaptionButton::Maximize => "最大化",
+                        CaptionButton::Close => "关闭窗口",
+                    },
+                    if role == CaptionButton::Close {
+                        "Alt+F4"
+                    } else {
+                        ""
+                    },
+                ),
             );
         }
         container(bar)
@@ -329,7 +371,8 @@ impl Shell {
             && p.presenting()
         {
             let id = self.active;
-            return p.view(&self.ui).map(move |m| Msg::Office(id, m));
+            let slide = p.view(&self.ui).map(move |m| Msg::Office(id, m));
+            return self.modal_layer(slide);
         }
         let contents = self.contents();
         if platform::caption_state().maximized {
@@ -365,16 +408,15 @@ impl Shell {
                     .height(Fill),
             );
         }
-        let editor = self.editor();
-        body = body.push(if home {
-            editor
+        let target = if home {
+            context::Target::Workspace
         } else {
-            widget::mouse_area(editor)
-                .on_right_press(Msg::Context(context::Event::Open(context::Target::Editor(
-                    self.active,
-                ))))
-                .into()
-        });
+            context::Target::Editor(self.active)
+        };
+        body = body.push(
+            widget::mouse_area(self.editor())
+                .on_right_press(Msg::Context(context::Event::Open(target))),
+        );
         let mut area = column![self.titlebar(), self.ui.rule()];
         if !home || self.ribbon.is_some() {
             area = area.push(self.topbar()).push(self.ui.rule())
@@ -425,11 +467,24 @@ impl Shell {
         if let Some(menu) = &self.interactions.menu {
             return widget::stack![context::inert(base), self.context_layer(menu)].into();
         }
+        let base: E<'_> = if let Some(bar) = self.selection_bar() {
+            widget::stack![base, bar].into()
+        } else {
+            base
+        };
+        let base = if let Some(tip) = self.native_caption_tip() {
+            widget::stack![base, tip].into()
+        } else {
+            base
+        };
         let base: E<'_> = if self.desktop.dropped {
             widget::stack![base, self.drop_overlay()].into()
         } else {
             base.into()
         };
+        self.modal_layer(base)
+    }
+    fn modal_layer<'a>(&'a self, base: E<'a>) -> E<'a> {
         let modal = if let Some(m) = &self.modal {
             Some(self.dialog(m))
         } else if self.menu {
@@ -489,27 +544,68 @@ impl Shell {
     fn dialog(&self, m: &Modal) -> E<'_> {
         let mut c = Column::new().spacing(11);
         match m {
-            Modal::Shortcuts => {
-                c = c.push(self.ui.heading("快捷键速查", 20.));
+            Modal::Editor(form) => {
+                c = c.push(self.ui.heading(form.title(), 20.));
+                for (i, (label, value)) in form.labels().iter().zip(&form.fields).enumerate() {
+                    c = c.push(self.ui.label(*label, 13., T::ImportantText)).push(
+                        text_input("", value)
+                            .id(editor_dialog::FIELD_IDS[i])
+                            .secure(form.private())
+                            .on_input(move |v| Msg::EditorField(i, Delivery::new(v)))
+                            .on_submit(Msg::Confirm)
+                            .padding(8),
+                    );
+                }
+                if let Some(error) = &form.error {
+                    c = c.push(self.ui.label(error, 13., T::Danger));
+                }
+            }
+            Modal::Shortcuts(query) => {
+                c = c
+                    .push(
+                        row![
+                            wenlan_app::ui::UiIcon::Shortcuts.view(24., self.ui.color(T::Primary)),
+                            self.ui.heading("快捷键速查", 20.)
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(8),
+                    )
+                    .push(
+                        text_input("搜索操作、按键或应用", query)
+                            .id("wenlan-modal-input")
+                            .on_input(Msg::ShortcutFilter),
+                    );
                 let mut list = Column::new().spacing(3);
+                let mut matched = false;
                 for (scope, title) in [
                     (commands::Scope::Global, "通用"),
                     (commands::Scope::Files, "文件"),
+                    (commands::Scope::Word, "Word"),
+                    (commands::Scope::Sheet, "Excel"),
+                    (commands::Scope::Slides, "PPT"),
                     (commands::Scope::Markdown, "Markdown"),
                     (commands::Scope::Text, "TXT"),
                     (commands::Scope::Pdf, "PDF"),
                 ] {
+                    let rows = commands::help_rows(scope, title, query);
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    matched = true;
                     list = list.push(self.ui.heading(title, 15.));
-                    for b in commands::BINDINGS.iter().filter(|b| b.0 == scope) {
+                    for (key, action) in rows {
                         list = list.push(
                             row![
-                                self.ui.label(b.2, 13., T::Text),
+                                self.ui.label(action, 13., T::Text),
                                 Space::new().width(Fill),
-                                self.ui.label(b.1, 12., T::SecondaryText)
+                                self.ui.label(key, 12., T::SecondaryText)
                             ]
                             .padding([2, 5]),
                         );
                     }
+                }
+                if !matched {
+                    list = list.push(self.ui.label("没有匹配的快捷键", 13., T::SecondaryText));
                 }
                 c = c.push(floating_scroll(list).height((self.height - 195.).clamp(100., 430.)));
             }
@@ -716,6 +812,7 @@ impl Shell {
         }
         let choices = self.modal_actions(m);
         let offset = match m {
+            Modal::Editor(form) => form.fields.len(),
             Modal::Form { .. } | Modal::PdfPassword { .. } => 1,
             Modal::Search { query, rows } => {
                 1 + rows.len().min(60)

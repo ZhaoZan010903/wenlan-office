@@ -213,7 +213,8 @@ fn run_style(r: &TextRun, size: f64) -> TextStyle {
     }
     s
 }
-fn rich(
+/// Shape author-styled runs together so kerning and line breaks span run boundaries.
+pub fn rich_text(
     list: &mut DisplayList,
     sh: &mut Shaper,
     runs: &[TextRun],
@@ -357,9 +358,9 @@ pub fn slide(
                         r
                     })
                     .collect::<Vec<_>>();
-                y += rich(&mut list, sh, &runs, Rect { y, ..r }, 18., a.clone())?;
+                y += rich_text(&mut list, sh, &runs, Rect { y, ..r }, 18., a.clone())?;
             } else {
-                y += rich(&mut list, sh, para, Rect { y, ..r }, 18., a.clone())?;
+                y += rich_text(&mut list, sh, para, Rect { y, ..r }, 18., a.clone())?;
             }
         }
         list.items.push(item(DrawCommand::Restore));
@@ -467,7 +468,7 @@ pub fn blocks(
             r.width -= 8.;
         }
         y += if let Some(runs) = runs {
-            rich(&mut list, sh, runs, r, size, anchor)?
+            rich_text(&mut list, sh, runs, r, size, anchor)?
         } else {
             match &b.content {
                 BlockContent::Code(c) => shaped_text(

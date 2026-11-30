@@ -4,9 +4,39 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppTheme {
+    #[default]
+    Light,
+    Dark,
+    Warm,
+}
+impl AppTheme {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::Warm];
+    pub fn model(self) -> wenlan_model::drawing::Theme {
+        use wenlan_model::drawing::Theme;
+        match self {
+            Self::Light => Theme::corporate_clean_light(),
+            Self::Dark => Theme::corporate_dark(),
+            Self::Warm => Theme::xuan_paper_warm(),
+        }
+    }
+}
+impl std::fmt::Display for AppTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Light => "明亮",
+            Self::Dark => "墨夜",
+            Self::Warm => "宣纸",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    pub app_theme: AppTheme,
     pub smooth_motion: bool,
     pub remember_session: bool,
     #[serde(skip)]
@@ -16,6 +46,7 @@ pub(crate) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            app_theme: AppTheme::Light,
             smooth_motion: true,
             remember_session: true,
             backup_before_save: true,
@@ -25,6 +56,7 @@ impl Default for Preferences {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum Preference {
+    Theme(AppTheme),
     SmoothMotion(bool),
     RememberSession(bool),
     BackupBeforeSave(bool),
@@ -41,7 +73,8 @@ impl Preferences {
         }
     }
     pub fn read(profile: &Path) -> Self {
-        fs::read(profile.join("desktop-preferences.json"))
+        fs::read(profile.join("desktop.prefs"))
+            .or_else(|_| fs::read(profile.join("desktop-preferences.json")))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
@@ -58,7 +91,7 @@ impl Preferences {
         guard.lock()?;
         let mut settings = Self::read(profile);
         edit(&mut settings);
-        store(profile, "desktop-preferences.json", &settings)?;
+        store(profile, "desktop.prefs", &settings)?;
         Ok(settings)
     }
 }

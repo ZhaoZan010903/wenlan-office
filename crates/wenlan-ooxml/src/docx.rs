@@ -5,6 +5,7 @@ mod markdown;
 mod objects;
 mod review;
 mod tree;
+mod wave3;
 use crate::{
     opc::{Package, Parts, invalid},
     preserve::wire,
@@ -20,6 +21,7 @@ use std::{
     sync::Arc,
 };
 pub use tree::{Content, Element, MATH, REL, WORD, WPD};
+pub use wave3::*;
 const MAIN_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 const ALLOWED_MAIN_TYPES: &[&str] = &[

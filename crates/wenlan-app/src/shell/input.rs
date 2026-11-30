@@ -352,7 +352,12 @@ impl Shell {
                     self.reframe()?
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(_)) => self.dragging = false,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if self.dragging && self.interactions.menu.is_none() {
+                    self.interactions.selection_anchor = self.mouse.map(|p| (self.active, p));
+                }
+                self.dragging = false;
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if self.writer_present()
                     && status != iced::event::Status::Captured
@@ -411,9 +416,17 @@ impl Shell {
                     }
                     return Ok(Task::none());
                 }
-                if status != iced::event::Status::Captured
-                    && let Body::Office(p) = &self.tab().body
+                if key == &Key::Named(Named::F1) && !modifiers.alt() {
+                    return self.command(if modifiers.command() {
+                        Command::Collapse
+                    } else {
+                        Command::Shortcuts
+                    });
+                }
+                if let Body::Office(p) = &self.tab().body
                     && let Some(m) = p.key_message(k)
+                    && (status != iced::event::Status::Captured
+                        || p.finding() && matches!(m, wenlan_app::office::Message::Find(_)))
                 {
                     return self.office_action(self.active, m);
                 }
@@ -425,6 +438,8 @@ impl Shell {
                                 | Command::Recycle
                                 | Command::Up
                                 | Command::SelectRow(_)
+                                | Command::PdfUnderline
+                                | Command::PdfStrike
                                 | Command::PastePlain
                         )
                     {

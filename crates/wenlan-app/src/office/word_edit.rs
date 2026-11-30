@@ -9,6 +9,8 @@ use wenlan_ooxml::{
     docx::{self, Content, Element},
     opc::Package,
 };
+#[path = "word_review.rs"]
+mod review;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Target {
     pub block: usize,
@@ -42,6 +44,17 @@ pub enum WordCmd {
     Outline,
     Zoom(bool),
     Paragraph,
+    Review,
+    Comment(Option<i64>),
+    SaveComment(Option<i64>, String),
+    DeleteComment(i64),
+    ResolveOne(i64, docx::Decision),
+    HeaderFooter,
+    SetBands(String, String),
+    TableRow(bool),
+    TableColumn(bool),
+    Track,
+    Resolve(docx::Decision),
 }
 impl WordCmd {
     pub(super) fn character_property(&self) -> Option<&'static str> {
@@ -73,6 +86,7 @@ pub struct Word {
     future: Vec<Arc<docx::Document>>,
     pub target: Target,
     pub outline: bool,
+    pub review: bool,
     pub zoom: f32,
     typing: Option<TypingFormat>,
 }
@@ -269,7 +283,9 @@ fn replace_text(p: &mut Element, text: &str) {
         return;
     }
     let (range, inserted_range) = changed_text(&old, text);
-    let replacement = &text[inserted_range];
+    splice_text(p, range, &text[inserted_range]);
+}
+fn splice_text(p: &mut Element, range: Range<usize>, replacement: &str) {
     fn visit(
         e: &mut Element,
         at: &mut usize,
@@ -281,7 +297,9 @@ fn replace_text(p: &mut Element, text: &str) {
             let original = e.text();
             let start = *at;
             *at += original.len();
-            if *at >= range.start && start <= range.end {
+            if (range.is_empty() && start <= range.start && range.start <= *at)
+                || (start < range.end && *at > range.start)
+            {
                 let a = range.start.saturating_sub(start).min(original.len());
                 let b = range.end.saturating_sub(start).min(original.len());
                 let insert = if !*inserted {
@@ -305,7 +323,7 @@ fn replace_text(p: &mut Element, text: &str) {
     let mut inserted = false;
     visit(p, &mut 0, &range, replacement, &mut inserted);
     if !inserted {
-        p.push(docx::run(text));
+        p.push(docx::run(replacement));
     }
 }
 fn divide_paragraph(before: &mut Element, after: &mut Element, cut: Range<usize>) {
@@ -493,6 +511,7 @@ impl Word {
             future: vec![],
             target,
             outline: true,
+            review: false,
             zoom: 1.,
             typing: None,
         })
@@ -537,6 +556,12 @@ impl Word {
         }
     }
     pub(super) fn active(&self, cmd: &WordCmd, byte: usize) -> bool {
+        if matches!(cmd, WordCmd::Review) {
+            return self.review;
+        }
+        if matches!(cmd, WordCmd::Track) {
+            return Self::tracking(&self.doc);
+        }
         if let Some(key) = cmd.character_property()
             && let Some(typing) = &self.typing
             && typing.target == self.target
@@ -575,6 +600,178 @@ impl Word {
             WordCmd::Align(a) => style.and_then(|s| s.alignment.as_deref()).unwrap_or("left") == *a,
             _ => false,
         }
+    }
+    fn tracking(doc: &docx::Document) -> bool {
+        doc.is_tracking()
+    }
+    pub(super) fn find_matches(&self, search: &find::Find, hits: &mut Vec<find::Match>) {
+        for (block, e) in self
+            .doc
+            .body()
+            .elements()
+            .filter(|e| !e.is("w", "sectPr"))
+            .enumerate()
+        {
+            if e.is("w", "p") {
+                search.collect(
+                    &paragraph_text(e),
+                    find::Location::Word(Target { block, cell: None }),
+                    hits,
+                );
+            } else if e.is("w", "tbl") {
+                for (i, (_, _, cell)) in cells(e).enumerate() {
+                    search.collect(
+                        &cell_text(cell),
+                        find::Location::Word(Target {
+                            block,
+                            cell: Some(i),
+                        }),
+                        hits,
+                    );
+                }
+            }
+        }
+    }
+    // The bulk kernel rebuilds each matching paragraph as one run. Rich or tracked stories
+    // need the range-based edit below to preserve run formatting, anchors and revision IDs.
+    pub(super) fn plain_replace_all(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case: bool,
+    ) -> io::Result<bool> {
+        if self.doc.is_tracking()
+            || !self
+                .doc
+                .body()
+                .elements()
+                .filter(|e| !e.is("w", "sectPr"))
+                .all(|p| {
+                    p.is("w", "p")
+                        && p.elements().all(|e| e.is("w", "pPr") || e.is("w", "r"))
+                        && p.children_named("w", "r").count() <= 1
+                        && p.children_named("w", "r").all(|r| {
+                            r.elements().all(|e| e.is("w", "t") || e.is("w", "rPr"))
+                                && r.children_named("w", "t").count() <= 1
+                        })
+                        && (case
+                            || paragraph_text(p)
+                                .chars()
+                                .all(|c| c.to_lowercase().count() == 1))
+                })
+            || (!case && !query.chars().all(|c| c.to_lowercase().count() == 1))
+        {
+            return Ok(false);
+        }
+        self.edit(|doc| {
+            doc.replace_text_in_body(query, replacement, case, true)
+                .map(|_| ())
+        })?;
+        Ok(true)
+    }
+    pub(super) fn replace_matches(
+        &mut self,
+        hits: &[find::Match],
+        replacement: &str,
+    ) -> io::Result<()> {
+        self.edit(|doc| {
+            for hit in hits.iter().rev() {
+                let find::Location::Word(t) = hit.location else {
+                    return Err(invalid("查找目标已改变"));
+                };
+                let e = target_content(doc, t)?;
+                let value = if t.cell.is_some() {
+                    cell_text(e)
+                } else {
+                    paragraph_text(e)
+                };
+                if value.get(hit.bytes.clone()).is_none() {
+                    return Err(invalid("查找选区已改变"));
+                }
+                Self::splice_target(doc, t, &value, hit.bytes.clone(), replacement)?;
+            }
+            Ok(())
+        })
+    }
+    fn splice_target(
+        doc: &mut docx::Document,
+        t: Target,
+        old: &str,
+        removed: Range<usize>,
+        replacement: &str,
+    ) -> io::Result<()> {
+        if !Self::tracking(doc) {
+            let e = target_content_mut(doc, t)?;
+            if t.cell.is_none() {
+                splice_text(e, removed, replacement);
+            } else if !old[removed.clone()].contains('\n') && !replacement.contains('\n') {
+                let prefix = &old[..removed.start];
+                let local = prefix.rsplit('\n').next().map_or(0, str::len);
+                let index = prefix.bytes().filter(|b| *b == b'\n').count();
+                if let Some(p) = e.elements_mut().filter(|p| p.is("w", "p")).nth(index) {
+                    splice_text(p, local..local + removed.len(), replacement);
+                } else if index == 0 && old.is_empty() {
+                    e.push(docx::paragraph(replacement));
+                } else {
+                    return Err(invalid("单元格段落已改变"));
+                }
+            } else {
+                let mut value = old.to_string();
+                value.replace_range(removed, replacement);
+                write_cell(e, &value);
+            }
+            return Ok(());
+        }
+        let base = if t.cell.is_some() {
+            0
+        } else {
+            doc.body()
+                .elements()
+                .filter(|e| !e.is("w", "sectPr"))
+                .take(t.block)
+                .filter(|e| e.is("w", "p"))
+                .count()
+        };
+        let position = |byte| {
+            let prefix = &old[..byte];
+            docx::Position {
+                paragraph: base + prefix.bytes().filter(|b| *b == b'\n').count(),
+                character: prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count(),
+            }
+        };
+        let next = doc.next_revision_id()?;
+        let container = if t.cell.is_some() {
+            target_content_mut(doc, t)?
+        } else {
+            doc.body_mut()
+        };
+        docx::track_in_container(
+            container,
+            position(removed.start),
+            position(removed.end),
+            replacement,
+            docx::Reviewer {
+                author: "文澜",
+                date: "",
+            },
+            next,
+        )?;
+        // The revision date is optional in OOXML.
+        fn omit_empty_date(e: &mut Element) {
+            if (e.is("w", "ins") || e.is("w", "del")) && e.attr("w:date") == Some("") {
+                e.remove_attr("w:date");
+            }
+            for n in e.elements_mut() {
+                omit_empty_date(n);
+            }
+        }
+        omit_empty_date(container);
+        Ok(())
     }
     pub fn value(&self) -> io::Result<String> {
         let e = target_content(&self.doc, self.target)?;
@@ -655,12 +852,7 @@ impl Word {
             .clone()
             .filter(|f| f.target == t && f.byte == removed.start);
         self.edit(|doc| {
-            let e = target_content_mut(doc, t)?;
-            if t.cell.is_some() {
-                write_cell(e, text)
-            } else {
-                replace_text(e, text)
-            }
+            Self::splice_target(doc, t, &old, removed.clone(), &text[added.clone()])?;
             if let Some(format) = &typing
                 && !added.is_empty()
             {
@@ -677,6 +869,9 @@ impl Word {
         Ok(true)
     }
     pub fn cmd(&mut self, cmd: WordCmd, selection: Range<usize>) -> io::Result<bool> {
+        if let Some(changed) = self.review_command(&cmd)? {
+            return Ok(changed);
+        }
         let t = self.target;
         let at = t.block + 1;
         if let Some(key) = cmd.character_property() {
@@ -707,6 +902,22 @@ impl Word {
             return Ok(true);
         }
         match cmd {
+            WordCmd::Review => {
+                self.review = !self.review;
+                return Ok(false);
+            }
+            WordCmd::Track => {
+                let enabled = !Self::tracking(&self.doc);
+                self.edit(|doc| doc.set_tracking(enabled))?;
+                return Ok(true);
+            }
+            WordCmd::Resolve(decision) => {
+                self.edit(|doc| doc.resolve_revisions(decision))?;
+                if target_content(&self.doc, self.target).is_err() {
+                    self.target = first_target(&self.doc);
+                }
+                return Ok(true);
+            }
             WordCmd::Outline => {
                 self.outline = !self.outline;
                 return Ok(false);
@@ -729,6 +940,9 @@ impl Word {
                     return self.write(&text);
                 }
                 self.edit(|doc| {
+                    if Self::tracking(doc) {
+                        return Self::splice_target(doc, t, &value, selection, "\n");
+                    }
                     let p = target_mut(doc, t)?;
                     let mut after = p.clone();
                     // Retain paragraph/run properties. Nontext objects are moved exactly once.
@@ -887,11 +1101,14 @@ impl Word {
                 let w = (b.width * scale).clamp(8., (width - x).max(8.));
                 let element: iced::Element<_> = if self.target == t && p.entry.is_some() {
                     let Some(entry) = &p.entry else { continue };
-                    container(entry.view(ui))
-                        .style(move |_| ui.panel(T::Paper, Some(T::FileWord), 0., false))
-                        .width(w)
-                        .height((b.height * scale).max(14.))
-                        .into()
+                    container(
+                        widget::mouse_area(entry.view(ui))
+                            .on_right_press(Message::Context(ContextTarget::Word(t))),
+                    )
+                    .style(move |_| ui.panel(T::Paper, Some(T::FileWord), 0., false))
+                    .width(w)
+                    .height((b.height * scale).max(14.))
+                    .into()
                 } else {
                     widget::canvas(TextHit(t))
                         .width(w)
@@ -914,28 +1131,86 @@ impl Word {
                     .style(move |_| ui.panel(T::Paper, Some(T::Border), 0., false))
             ]
             .align_x(iced::Alignment::Center);
-            container(scrollable(container(page).center_x(Fill)).width(Fill))
-                .width(Fill)
-                .height(Fill)
-                .style(move |_| ui.panel(T::Canvas, None, 0., false))
-                .into()
+            container(
+                crate::ui::floating_scroll(container(page).center_x(Fill))
+                    .id("office-word-page")
+                    .width(Fill),
+            )
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| ui.panel(T::Canvas, None, 0., false))
+            .into()
         });
         let mut body = row![].height(Fill);
         if self.outline {
             body = body.push(
-                container(scrollable(nav))
+                container(crate::ui::floating_scroll(nav))
                     .width(154)
                     .height(Fill)
                     .padding(9)
                     .style(move |_| ui.panel(T::Sidebar, Some(T::Border), 0., false)),
             );
         }
-        body.push(surface).into()
+        body = body.push(surface);
+        if self.review {
+            body = body.push(self.review_drawer(ui));
+        }
+        body.into()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracking_and_resolution_survive_save_for_body_and_cell() -> io::Result<()> {
+        let mut d = docx::Document::new();
+        d.replace_paragraph_runs(0, &[docx::RunSpec::plain("初稿")], None)?;
+        d.insert_table(None, &[vec!["单元格".into()]], None)?;
+        let mut bytes = vec![];
+        d.write_new(&mut bytes)?;
+        let mut w = Word::read(&bytes)?;
+        w.cmd(WordCmd::Track, 0..0)?;
+        w.write("初稿修订")?;
+        w.target = Target {
+            block: 1,
+            cell: Some(0),
+        };
+        w.write("表内文字")?;
+        let saved = w.bytes(&bytes)?;
+        let w = Word::read(&saved)?;
+        assert!(Word::tracking(&w.doc));
+        assert!(!w.doc.main.descendants("w", "ins").is_empty());
+        for (decision, body, cell) in [
+            (docx::Decision::Accept, "初稿修订", "表内文字"),
+            (docx::Decision::Reject, "初稿", "单元格"),
+        ] {
+            let mut copy = w.clone();
+            copy.cmd(WordCmd::Resolve(decision), 0..0)?;
+            let mut reopened = Word::read(&copy.bytes(&saved)?)?;
+            assert_eq!(reopened.value()?, body);
+            reopened.target = Target {
+                block: 1,
+                cell: Some(0),
+            };
+            assert_eq!(reopened.value()?, cell);
+            assert!(reopened.doc.main.descendants("w", "ins").is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn rejecting_a_tracked_paragraph_break_restores_its_original_text() -> io::Result<()> {
+        let mut doc = docx::Document::new();
+        doc.replace_paragraph_runs(0, &[docx::RunSpec::plain("前后")], None)?;
+        let mut bytes = vec![];
+        doc.write_new(&mut bytes)?;
+        let mut w = Word::read(&bytes)?;
+        w.cmd(WordCmd::Track, 0..0)?;
+        w.cmd(WordCmd::Paragraph, 3..3)?;
+        assert_eq!(w.value()?, "后");
+        w.cmd(WordCmd::Resolve(docx::Decision::Reject), 0..0)?;
+        assert_eq!(w.value()?, "前后");
+        Ok(())
+    }
     #[test]
     fn new_empty_cells_and_paragraph_splits_remain_editable() -> io::Result<()> {
         let mut doc = docx::Document::new();
@@ -1080,6 +1355,18 @@ impl widget::canvas::Program<Message> for TextHit {
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Option<widget::Action<Message>> {
+        if matches!(
+            event,
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Right
+            ))
+        ) && cursor.is_over(bounds)
+        {
+            return Some(
+                widget::Action::publish(Message::Context(ContextTarget::Word(self.0)))
+                    .and_capture(),
+            );
+        }
         if matches!(
             event,
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))

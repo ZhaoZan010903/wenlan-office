@@ -21,6 +21,13 @@ use windows::{
 };
 
 thread_local! {static STATE: Cell<CaptionState> = Cell::new(CaptionState::default());}
+pub fn set_caption_fullscreen(fullscreen: bool) {
+    update(|s| {
+        s.fullscreen = fullscreen;
+        s.hovered = None;
+        s.pressed = None;
+    });
+}
 pub fn caption_state() -> CaptionState {
     STATE.with(Cell::get)
 }
@@ -55,6 +62,23 @@ fn apply_frame(hwnd: HWND) {
             size_of::<i32>() as u32,
         );
         DwmExtendFrameIntoClientArea(hwnd, &[1; 4]);
+    }
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Set a compositor preference on the owning window thread"
+)]
+pub fn set_caption_dark(raw: isize, dark: bool) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let hwnd = HWND(raw as *mut _);
+    let value = i32::from(dark);
+    // SAFETY: The shell supplies its live HWND and DWM copies the BOOL synchronously.
+    unsafe {
+        let size = size_of::<i32>() as u32;
+        if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value, size) < 0 {
+            DwmSetWindowAttribute(hwnd, 19, &value, size);
+        }
     }
 }
 
@@ -173,6 +197,7 @@ unsafe extern "system" fn caption_proc(
     // tracking outputs use live stack values. No borrow spans DefSubclassProc.
     unsafe {
         match msg {
+            WM_NCHITTEST if caption_state().fullscreen => return LRESULT(HTCLIENT as isize),
             WM_NCHITTEST => {
                 if let Some(code) = hit_at(hwnd, lp, true) {
                     return LRESULT(code as isize);
@@ -363,6 +388,9 @@ mod tests {
                     code as isize
                 );
             }
+            set_caption_fullscreen(true);
+            assert_eq!(route(20, 18)?, HTCLIENT as isize);
+            set_caption_fullscreen(false);
             assert_eq!(route(100, 18)?, HTMINBUTTON as isize);
             assert_eq!(route(60, 18)?, HTMAXBUTTON as isize);
             assert_eq!(route(20, 18)?, HTCLOSE as isize);

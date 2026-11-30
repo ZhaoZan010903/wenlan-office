@@ -34,7 +34,7 @@ impl Shell {
                 if let Body::Writing(w) = &mut self.tabs[i].body {
                     w.ribbon_tab = index;
                 } else if let Body::Office(p) = &mut self.tabs[i].body {
-                    p.ribbon_tab = index;
+                    p.select_ribbon(index);
                 }
                 self.collapsed = false;
             }
@@ -303,6 +303,7 @@ id))
             return Ok(Task::none());
         };
         match m {
+            Modal::Editor(form) => self.submit_editor_form(form),
             Modal::PageMenu(_) => Ok(Task::none()),
             Modal::PdfPassword { path, value, .. } => {
                 let restoring = self.desktop.restore_waiting
@@ -336,7 +337,7 @@ id))
                     None => self.open_file(path, Some(chosen)),
                 }
             }
-            Modal::Shortcuts | Modal::Info { .. } => {
+            Modal::Shortcuts(_) | Modal::Info { .. } => {
                 self.focus(self.writer_present())?;
                 Ok(Task::none())
             }
@@ -352,6 +353,21 @@ id))
                 }
             }
             Modal::Confirm { action, .. } => match action {
+                Confirm::DeleteSheet(id, sheet) => {
+                    let Some(i) = self.index(id) else {
+                        return Ok(Task::none());
+                    };
+                    if let Body::Office(p) = &mut self.tabs[i].body
+                        && p.active_sheet() == Some(sheet)
+                    {
+                        p.update(wenlan_app::office::Message::Sheet(
+                            wenlan_app::office::SheetEvent::Cmd(
+                                wenlan_app::office::SheetCmd::Delete,
+                            ),
+                        ))?;
+                    }
+                    Ok(Task::none())
+                }
                 Confirm::SaveCopy(id) => {
                     self.focus(self.writer_present())?;
                     self.save_as(id)
@@ -547,10 +563,16 @@ id))
         {
             use wenlan_app::office::Message as O;
             match c {
-                Command::Copy => return Ok(clipboard::write(p.copy_text()?)),
-                Command::Cut => {
-                    let copy = clipboard::write(p.copy_text()?);
-                    return Ok(Task::batch([copy, self.office_action(active, O::Cut)?]));
+                Command::Copy | Command::Cut => {
+                    let raw = p.copy_text()?;
+                    self.interactions.sheet_clipboard =
+                        p.sheet_clipboard_values()?.map(|v| (raw.clone(), v));
+                    let copy = clipboard::write(raw);
+                    return if c == Command::Cut {
+                        Ok(Task::batch([copy, self.office_action(active, O::Cut)?]))
+                    } else {
+                        Ok(copy)
+                    };
                 }
                 Command::Paste => {
                     return Ok(clipboard::read().map(move |v: Option<String>| {
@@ -883,6 +905,10 @@ id))
             };
             let job = p.update(msg)?;
             let on = p.presenting();
+            #[cfg(windows)]
+            if self.desktop.hwnd.is_some() {
+                platform::set_caption_fullscreen(on);
+            }
             self.focus(false)?;
             let mode = self
                 .window
@@ -904,6 +930,12 @@ id))
         }
         match msg {
             Message::Word(wenlan_app::office::WordEvent::Cmd(
+                wenlan_app::office::WordCmd::Comment(cid),
+            )) => self.show_editor_form(id, editor_dialog::Kind::Comment(cid)),
+            Message::Word(wenlan_app::office::WordEvent::Cmd(
+                wenlan_app::office::WordCmd::HeaderFooter,
+            )) => self.show_editor_form(id, editor_dialog::Kind::Bands),
+            Message::Word(wenlan_app::office::WordEvent::Cmd(
                 wenlan_app::office::WordCmd::Picture,
             )) => self.pick_path(DialogKind::Open, move |s, path| {
                 let file = s.db()?.import_source(&path)?;
@@ -917,6 +949,101 @@ id))
                     )),
                 )
             }),
+            Message::Sheet(wenlan_app::office::SheetEvent::Cmd(
+                wenlan_app::office::SheetCmd::Delete,
+            )) => {
+                let Body::Office(p) = &self.tabs[i].body else {
+                    return Ok(Task::none());
+                };
+                let sheet = p.active_sheet().context("请选择工作表")?;
+                anyhow::ensure!(p.page_count() > 1, "至少保留一个工作表");
+                self.show_modal(Modal::Confirm {
+                    title: "删除当前工作表？".into(),
+                    detail: "可以通过撤销恢复工作表。".into(),
+                    action: Confirm::DeleteSheet(id, sheet),
+                })
+            }
+            Message::Context(target) => {
+                let Body::Office(p) = &mut self.tabs[i].body else {
+                    return Ok(Task::none());
+                };
+                let job = p.update(Message::Context(target))?;
+                let menu =
+                    self.context_event(context::Event::Open(context::Target::Office(id, target)))?;
+                let render = job
+                    .map(|j| Task::perform(async move { j.run() }, move |m| Msg::Office(id, m)))
+                    .unwrap_or_else(Task::none);
+                Ok(Task::batch([menu, render]))
+            }
+            Message::EntryReleased => {
+                if let Body::Office(p) = &mut self.tabs[i].body {
+                    p.update(Message::EntryReleased)?;
+                    if p.has_word_selection() && id == self.active {
+                        self.interactions.selection_anchor = self.mouse.map(|point| (id, point));
+                    }
+                }
+                Ok(Task::none())
+            }
+            Message::Find(event) => {
+                let opening = matches!(event, wenlan_app::office::FindEvent::Open(_));
+                let Body::Office(p) = &mut self.tabs[i].body else {
+                    return Ok(Task::none());
+                };
+                let job = p.update(Message::Find(event))?;
+                let scroll = p.find_scroll().map(move |m| Msg::Office(id, m));
+                let editing = p.has_entry() && !p.finding();
+                self.focus(editing)?;
+                let render = job
+                    .map(|j| Task::perform(async move { j.run() }, move |m| Msg::Office(id, m)))
+                    .unwrap_or_else(Task::none);
+                let focus = if opening {
+                    iced::widget::operation::focus("office-find")
+                } else {
+                    Task::none()
+                };
+                Ok(Task::batch([render, focus, scroll]))
+            }
+            Message::PasteValues => {
+                let last = self.interactions.sheet_clipboard.clone();
+                Ok(clipboard::read().map(move |v: Option<String>| {
+                    let raw = v.unwrap_or_default();
+                    let value = last
+                        .as_ref()
+                        .filter(|(source, _)| source == &raw)
+                        .map_or(raw, |(_, values)| values.clone());
+                    Msg::Office(id, Message::ClipboardValues(value))
+                }))
+            }
+            Message::ImportCsv => self.pick_path(DialogKind::Open, move |s, path| {
+                let file = s.db()?.import_source(&path)?;
+                if let Some(i) = s.index(id)
+                    && let Body::Office(p) = &mut s.tabs[i].body
+                {
+                    p.import_csv(file)?;
+                }
+                Ok(Task::none())
+            }),
+            Message::ExportCsv(bom) => {
+                let name = Path::new(&self.tabs[i].title)
+                    .with_extension("csv")
+                    .to_string_lossy()
+                    .into_owned();
+                self.pick_save(name, move |s, target| {
+                    let i = s.index(id).context("工作簿已关闭")?;
+                    let Body::Office(preview) = &s.tabs[i].body else {
+                        return Ok(Task::none());
+                    };
+                    let mut preview = preview.clone();
+                    s.export_selected(target, move |path| {
+                        let parent = path.parent().context("缺少导出目录")?;
+                        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+                        preview.export_csv(bom, stage.as_file_mut())?;
+                        stage.as_file().sync_all()?;
+                        stage.persist_noclobber(path)?;
+                        Ok(())
+                    })
+                })
+            }
             Message::SaveAs => self.save_as(id),
             Message::ExportPdf => {
                 let name = Path::new(&self.tabs[i].title).with_extension("pdf");
@@ -934,10 +1061,16 @@ id))
                 })
             }
             other => {
+                let relocate = matches!(
+                    other,
+                    Message::Rendered { .. }
+                        | Message::Layout(..)
+                        | Message::Sheet(wenlan_app::office::SheetEvent::Tab(_))
+                );
                 if let Body::Office(p) = &mut self.tabs[i].body
                     && let Some(job) = p.update(other)?
                 {
-                    let editing = p.has_entry();
+                    let editing = p.has_entry() && !p.finding();
                     if id == self.active {
                         self.focus(editing)?;
                     }
@@ -946,8 +1079,12 @@ id))
                     }));
                 }
                 if id == self.active {
-                    let editing = matches!(&self.tab().body,Body::Office(p) if p.has_entry());
+                    let editing =
+                        matches!(&self.tab().body,Body::Office(p) if p.has_entry() && !p.finding());
                     self.focus(editing)?;
+                    if relocate && let Body::Office(p) = &self.tab().body {
+                        return Ok(p.find_scroll().map(move |m| Msg::Office(id, m)));
+                    }
                 }
                 Ok(Task::none())
             }
@@ -965,14 +1102,42 @@ id))
             self.collapsed = false;
         }
         p.motion_enabled = motion;
+        let selection_finished = matches!(m, PdfMessage::Up(..));
         let (t, e) = p.update(m);
+        if selection_finished && p.has_selection() && id == self.active {
+            self.interactions.selection_anchor = self.mouse.map(|point| (id, point));
+        }
         let task = t.map(move |m| Msg::Pdf(id, m));
         let effect = match e {
             None => Task::none(),
+            Some(PdfEffect::ThumbnailMenu) => {
+                self.context_event(context::Event::Open(context::Target::PdfThumb(id)))?
+            }
             Some(PdfEffect::ContextMenu) => {
                 self.context_event(context::Event::Open(context::Target::Editor(id)))?
             }
             Some(PdfEffect::CopyText(s)) => clipboard::write(s),
+            Some(PdfEffect::EditTool(encrypt)) => self.show_editor_form(
+                id,
+                if encrypt {
+                    editor_dialog::Kind::Encrypt
+                } else {
+                    editor_dialog::Kind::Watermark
+                },
+            )?,
+            Some(PdfEffect::ToolCopy(tool)) => {
+                let stem = Path::new(&self.tabs[i].title)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let suffix = match tool {
+                    wenlan_app::pdf_view::CopyTool::Watermark(_) => "水印",
+                    _ => "加密",
+                };
+                self.pick_save(format!("{stem}-{suffix}.pdf"), move |shell, path| {
+                    shell.pdf_export_to(id, None, false, path, Some(tool))
+                })?
+            }
             Some(PdfEffect::WriteOriginal) => self.persist(id, true)?,
             Some(PdfEffect::SaveCopy) => self.pdf_copy(id, None, false)?,
             Some(PdfEffect::Extract(pages)) => self.pdf_copy(id, Some(pages), false)?,
@@ -1020,6 +1185,17 @@ id))
         close: bool,
         target: SaveTarget,
     ) -> Result<Task<Msg>> {
+        self.pdf_export_to(id, pages, close, target, None)
+    }
+    fn pdf_export_to(
+        &mut self,
+        id: TabId,
+        pages: Option<Vec<usize>>,
+        close: bool,
+        target: SaveTarget,
+        tool: Option<wenlan_app::pdf_view::CopyTool>,
+    ) -> Result<Task<Msg>> {
+        anyhow::ensure!(!self.pdf_exports.contains_key(&id), "此文件正在导出");
         let Some(i) = self.index(id) else {
             return Ok(Task::none());
         };
@@ -1028,7 +1204,7 @@ id))
         };
         if let Some(open) = self.open_copy_target(target.path()) {
             anyhow::ensure!(
-                open == id && pages.is_none() && !p.copy_only(),
+                open == id && pages.is_none() && tool.is_none() && !p.copy_only(),
                 "请选择其他文件名，或先关闭正在使用目标文件的标签"
             );
             self.tabs[i].close_after = close;
@@ -1056,6 +1232,9 @@ id))
         Ok(Task::perform(
             async move {
                 let result = destination.write(|path| {
+                    if let Some(tool) = &tool {
+                        return snap.export_tool(tool, path, ack, &cancel);
+                    }
                     snap.export_copy(pages.as_deref(), path, ack, &cancel, &mut |done, total| {
                         percent.store(
                             done.saturating_mul(100) / total.max(1),

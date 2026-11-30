@@ -14,9 +14,20 @@ use wenlan_ooxml::{
     xlsx::{Cell, ColumnLayout, Filter as SheetFilter, FrozenPane, Spreadsheet, Worksheet, Xf},
 };
 mod clipboard;
+mod color_scale;
 mod grid;
+#[path = "sheet_edit.rs"]
+mod sheet_edit;
+mod structure;
 pub type Pos = (u32, u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Analysis {
+    Charts,
+    Pivots,
+    Conditions,
+    Validations,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetCmd {
     Bold,
@@ -44,6 +55,11 @@ pub enum SheetCmd {
     Vba,
     ZoomIn,
     ZoomOut,
+    Inspect,
+    Analysis(Analysis),
+    Functions,
+    ClearStyle,
+    Axis { column: bool, insert: bool },
 }
 #[derive(Clone, Debug)]
 pub enum SheetEvent {
@@ -62,16 +78,38 @@ pub enum SheetEvent {
     Commit,
     Cancel,
     Zoom(u16),
+    ValidationValue(String),
+    Function(&'static str),
 }
-#[derive(Clone)]
 struct Data {
-    sheets: Vec<Worksheet>,
-    styles: Vec<Xf>,
+    book: Spreadsheet,
+    summaries: Vec<std::sync::OnceLock<Vec<wenlan_ooxml::xlsx::ChartSummary>>>,
+    color_scales: BTreeMap<(SheetId, u32), color_scale::Scale>,
     constants: BTreeMap<(String, String), Constant>,
+}
+impl Clone for Data {
+    fn clone(&self) -> Self {
+        // Snapshots hold editable projections. Saving always reopens the original OPC package.
+        let mut book = Spreadsheet::new(self.book.sheets[0].clone());
+        book.sheets.extend_from_slice(&self.book.sheets[1..]);
+        book.styles = self.book.styles.clone();
+        book.differential_styles = self.book.differential_styles.clone();
+        book.objects = self.book.objects.clone();
+        book.active = self.book.active;
+        Self {
+            summaries: Vec::new(),
+            book,
+            color_scales: self.color_scales.clone(),
+            constants: self.constants.clone(),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Book {
     data: Arc<Data>,
+    inspecting: bool,
+    analysis: Option<Analysis>,
+    functions: bool,
     pub active: usize,
     anchor: Pos,
     pub focus: Pos,
@@ -81,8 +119,8 @@ pub struct Book {
     pub inline: bool,
     rename: Option<String>,
     pub(super) zoom: u16,
-    past: VecDeque<Arc<Data>>,
-    future: Vec<Arc<Data>>,
+    past: VecDeque<(Arc<Data>, usize)>,
+    future: Vec<(Arc<Data>, usize)>,
     restricted: bool,
     vba: Option<Arc<String>>,
     show_vba: bool,
@@ -126,7 +164,7 @@ mod tests {
             assert!(saved.active_command(unit));
             let cell = &saved.sheet().cells[&(0, 0)];
             assert_eq!(
-                super::super::sheets::cell_value(cell, saved.data.styles.get(cell.style)),
+                super::super::sheets::cell_value(cell, saved.data.book.styles.get(cell.style)),
                 expected
             );
         }
@@ -185,9 +223,9 @@ mod tests {
         b.event(SheetEvent::Rename)?;
         let out = b.bytes(&bytes)?;
         let saved = Book::read(&out, false)?;
-        assert_eq!(saved.data.sheets[1].name, "报告");
+        assert_eq!(saved.data.book.sheets[1].name, "报告");
         assert_eq!(
-            saved.data.sheets[0].cells[&(2, 0)].formula.as_deref(),
+            saved.data.book.sheets[0].cells[&(2, 0)].formula.as_deref(),
             Some("=A2*2")
         );
         Ok(())
@@ -241,12 +279,17 @@ impl Book {
             None
         };
         let active = book.active.min(book.sheets.len() - 1);
+        let color_scales = color_scale::read(&mut pkg, &book.sheets)?;
         Ok(Self {
             data: Arc::new(Data {
-                sheets: book.sheets,
-                styles: book.styles,
+                summaries: (0..book.sheets.len()).map(|_| Default::default()).collect(),
+                book,
+                color_scales,
                 constants: BTreeMap::new(),
             }),
+            inspecting: false,
+            analysis: None,
+            functions: false,
             active,
             anchor: (0, 0),
             focus: (0, 0),
@@ -263,11 +306,23 @@ impl Book {
             show_vba: false,
         })
     }
+    pub(super) fn restricted(&self) -> bool {
+        self.restricted
+    }
+    pub(super) fn close_function_library(&mut self) {
+        self.functions = false;
+    }
+    pub fn chart_summaries(&self) -> &[wenlan_ooxml::xlsx::ChartSummary] {
+        self.data.summaries[self.active].get_or_init(|| self.data.book.chart_summaries(self.active))
+    }
     pub fn sheet_count(&self) -> usize {
-        self.data.sheets.len()
+        self.data.book.sheets.len()
     }
     fn sheet(&self) -> &Worksheet {
-        &self.data.sheets[self.active]
+        &self.data.book.sheets[self.active]
+    }
+    pub(super) fn contains_selection(&self, pos: Pos) -> bool {
+        self.area().contains(pos.0, pos.1)
     }
     fn area(&self) -> Area {
         Area {
@@ -277,46 +332,44 @@ impl Book {
             right: self.anchor.1.max(self.focus.1),
         }
     }
-    fn model(d: &Data, active: usize) -> Spreadsheet {
-        let mut model = Spreadsheet::new(d.sheets[0].clone());
-        model.sheets = d.sheets.clone();
-        model.styles = d.styles.clone();
-        model.active = active;
-        model
-    }
     fn change(
         &mut self,
         calculate: bool,
         f: impl FnOnce(&mut Data, usize) -> io::Result<()>,
     ) -> io::Result<bool> {
         let mut next = (*self.data).clone();
+        next.book.active = self.active;
         f(&mut next, self.active)?;
+        next.book.active = next.book.active.min(next.book.sheets.len() - 1);
         if calculate {
-            let calc = Self::model(&next, self.active.min(next.sheets.len() - 1)).formula_book()?;
-            super::sheets::update_formula_values(&mut next.sheets, &calc);
+            let calc = next.book.formula_book()?;
+            super::sheets::update_formula_values(&mut next.book.sheets, &calc);
         }
-        self.past.push_back(self.data.clone());
+        color_scale::refresh(&mut next.color_scales, &next.book.sheets);
+        next.summaries
+            .resize_with(next.book.sheets.len(), Default::default);
+        self.past.push_back((self.data.clone(), self.active));
         if self.past.len() > 40 {
             self.past.pop_front();
         }
         self.future.clear();
         self.data = Arc::new(next);
-        self.active = self.active.min(self.data.sheets.len() - 1);
+        self.active = self.active.min(self.data.book.sheets.len() - 1);
         Ok(true)
     }
     pub fn undo(&mut self, redo: bool) -> bool {
         let state = if redo {
             self.future
                 .pop()
-                .inspect(|_| self.past.push_back(self.data.clone()))
+                .inspect(|_| self.past.push_back((self.data.clone(), self.active)))
         } else {
             self.past
                 .pop_back()
-                .inspect(|_| self.future.push(self.data.clone()))
+                .inspect(|_| self.future.push((self.data.clone(), self.active)))
         };
-        if let Some(s) = state {
+        if let Some((s, active)) = state {
             self.data = s;
-            self.active = self.active.min(self.data.sheets.len() - 1);
+            self.active = active.min(self.data.book.sheets.len() - 1);
             true
         } else {
             false
@@ -339,8 +392,9 @@ impl Book {
                 .collect::<Vec<_>>();
             model.save_original(&mut pkg, &edits, &mut bytes)?;
         } else {
-            model.sheets = self.data.sheets.clone();
-            model.styles = self.data.styles.clone();
+            model.sheets = self.data.book.sheets.clone();
+            model.styles = self.data.book.styles.clone();
+            model.objects = self.data.book.objects.clone();
             model.active = self.active;
             model.save(&mut pkg, &mut bytes)?;
         }
@@ -379,7 +433,7 @@ impl Book {
         self.change(true, |d, i| Self::set_cell(d, i, pos, text, restricted))
     }
     fn set_cell(d: &mut Data, i: usize, pos: Pos, text: &str, restricted: bool) -> io::Result<()> {
-        let sheet = &mut d.sheets[i];
+        let sheet = &mut d.book.sheets[i];
         let old = sheet.cells.get(&pos);
         let mut cell = parsed(text);
         cell.style = old.map_or(0, |v| v.style);
@@ -407,7 +461,7 @@ impl Book {
     pub(super) fn active_command(&self, cmd: SheetCmd) -> bool {
         let s = self.sheet();
         let cell = s.cells.get(&self.focus);
-        let xf = cell.and_then(|c| self.data.styles.get(c.style));
+        let xf = cell.and_then(|c| self.data.book.styles.get(c.style));
         let style = xf.map(|x| &x.style);
         match cmd {
             SheetCmd::FreezeRow => s.pane.as_ref().is_some_and(|p| p.rows > 0),
@@ -436,6 +490,7 @@ impl Book {
                         NumberFormat::Currency
                     }
                 }),
+            SheetCmd::Inspect => self.inspecting,
             SheetCmd::Vba => self.show_vba,
             _ => false,
         }
@@ -501,6 +556,7 @@ impl Book {
             matches!(c.value, Scalar::Text(_))
                 && (self
                     .data
+                    .book
                     .styles
                     .get(c.style)
                     .is_some_and(|xf| xf.style.bold == Some(true))
@@ -528,12 +584,14 @@ impl Book {
             return Ok(false);
         }
         let original = self.data.clone();
-        let calc = Self::model(&original, self.active).formula_book()?;
+        let calc = original.book.formula_book()?;
         self.change(true, |data, i| {
-            let target = &mut data.sheets[i];
+            let target = &mut data.book.sheets[i];
             for (to, from) in (first..=range.bottom).zip(rows) {
                 for col in range.left..=range.right {
-                    if let Some(mut value) = original.sheets[i].cells.get(&(from, col)).cloned() {
+                    if let Some(mut value) =
+                        original.book.sheets[i].cells.get(&(from, col)).cloned()
+                    {
                         if value.formula.is_some()
                             && let Some(CellInput::Formula(formula)) = calc
                                 .copy_formula(target.id, (from, col), (to, col))
@@ -553,6 +611,20 @@ impl Book {
     fn command(&mut self, cmd: SheetCmd) -> io::Result<bool> {
         use SheetCmd::*;
         match cmd {
+            Inspect => {
+                self.inspecting = !self.inspecting;
+                self.analysis = None;
+                return Ok(false);
+            }
+            Analysis(section) => {
+                self.inspecting = !(self.inspecting && self.analysis == Some(section));
+                self.analysis = Some(section);
+                return Ok(false);
+            }
+            Functions if !self.restricted => {
+                self.functions = !self.functions;
+                return Ok(false);
+            }
             Vba => {
                 self.show_vba = !self.show_vba;
                 return Ok(false);
@@ -570,37 +642,49 @@ impl Book {
                     "此宏工作簿使用原包保护模式。可以编辑单元格常量并查看 VBA。",
                 ));
             }
+            Axis { column, insert } => return self.edit_axis(column, insert),
+            ClearStyle => {
+                let area = self.area();
+                return self.change(false, |d, i| {
+                    for (&(r, c), cell) in &mut d.book.sheets[i].cells {
+                        if area.contains(r, c) {
+                            cell.style = 0;
+                        }
+                    }
+                    Ok(())
+                });
+            }
             SortUp | SortDown => return self.sort(cmd == SortUp),
             Rename => {
                 self.rename = Some(self.sheet().name.clone());
                 return Ok(false);
             }
             Add => {
-                let mut n = self.data.sheets.len() + 1;
-                while self.data.sheets.iter().any(|s| {
+                let mut n = self.data.book.sheets.len() + 1;
+                while self.data.book.sheets.iter().any(|s| {
                     s.name == format!("工作表{n}")
                         || s.part == format!("xl/worksheets/sheet{n}.xml")
                 }) {
                     n += 1;
                 }
                 self.change(false, |d, _| {
-                    d.sheets.push(Worksheet::new(
+                    d.book.sheets.push(Worksheet::new(
                         SheetId::from_bytes(*uuid::Uuid::now_v7().as_bytes()).map_err(invalid)?,
                         format!("工作表{n}"),
                         format!("xl/worksheets/sheet{n}.xml"),
                     ));
                     Ok(())
                 })?;
-                self.active = self.data.sheets.len() - 1;
+                self.active = self.data.book.sheets.len() - 1;
                 self.select((0, 0), false, true);
                 return Ok(true);
             }
             Delete => {
-                if self.data.sheets.len() == 1 {
+                if self.data.book.sheets.len() == 1 {
                     return Err(invalid("至少保留一个工作表"));
                 }
                 return self.change(true, |d, i| {
-                    d.sheets.remove(i);
+                    d.book.delete_sheet(i)?;
                     Ok(())
                 });
             }
@@ -647,7 +731,7 @@ impl Book {
             return Ok(false);
         }
         self.change(false, |d, i| {
-            let s = &mut d.sheets[i];
+            let s = &mut d.book.sheets[i];
             match cmd {
                 FreezeRow | FreezeColumn => {
                     let pane = s.pane.get_or_insert_with(FrozenPane::default);
@@ -697,7 +781,7 @@ impl Book {
                                 .cells
                                 .entry((row, col))
                                 .or_insert_with(|| Cell::new(Scalar::Blank));
-                            let mut xf = d.styles.get(cell.style).cloned().unwrap_or_default();
+                            let mut xf = d.book.styles.get(cell.style).cloned().unwrap_or_default();
                             match cmd {
                                 Bold => xf.style.bold = Some(!bold),
                                 Left | Center | Right => {
@@ -742,12 +826,14 @@ impl Book {
                                         code.push('%');
                                     }
                                     xf.num_fmt = match d
+                                        .book
                                         .styles
                                         .iter()
                                         .find(|s| s.format_code.as_ref() == Some(&code))
                                     {
                                         Some(s) => s.num_fmt,
                                         None => d
+                                            .book
                                             .styles
                                             .iter()
                                             .map(|s| s.num_fmt)
@@ -762,10 +848,14 @@ impl Book {
                                 }
                                 _ => return Err(invalid(format!("{name} 无法执行此操作"))),
                             }
-                            cell.style =
-                                d.styles.iter().position(|x| *x == xf).unwrap_or_else(|| {
-                                    d.styles.push(xf);
-                                    d.styles.len() - 1
+                            cell.style = d
+                                .book
+                                .styles
+                                .iter()
+                                .position(|x| *x == xf)
+                                .unwrap_or_else(|| {
+                                    d.book.styles.push(xf);
+                                    d.book.styles.len() - 1
                                 });
                         }
                     }
@@ -780,6 +870,10 @@ impl Book {
     }
     pub fn event(&mut self, e: SheetEvent) -> io::Result<bool> {
         match e {
+            SheetEvent::ValidationValue(s) if s.starts_with(['=', '\'']) => {
+                return self.write(&format!("'{s}"));
+            }
+            SheetEvent::ValidationValue(s) => return self.write(&s),
             SheetEvent::Cmd(c) => return self.command(c),
             SheetEvent::Select(p, extend) => self.select(p, extend, false),
             SheetEvent::Navigate(r, c, extend) => {
@@ -811,7 +905,7 @@ impl Book {
                 let a = self.name.trim().parse::<Address>().map_err(invalid)?;
                 self.select((a.row(), a.column()), false, true);
             }
-            SheetEvent::Tab(i) if i < self.data.sheets.len() => {
+            SheetEvent::Tab(i) if i < self.data.book.sheets.len() => {
                 self.active = i;
                 self.top = 0;
                 self.left = 0;
@@ -827,6 +921,7 @@ impl Book {
                         || name.contains(['[', ']', '*', '?', ':', '/', '\\'])
                         || self
                             .data
+                            .book
                             .sheets
                             .iter()
                             .enumerate()
@@ -835,11 +930,11 @@ impl Book {
                         return Err(invalid("工作表名称无效或已存在"));
                     }
                     self.change(true, |d, i| {
-                        let mut calc = Self::model(d, i).formula_book()?;
-                        let id = d.sheets[i].id;
+                        let mut calc = d.book.formula_book()?;
+                        let id = d.book.sheets[i].id;
                         calc.rename_sheet(id, &name).map_err(invalid)?;
-                        d.sheets[i].name = name;
-                        for s in &mut d.sheets {
+                        d.book.sheets[i].name = name;
+                        for s in &mut d.book.sheets {
                             for (&(r, c), cell) in &mut s.cells {
                                 if cell.formula.is_some()
                                     && let Some(CellInput::Formula(f)) = calc.cell_input(s.id, r, c)
@@ -859,7 +954,7 @@ impl Book {
                     return Err(invalid("此工作簿已启用结构保护"));
                 }
                 return self.change(false, |d, i| {
-                    let s = &mut d.sheets[i];
+                    let s = &mut d.book.sheets[i];
                     if column {
                         let mut layout = Vec::new();
                         for old in &s.columns {
@@ -908,8 +1003,8 @@ impl Book {
                     return Err(invalid("填充范围过大"));
                 }
                 self.change(true, |d, i| {
-                    let calc = Self::model(d, i).formula_book()?;
-                    let s = &mut d.sheets[i];
+                    let calc = d.book.formula_book()?;
+                    let s = &mut d.book.sheets[i];
                     let origin = s.cells.get(&start).cloned();
                     for r in row_range {
                         for c in col_range.clone() {

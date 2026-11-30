@@ -476,18 +476,18 @@ impl Runtime<'_> {
             | "COUNTBLANK" | "PERCENTILE" | "PERCENTILE.INC" | "QUARTILE" | "QUARTILE.INC" => {
                 Err(E::Value.into())
             }
-            _ => Err(E::Name.into()),
+            _ => self.call_wave3(name, args),
         }
     }
 
-    fn text_of(&self, arg: &Arg) -> Res<String> {
+    pub(super) fn text_of(&self, arg: &Arg) -> Res<String> {
         Ok(match self.scalar(arg)? {
             Scalar::Blank => String::new(),
             v => v.to_string(),
         })
     }
 
-    fn collect_numbers(&self, args: &[&Arg]) -> Res<Vec<f64>> {
+    pub(super) fn collect_numbers(&self, args: &[&Arg]) -> Res<Vec<f64>> {
         let mut out = Vec::new();
         for a in args {
             match a {

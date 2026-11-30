@@ -2,6 +2,101 @@
 //! editable slide operations (add/duplicate/delete/move slides, shape text & delete).
 use super::*;
 
+/// Curated PresentationML color theme palette for one-click `theme1.xml` updates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThemePalette {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub dk1: &'static str,
+    pub lt1: &'static str,
+    pub dk2: &'static str,
+    pub lt2: &'static str,
+    pub accent1: &'static str,
+    pub accent2: &'static str,
+    pub accent3: &'static str,
+    pub accent4: &'static str,
+    pub accent5: &'static str,
+    pub accent6: &'static str,
+}
+
+impl ThemePalette {
+    /// Five enterprise presentation themes matching WenLan Corporate Clean design language.
+    pub fn presets() -> &'static [ThemePalette] {
+        &[
+            ThemePalette {
+                id: "corporate_blue",
+                name: "商务蓝 · Corporate Clean",
+                dk1: "0F172A",
+                lt1: "FFFFFF",
+                dk2: "475569",
+                lt2: "F1F5F9",
+                accent1: "1E40AF",
+                accent2: "1E6146",
+                accent3: "B54A2E",
+                accent4: "593E8A",
+                accent5: "49535E",
+                accent6: "3B82F6",
+            },
+            ThemePalette {
+                id: "emerald_finance",
+                name: "青松财务 · Emerald Finance",
+                dk1: "0F241D",
+                lt1: "FFFFFF",
+                dk2: "335449",
+                lt2: "ECFDF5",
+                accent1: "1E6146",
+                accent2: "10B981",
+                accent3: "0F766E",
+                accent4: "1E40AF",
+                accent5: "64748B",
+                accent6: "D97706",
+            },
+            ThemePalette {
+                id: "terracotta_pitch",
+                name: "暖陶路演 · Terracotta Pitch",
+                dk1: "271C19",
+                lt1: "FFFDFB",
+                dk2: "5C4742",
+                lt2: "FEF3EC",
+                accent1: "B54A2E",
+                accent2: "D97706",
+                accent3: "234B7A",
+                accent4: "7C2D12",
+                accent5: "57534E",
+                accent6: "0D9488",
+            },
+            ThemePalette {
+                id: "midnight_slate",
+                name: "静夜墨蓝 · Midnight Slate",
+                dk1: "F1F5F9",
+                lt1: "0F172A",
+                dk2: "94A3B8",
+                lt2: "1E293B",
+                accent1: "38BDF8",
+                accent2: "34D399",
+                accent3: "FB923C",
+                accent4: "A78BFA",
+                accent5: "64748B",
+                accent6: "60A5FA",
+            },
+            ThemePalette {
+                id: "xuan_ink",
+                name: "宣纸墨韵 · Xuan Paper Ink",
+                dk1: "2C2620",
+                lt1: "FAF7F0",
+                dk2: "5C5248",
+                lt2: "F2ECE1",
+                accent1: "234B7A",
+                accent2: "8C5A3C",
+                accent3: "3F6212",
+                accent4: "6B3A5B",
+                accent5: "78716C",
+                accent6: "B45309",
+            },
+        ]
+    }
+}
+
 /// One cell inside a PowerPoint `a:tbl` table shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlideTableCell {
@@ -11,6 +106,8 @@ pub struct SlideTableCell {
     pub h_merge: bool,
     pub v_merge: bool,
     pub fill: Option<String>,
+    /// Authored DrawingML runs, with paragraph defaults and the slide color map applied.
+    pub runs: Vec<Run>,
     pub bold: bool,
     pub align: Option<String>,
 }
@@ -209,6 +306,7 @@ pub(super) fn read_slide_tables(
                         }
                     });
                 let mut paras = Vec::new();
+                let mut runs = Vec::new();
                 let mut align = None;
                 let mut all_bold = true;
                 let mut any_text = false;
@@ -226,11 +324,27 @@ pub(super) fn read_slide_tables(
                                 let txt = t.text(tn)?;
                                 if !txt.is_empty() {
                                     any_text = true;
-                                    let is_b = t
-                                        .direct(r, A, "rPr")
-                                        .and_then(|rp| t.nodes[rp].attr("b"))
-                                        .is_some_and(|v| matches!(v, "1" | "true"));
-                                    all_bold &= is_b;
+                                    let mut style = t
+                                        .down(p, &[(A, "pPr"), (A, "defRPr")])
+                                        .map(|id| TextStyle::parse(t, id))
+                                        .unwrap_or_default();
+                                    if let Some(rpr) = t.direct(r, A, "rPr") {
+                                        style.cascade(&TextStyle::parse(t, rpr));
+                                    }
+                                    if let Some(ink) = &mut style.color {
+                                        *ink = resolve_color_ref(ink, theme);
+                                    }
+                                    all_bold &= style.bold.unwrap_or(false);
+                                    if line.is_empty() && !paras.is_empty() {
+                                        runs.push(Run {
+                                            text: "\n".into(),
+                                            style: Default::default(),
+                                        });
+                                    }
+                                    runs.push(Run {
+                                        text: txt.clone(),
+                                        style,
+                                    });
                                     line.push_str(&txt);
                                 }
                             }
@@ -247,6 +361,7 @@ pub(super) fn read_slide_tables(
                     h_merge,
                     v_merge,
                     fill,
+                    runs,
                     bold: any_text && all_bold,
                     align,
                 });
@@ -558,6 +673,245 @@ impl<Rd: Read + Seek> Presentation<Rd> {
         self.reorder(&order)
     }
 
+    /// Update a cell's plain text inside an existing `<p:graphicFrame><a:tbl>` table on `part`.
+    pub fn set_table_cell_text(
+        &mut self,
+        part: &str,
+        table_id: ObjectId,
+        row: usize,
+        col: usize,
+        text: &str,
+    ) -> io::Result<()> {
+        let t = self.tree(part)?;
+        let tree_id = sp_tree(&t)?;
+        let frame = t.nodes[tree_id]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| {
+                t.nodes[child].is(P, "graphicFrame")
+                    && t.under(child, P, "cNvPr")
+                        .and_then(|j| t.nodes[j].num::<u32>("id").ok())
+                        == Some(table_id.0)
+            })
+            .ok_or_else(|| invalid("unknown slide table object"))?;
+        let tbl = t
+            .under(frame, A, "tbl")
+            .ok_or_else(|| invalid("graphic frame does not contain a table"))?;
+        let tr = *t
+            .all(tbl, A, "tr")
+            .get(row)
+            .ok_or_else(|| invalid("table row index out of range"))?;
+        let tc = *t
+            .all(tr, A, "tc")
+            .get(col)
+            .ok_or_else(|| invalid("table column index out of range"))?;
+        let tx_body = t
+            .direct(tc, A, "txBody")
+            .ok_or_else(|| invalid("table cell missing txBody"))?;
+        let paragraphs = t.all(tx_body, A, "p");
+        let template_rpr = paragraphs
+            .first()
+            .and_then(|&p| t.down(p, &[(A, "r"), (A, "rPr")]))
+            .map(|rpr| t.raw(rpr).to_owned());
+        let template_ppr = paragraphs
+            .first()
+            .and_then(|&p| t.direct(p, A, "pPr"))
+            .map(|ppr| t.raw(ppr).to_owned());
+        let mut rebuilt = String::new();
+        for line in text.split('\n') {
+            rebuilt.push_str("<a:p>");
+            if let Some(ppr) = &template_ppr {
+                rebuilt.push_str(ppr);
+            }
+            rebuilt.push_str("<a:r>");
+            if let Some(rpr) = &template_rpr {
+                rebuilt.push_str(rpr);
+            }
+            rebuilt.push_str(&format!("<a:t>{}</a:t></a:r></a:p>", esc(line)));
+        }
+        let rebuilt = t.dialect(rebuilt);
+        if let (Some(&first_p), Some(&last_p)) = (paragraphs.first(), paragraphs.last()) {
+            let range = t.nodes[first_p].full.start..t.nodes[last_p].full.end;
+            self.store(part, apply(t.xml, vec![(range, rebuilt)])?)
+        } else {
+            let at = t.nodes[tx_body].inside.end;
+            self.store(part, apply(t.xml, vec![(at..at, rebuilt)])?)
+        }
+    }
+
+    /// Place a new table in an unoccupied band. Use the page edges and the actual
+    /// text frames, pictures, shapes and tables so insertion never covers existing content.
+    pub fn add_default_table(
+        &mut self,
+        page: PageId,
+        rows: &[Vec<String>],
+    ) -> io::Result<ObjectId> {
+        let part = self.slide(page)?.part.clone();
+        let (width, height) = self.page_size();
+        let mut occupied: Vec<_> = self.resolved_layer(page)?.objects.into_iter()
+            .filter(|s| s.fill.is_some() || !matches!(s.kind, ObjectKind::Shape(ref k) if k == "rect" && s.stroke.is_none() && s.paragraphs.iter().all(|p| p.runs.iter().all(|r| r.text.is_empty()))))
+            .filter_map(|s| s.geometry).collect();
+        occupied.extend(self.slide_tables(page)?.iter().filter_map(|t| t.geometry));
+        let gap = height / 50;
+        let minimum =
+            457_200.max(274_320_i64.saturating_mul(i64::try_from(rows.len()).unwrap_or(i64::MAX)));
+        let desired = (height * 30 / 100).max(minimum);
+        for (left, right) in [(7, 93), (7, 48), (52, 93)] {
+            let (x, end_x) = (width * left / 100, width * right / 100);
+            if end_x - x < 457_200 * rows.iter().map(Vec::len).max().unwrap_or(1) as i64 {
+                continue;
+            }
+            let top = height / 25;
+            let bottom = height - top;
+            let mut taken: Vec<_> = occupied
+                .iter()
+                .filter(|g| g.x < end_x + gap && g.x.saturating_add(g.cx) > x - gap)
+                .map(|g| {
+                    (
+                        g.y.saturating_sub(gap).clamp(top, bottom),
+                        g.y.saturating_add(g.cy)
+                            .saturating_add(gap)
+                            .clamp(top, bottom),
+                    )
+                })
+                .collect();
+            taken.sort_unstable();
+            taken.push((bottom, bottom));
+            let mut cursor = top;
+            let mut best = None;
+            for (start, end) in taken {
+                let available = desired.min(start - cursor);
+                if available >= minimum {
+                    let y = (height / 2).clamp(cursor, start - available);
+                    let key = (available, -(y - height / 2).abs());
+                    if best.is_none_or(|(score, _)| key > score) {
+                        best = Some((
+                            key,
+                            Geometry {
+                                x,
+                                y,
+                                cx: end_x - x,
+                                cy: available,
+                                rotation: 0,
+                            },
+                        ));
+                    }
+                }
+                cursor = cursor.max(end);
+            }
+            if let Some((_, geometry)) = best {
+                return self.add_table(&part, geometry, rows);
+            }
+        }
+        Err(invalid(
+            "本页没有足以容纳表格的空白区域，请先移动对象或新建幻灯片",
+        ))
+    }
+
+    /// Insert a new structured `<p:graphicFrame><a:tbl>` table on `part` and return its `ObjectId`.
+    pub fn add_table(
+        &mut self,
+        part: &str,
+        geometry: Geometry,
+        rows: &[Vec<String>],
+    ) -> io::Result<ObjectId> {
+        if rows.is_empty() {
+            return Err(invalid("slide table requires at least one row"));
+        }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let cx = geometry.cx.max(914_400);
+        let cy = geometry.cy.max(457_200);
+        let col_w = (cx / cols as i64).max(457_200);
+        let row_h = (cy / rows.len() as i64).max(274_320);
+        let id = self.next_object_id(part)?;
+        let t = self.tree(part)?;
+        let tree_id = sp_tree(&t)?;
+        let mut tbl_grid = String::from("<a:tblGrid>");
+        for _ in 0..cols {
+            tbl_grid.push_str(&format!("<a:gridCol w=\"{col_w}\"/>"));
+        }
+        tbl_grid.push_str("</a:tblGrid>");
+        let mut trs = String::new();
+        for (r_idx, row) in rows.iter().enumerate() {
+            trs.push_str(&format!("<a:tr h=\"{row_h}\">"));
+            for c_idx in 0..cols {
+                let text = row.get(c_idx).map(String::as_str).unwrap_or("");
+                let (fill_xml, rpr_xml) = if r_idx == 0 {
+                    (
+                        "<a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill>",
+                        "<a:rPr lang=\"zh-CN\" sz=\"1300\" b=\"1\"><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill></a:rPr>",
+                    )
+                } else if r_idx % 2 == 1 {
+                    (
+                        "<a:solidFill><a:schemeClr val=\"lt2\"/></a:solidFill>",
+                        "<a:rPr lang=\"zh-CN\" sz=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:rPr>",
+                    )
+                } else {
+                    (
+                        "<a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill>",
+                        "<a:rPr lang=\"zh-CN\" sz=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:rPr>",
+                    )
+                };
+                trs.push_str(&format!(
+                    "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r>{rpr_xml}<a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr>{fill_xml}</a:tcPr></a:tc>",
+                    esc(text)
+                ));
+            }
+            trs.push_str("</a:tr>");
+        }
+        let frame = format!(
+            "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{}\" name=\"Table {}\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/>{tbl_grid}{trs}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>",
+            id.0, id.0, geometry.x, geometry.y
+        );
+        let frame = t.dialect(frame);
+        let at = t.nodes[tree_id].inside.end;
+        self.store(part, apply(t.xml, vec![(at..at, frame)])?)?;
+        Ok(id)
+    }
+
+    /// Apply a curated `ThemePalette` to the slide master's `theme1.xml` `<a:clrScheme>`.
+    pub fn apply_theme_palette(&mut self, page: PageId, palette: &ThemePalette) -> io::Result<()> {
+        let master = self.slide(page)?.master.clone();
+        let theme_part = one_rel(&self.base, &master, "theme")?
+            .ok_or_else(|| invalid("slide master has no theme part"))?;
+        let t = self.tree(&theme_part)?;
+        let scheme = t
+            .under(0, A, "clrScheme")
+            .ok_or_else(|| invalid("theme part missing clrScheme"))?;
+        let scheme_xml = t.dialect(format!(
+            "<a:clrScheme name=\"{}\">\
+<a:dk1><a:srgbClr val=\"{}\"/></a:dk1>\
+<a:lt1><a:srgbClr val=\"{}\"/></a:lt1>\
+<a:dk2><a:srgbClr val=\"{}\"/></a:dk2>\
+<a:lt2><a:srgbClr val=\"{}\"/></a:lt2>\
+<a:accent1><a:srgbClr val=\"{}\"/></a:accent1>\
+<a:accent2><a:srgbClr val=\"{}\"/></a:accent2>\
+<a:accent3><a:srgbClr val=\"{}\"/></a:accent3>\
+<a:accent4><a:srgbClr val=\"{}\"/></a:accent4>\
+<a:accent5><a:srgbClr val=\"{}\"/></a:accent5>\
+<a:accent6><a:srgbClr val=\"{}\"/></a:accent6>\
+<a:hlink><a:srgbClr val=\"{}\"/></a:hlink>\
+<a:folHlink><a:srgbClr val=\"{}\"/></a:folHlink>\
+</a:clrScheme>",
+            esc(palette.name),
+            palette.dk1,
+            palette.lt1,
+            palette.dk2,
+            palette.lt2,
+            palette.accent1,
+            palette.accent2,
+            palette.accent3,
+            palette.accent4,
+            palette.accent5,
+            palette.accent6,
+            palette.accent1,
+            palette.accent4,
+        ));
+        let range = t.nodes[scheme].full.clone();
+        self.store(&theme_part, apply(t.xml, vec![(range, scheme_xml)])?)
+    }
+
     fn alloc_part(&self, stem: &str) -> String {
         for n in 1u64..1_000_000 {
             let p = format!("{stem}{n}.xml");
@@ -681,6 +1035,33 @@ mod tests {
         pres.write_copy(digest, &mut out)?;
         let reopened = Presentation::open(Cursor::new(out), Limits::default())?;
         assert_eq!(reopened.slides().len(), 2);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod table_ink_tests {
+    use super::*;
+
+    #[test]
+    fn alternate_namespace_prefixes_preserve_inline_and_inherited_run_inks() -> io::Result<()> {
+        let xml = format!(
+            r#"<p:sld xmlns:p="{P}" xmlns:d="{A}"><p:cSld><p:spTree>
+        <p:graphicFrame><d:graphic><d:graphicData><d:tbl><d:tr><d:tc><d:txBody>
+          <d:p><d:pPr><d:defRPr><d:solidFill><d:schemeClr val="accent1"/></d:solidFill></d:defRPr></d:pPr>
+            <d:r><d:rPr><d:solidFill><d:srgbClr val="FFFFFF"/></d:solidFill></d:rPr><d:t>显式白</d:t></d:r>
+            <d:r><d:t>继承</d:t></d:r></d:p>
+          <d:p><d:r><d:t>自动</d:t></d:r></d:p>
+        </d:txBody></d:tc></d:tr></d:tbl></d:graphicData></d:graphic></p:graphicFrame>
+        </p:spTree></p:cSld></p:sld>"#
+        );
+        let palette = BTreeMap::from([("accent1".into(), "1E6146".into())]);
+        let tables = read_slide_tables(&Tree::parse(xml)?, &palette)?;
+        let cell = &tables[0].rows[0][0];
+        assert_eq!(cell.text, "显式白继承\n自动");
+        assert_eq!(cell.runs[0].style.color.as_deref(), Some("FFFFFF"));
+        assert_eq!(cell.runs[1].style.color.as_deref(), Some("1E6146"));
+        assert!(cell.runs.last().unwrap().style.color.is_none());
         Ok(())
     }
 }

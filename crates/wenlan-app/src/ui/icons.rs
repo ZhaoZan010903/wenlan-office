@@ -9,13 +9,15 @@ macro_rules! ui_icons {
         pub enum UiIcon { $($variant),+ }
 
         impl UiIcon {
-            fn handle(self) -> svg::Handle {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub fn svg_bytes(self) -> &'static [u8] {
+                match self { $(Self::$variant => include_bytes!(concat!("../../../../docs/design/icons/ui/", $name, ".svg"))),+ }
+            }
+            pub fn handle(self) -> svg::Handle {
                 match self {
                     $(Self::$variant => {
                         static HANDLE: std::sync::OnceLock<svg::Handle> = std::sync::OnceLock::new();
-                        HANDLE.get_or_init(|| svg::Handle::from_memory(&include_bytes!(concat!(
-                            "../../../../docs/design/icons/ui/", $name, ".svg"
-                        ))[..])).clone()
+                        HANDLE.get_or_init(|| svg::Handle::from_memory(self.svg_bytes())).clone()
                     }),+
                 }
             }
@@ -127,6 +129,30 @@ ui_icons! {
     SlideShow => "slide-show",
     SlideShowCurrent => "slide-show-current",
     SpeakerNotes => "speaker-notes",
+    TrackChanges => "track-changes",
+    AcceptChange => "accept-change",
+    RejectChange => "reject-change",
+    CommentAdd => "comment-add",
+    CommentDelete => "comment-delete",
+    HeaderFooter => "header-footer",
+    DeleteRow => "delete-row",
+    InsertColumn => "insert-column",
+    DeleteColumn => "delete-column",
+    Replace => "replace",
+    ChartBar => "chart-bar",
+    PivotTable => "pivot-table",
+    ConditionalFormat => "conditional-format",
+    DataValidation => "data-validation",
+    ImportCsv => "import-csv",
+    ExportCsv => "export-csv",
+    Transition => "transition",
+    Animation => "animation",
+    LaserPointer => "laser-pointer",
+    Watermark => "watermark",
+    LockPdf => "lock-pdf",
+    ThemeDark => "theme-dark",
+    ThemeWarm => "theme-warm",
+    Shortcuts => "shortcuts",
 }
 
 impl UiIcon {

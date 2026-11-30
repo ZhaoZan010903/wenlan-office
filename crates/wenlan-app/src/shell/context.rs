@@ -1,7 +1,9 @@
 use super::*;
+mod office;
 use commands::Scope;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use std::collections::VecDeque;
+use wenlan_app::office::ContextTarget;
 use wenlan_app::pdf_view::Zoom;
 use wenlan_app::ui::floating_scroll;
 use wenlan_doc::{markdown::InsertBlock as Block, text::LineCommand};
@@ -11,6 +13,9 @@ pub(super) enum Target {
     Tab(TabId),
     File(PathBuf, bool),
     Editor(TabId),
+    Office(TabId, ContextTarget),
+    PdfThumb(TabId),
+    Workspace,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Group {
@@ -21,12 +26,17 @@ pub(super) enum Group {
     Lines,
     Pages,
     Zoom,
+    Table,
+    Review,
+    Sort,
+    GridStructure,
 }
 #[derive(Clone, Debug)]
 pub(super) enum Event {
     Open(Target),
     FilePress(PathBuf, bool),
     Branch(Option<Group>),
+    Hover(usize, Option<Group>),
     Run(Box<Msg>),
     CloseTabs(TabId, bool),
     CopyPath(PathBuf),
@@ -46,10 +56,13 @@ pub(super) struct Menu {
     pub(super) branch: Option<Group>,
     cursor: usize,
     in_branch: bool,
+    parent_cursor: usize,
 }
 #[derive(Default)]
 pub(super) struct Interactions {
     pub menu: Option<Menu>,
+    pub selection_anchor: Option<(TabId, Point)>,
+    pub sheet_clipboard: Option<(String, String)>,
     pub selected: Option<(PathBuf, bool)>,
     pub close_queue: VecDeque<TabId>,
     pub discard_after: Option<TabId>,
@@ -99,6 +112,12 @@ impl Shell {
             Body::Writing(w) if w.is_markdown() => Scope::Markdown,
             Body::Writing(_) => Scope::Text,
             Body::Pdf(_) => Scope::Pdf,
+            Body::Office(p) if p.editable() => match p.format() {
+                FileFormat::Docx => Scope::Word,
+                FileFormat::Pptx => Scope::Slides,
+                FileFormat::Xlsx | FileFormat::Xlsm => Scope::Sheet,
+                _ => Scope::Preview,
+            },
             _ => Scope::Preview,
         }
     }
@@ -133,6 +152,7 @@ impl Shell {
                     branch: None,
                     cursor: 0,
                     in_branch: false,
+                    parent_cursor: 0,
                 });
                 Ok(Task::none())
             }
@@ -144,15 +164,25 @@ impl Shell {
                     self.open_file(path, None)
                 }
             }
+            Event::Hover(index, group) => {
+                if let Some(m) = &mut self.interactions.menu {
+                    m.branch = group;
+                    m.cursor = index;
+                    m.parent_cursor = index;
+                    m.in_branch = false;
+                }
+                Ok(Task::none())
+            }
             Event::Branch(group) => {
                 if let Some(m) = &mut self.interactions.menu {
                     m.branch = group;
-                    m.in_branch = false;
-                    m.cursor = 0;
+                    m.in_branch = group.is_some();
+                    m.cursor = if m.in_branch { 0 } else { m.parent_cursor };
                 }
                 Ok(Task::none())
             }
             Event::Run(msg) => {
+                self.interactions.selection_anchor = None;
                 self.interactions.menu = None;
                 self.focus(self.writer_present())?;
                 self.dispatch(*msg)
@@ -304,11 +334,12 @@ impl Shell {
             return Ok(Task::none());
         };
         match key.as_ref() {
-            Key::Named(Named::Escape) => return self.dispatch(Msg::Cancel),
-            Key::Named(Named::ArrowLeft) => {
+            Key::Named(Named::Escape) if m.branch.is_none() => return self.dispatch(Msg::Cancel),
+            Key::Named(Named::ArrowLeft | Named::Escape) => {
                 m.branch = None;
                 m.in_branch = false;
-                m.cursor = 0;
+                m.cursor = m.parent_cursor;
+                return Ok(Task::none());
             }
             Key::Named(Named::ArrowUp) => m.cursor = (m.cursor + len - 1) % len,
             Key::Named(Named::ArrowDown) => m.cursor = (m.cursor + 1) % len,
@@ -321,6 +352,7 @@ impl Shell {
                 if let Some(item) = items.get(menu.cursor) {
                     if let Msg::Context(Event::Branch(Some(b))) = item.msg {
                         m.branch = Some(b);
+                        m.parent_cursor = m.cursor;
                         m.in_branch = true;
                         m.cursor = 0;
                     } else if key != &Key::Named(Named::ArrowRight) {
@@ -330,11 +362,28 @@ impl Shell {
             }
             _ => {}
         }
-        Ok(Task::none())
+        if !m.in_branch {
+            m.parent_cursor = m.cursor;
+            m.branch = None;
+        }
+        let scroll_id = if m.in_branch {
+            "context-children"
+        } else {
+            "context-root"
+        };
+        Ok(iced::widget::operation::snap_to(
+            scroll_id,
+            iced::widget::scrollable::RelativeOffset {
+                x: 0.,
+                y: m.cursor as f32 / len.saturating_sub(1).max(1) as f32,
+            },
+        ))
     }
     pub(super) fn context_items(&self, target: &Target, group: Option<Group>) -> Vec<Item> {
         let id = match target {
-            Target::Editor(id) | Target::Tab(id) => *id,
+            Target::Editor(id) | Target::Tab(id) | Target::Office(id, _) | Target::PdfThumb(id) => {
+                *id
+            }
             _ => self.active,
         };
         let cmd = |l, k, i, c| Item::new(l, k, i, Msg::Command(c));
@@ -344,8 +393,15 @@ impl Shell {
         use Item as I;
         use PdfMessage as P;
         use WritingMsg as W;
+        if matches!(target, Target::Office(..))
+            || matches!(target, Target::Editor(_))
+                && matches!(self.scope(), Scope::Word | Scope::Sheet | Scope::Slides)
+        {
+            return self.office_context_items(target, group, id);
+        }
         if let Some(group) = group {
             return match group {
+                Group::Review | Group::Table | Group::Sort | Group::GridStructure => vec![],
                 Group::CopyAs => vec![
                     w("纯文本", "", glyph::TEXT, W::CopyPlain),
                     w("Markdown", "", glyph::DOCUMENT, W::Copy),
@@ -449,6 +505,21 @@ impl Shell {
             };
         }
         match target {
+            Target::Office(..) => vec![],
+            Target::Workspace => vec![
+                I::new("新建文档", "Ctrl+N", glyph::INSERT, Msg::NewMenu),
+                cmd("打开文件", "Ctrl+O", glyph::OPEN, Command::Open),
+                cmd("搜索文件", "Ctrl+K", glyph::FIND, Command::Search),
+                cmd("刷新", "F5", glyph::HISTORY, Command::Refresh),
+                I::new("设置", "", glyph::STYLE, Msg::Act(Act::Nav(Nav::Settings))),
+                cmd("快捷键速查", "F1", glyph::NOTE, Command::Shortcuts),
+            ],
+            Target::PdfThumb(_) => vec![
+                p("前移一页", "", glyph::MOVE, P::Move(-1)),
+                p("后移一页", "", glyph::MOVE, P::Move(1)),
+                p("顺时针旋转", "Ctrl+Shift+R", glyph::ROTATE, P::Rotate(90)),
+                I::sub("页面操作", glyph::DOCUMENT, Group::Pages),
+            ],
             Target::Tab(id) => {
                 let mut items = vec![];
                 if *id != 0 {
@@ -562,6 +633,8 @@ impl Shell {
                 Scope::Pdf => vec![
                     p("复制选中文字", "Ctrl+C", glyph::COPY, P::CopySelection),
                     cmd("高亮", "Alt+H", glyph::HIGHLIGHT, Command::Highlight),
+                    p("下划线", "U", glyph::EDIT, P::Underline),
+                    p("删除线", "S", glyph::PARAGRAPH, P::Strikeout),
                     p("添加便签", "Alt+N", glyph::NOTE, P::NoteMode),
                     I::sub("页面操作", glyph::PASTE, Group::Pages),
                     I::sub("视图缩放", glyph::ZOOM, Group::Zoom),
@@ -610,7 +683,7 @@ impl Shell {
         use Command::*;
         let id = self.active;
         Ok(Some(match c {
-            Shortcuts => self.show_modal(Modal::Shortcuts)?,
+            Shortcuts => self.show_modal(Modal::Shortcuts(String::new()))?,
             NextTab(forward) => {
                 let n = self.tabs.len();
                 if n == 0 {
@@ -695,6 +768,8 @@ impl Shell {
             ClearFormat => self.write_msg(id, WritingMsg::ClearFormat)?,
             Bookmark => self.write_msg(id, WritingMsg::Bookmark)?,
             NextBookmark => self.write_msg(id, WritingMsg::NextBookmark(true))?,
+            PdfUnderline => self.pdf_msg(id, PdfMessage::Underline)?,
+            PdfStrike => self.pdf_msg(id, PdfMessage::Strikeout)?,
             Highlight => self.pdf_msg(
                 id,
                 PdfMessage::AddHighlight(self.ui.model.color(T::HighlightYellow)),
@@ -705,10 +780,11 @@ impl Shell {
             _ => return Ok(None),
         }))
     }
-    fn quick_bar(&self, target: &Target) -> Option<iced::Element<'_, Msg>> {
+    fn quick_bar(&self, target: &Target, compact: bool) -> Option<iced::Element<'_, Msg>> {
         use iced::widget::{Row, button, container, row};
-        let Target::Editor(id) = *target else {
-            return None;
+        let id = match *target {
+            Target::Editor(id) | Target::Office(id, ContextTarget::Word(_)) => id,
+            _ => return None,
         };
         let run = |msg| Msg::Context(Event::Run(Box::new(msg)));
         let action = |label, tip, chord, msg: Msg| {
@@ -723,19 +799,21 @@ impl Shell {
         let mut bar = Row::new().spacing(1).align_y(iced::Alignment::Center);
         match self.scope() {
             Scope::Markdown => {
-                bar = bar.push(
-                    self.smart_tip(
-                        self.ui
-                            .action(
-                                "段落 ▾",
-                                Msg::Context(Event::Branch(Some(Group::Paragraph))),
-                                wenlan_app::ui::Button::Plain,
-                            )
-                            .padding([3, 4]),
-                        "段落样式",
-                        "",
-                    ),
-                );
+                if !compact {
+                    bar = bar.push(
+                        self.smart_tip(
+                            self.ui
+                                .action(
+                                    "段落 ▾",
+                                    Msg::Context(Event::Branch(Some(Group::Paragraph))),
+                                    wenlan_app::ui::Button::Plain,
+                                )
+                                .padding([3, 4]),
+                            "段落样式",
+                            "",
+                        ),
+                    );
+                }
                 for (name, tip, chord, mark) in [
                     ("B", "加粗", "Ctrl+B", "**"),
                     ("I", "斜体", "Ctrl+I", "*"),
@@ -743,6 +821,9 @@ impl Shell {
                     ("S", "删除线", "", "~~"),
                     ("</>", "行内代码", "", "`"),
                 ] {
+                    if compact && matches!(mark, "~~" | "`") {
+                        continue;
+                    }
                     bar = bar.push(action(
                         name,
                         tip,
@@ -755,6 +836,9 @@ impl Shell {
                     ("链接", '\u{e71b}', WritingMsg::Link),
                     ("引用", '\u{e9b0}', WritingMsg::InsertBlock(Block::Quote)),
                 ] {
+                    if compact && label != "高亮" {
+                        continue;
+                    }
                     let glyph = self
                         .ui
                         .label(icon.to_string(), 13., T::Text)
@@ -771,6 +855,29 @@ impl Shell {
                     );
                 }
             }
+            Scope::Word => {
+                use wenlan_app::office::{Message as O, OfficeColor, WordCmd as C, WordEvent as E};
+                for (label, tip, chord, cmd) in [
+                    ("B", "加粗", "Ctrl+B", C::Bold),
+                    ("I", "斜体", "Ctrl+I", C::Italic),
+                    ("U", "下划线", "Ctrl+U", C::Underline),
+                    ("高亮", "文本高亮", "", C::Highlight(OfficeColor::Yellow)),
+                    ("批注", "添加批注", "", C::Comment(None)),
+                ] {
+                    bar = bar.push(action(
+                        label,
+                        tip,
+                        chord,
+                        Msg::Office(id, O::Word(E::Cmd(cmd))),
+                    ));
+                }
+                bar = bar.push(action(
+                    "复制",
+                    "复制",
+                    "Ctrl+C",
+                    Msg::Command(Command::Copy),
+                ));
+            }
             Scope::Pdf => {
                 for (role, label) in [
                     (T::HighlightYellow, "黄色高亮"),
@@ -778,6 +885,9 @@ impl Shell {
                     (T::HighlightBlue, "蓝色高亮"),
                     (T::HighlightPink, "粉色高亮"),
                 ] {
+                    if compact && role != T::HighlightYellow {
+                        continue;
+                    }
                     let mark = self.ui.model.color(role);
                     bar = bar.push(
                         self.smart_tip(
@@ -794,13 +904,13 @@ impl Shell {
                     .push(action(
                         "U",
                         "下划线",
-                        "",
+                        "U",
                         Msg::Pdf(id, PdfMessage::Underline),
                     ))
                     .push(action(
                         "S",
                         "删除线",
-                        "",
+                        "S",
                         Msg::Pdf(id, PdfMessage::Strikeout),
                     ))
                     .push(action(
@@ -812,15 +922,67 @@ impl Shell {
             }
             _ => return None,
         }
+        if compact && self.scope() == Scope::Markdown {
+            bar = bar.push(action(
+                "脚注",
+                "插入脚注",
+                "",
+                Msg::Writing(id, WritingMsg::Footnote),
+            ));
+        }
+        if matches!(self.scope(), Scope::Pdf | Scope::Markdown) {
+            bar = bar.push(action(
+                "复制",
+                "复制",
+                "Ctrl+C",
+                Msg::Command(Command::Copy),
+            ));
+        }
         let style = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         Some(container(row![bar].padding(3)).style(move |_| style).into())
+    }
+    pub(super) fn selection_bar(&self) -> Option<Element<'_, Msg>> {
+        let (id, anchor) = self.interactions.selection_anchor?;
+        if id != self.active
+            || self.modal.is_some()
+            || self.editor_menu.is_some()
+            || self.menu
+            || self.dragging
+            || !self.window_focus
+        {
+            return None;
+        }
+        let selected = match &self.tab().body {
+            Body::Writing(w) => w.is_markdown() && w.has_selection() && !w.panel_open(),
+            Body::Office(p) => p.has_word_selection(),
+            Body::Pdf(p) => p.has_selection(),
+            _ => false,
+        };
+        if !selected {
+            return None;
+        }
+        let width = 220.;
+        let x = anchor.x.clamp(4., (self.width - width - 4.).max(4.));
+        let y = if anchor.y >= 52. {
+            anchor.y - 46.
+        } else {
+            anchor.y + 14.
+        };
+        let y = y.clamp(3., (self.height - 40.).max(3.));
+        Some(
+            iced::widget::pin(iced::widget::opaque(
+                self.quick_bar(&Target::Editor(id), true)?,
+            ))
+            .position(Point::new(x, y))
+            .into(),
+        )
     }
     pub(super) fn context_layer<'a>(&'a self, menu: &Menu) -> iced::Element<'a, Msg> {
         use iced::{
             Fill,
             widget::{self, Column, Space, button, container, mouse_area, pin, row},
         };
-        let width = 230.;
+        let width = (self.width - 8.).clamp(1., 230.);
         let root = self.context_items(&menu.target, None);
         let branch_row = menu
             .branch
@@ -833,7 +995,8 @@ impl Shell {
         let children = menu
             .branch
             .map(|b| self.context_items(&menu.target, Some(b)));
-        let quick = self.quick_bar(&menu.target);
+        let quick = self.quick_bar(&menu.target, false);
+        let has_quick = quick.is_some();
         let markdown = matches!(menu.target, Target::Editor(_)) && self.scope() == Scope::Markdown;
         let height = (root.len() as f32 * 31.
             + 12.
@@ -843,9 +1006,8 @@ impl Shell {
         let child_height = children
             .as_ref()
             .map_or(0., |v| (v.len() as f32 * 31. + 12.).min(self.height - 12.));
-        let right = menu.anchor.x + width * 2. + 4. <= self.width;
-        let child_left = !right && menu.anchor.x >= width;
         let x = menu.anchor.x.clamp(4., (self.width - width - 4.).max(4.));
+        let child_left = x + width * 2. + 4. > self.width && x >= width + 4.;
         let y = menu.anchor.y.clamp(4., (self.height - height - 4.).max(4.));
         let style = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         let list = |items: Vec<Item>, child: bool| {
@@ -897,14 +1059,28 @@ impl Shell {
                 if child {
                     col = col.push(item);
                 } else {
-                    col = col.push(mouse_area(item).on_enter(Msg::Context(Event::Branch(branch))));
+                    col =
+                        col.push(mouse_area(item).on_enter(Msg::Context(Event::Hover(i, branch))));
                 }
             }
-            container(floating_scroll(col).height(iced::Length::Shrink))
-                .padding(4)
-                .width(width)
-                .max_height(self.height - 12.)
-                .style(move |_| style)
+            container(
+                floating_scroll(col)
+                    .id(if child {
+                        "context-children"
+                    } else {
+                        "context-root"
+                    })
+                    .height(iced::Length::Shrink),
+            )
+            .padding(4)
+            .width(width)
+            .max_height(if child {
+                child_height
+            } else {
+                (height - if has_quick { 44. } else { 0. } - if markdown { 34. } else { 0. })
+                    .max(32.)
+            })
+            .style(move |_| style)
         };
         let mut root_content = Column::new().spacing(3);
         if let Some(bar) = quick {
@@ -956,13 +1132,7 @@ impl Shell {
                 (x + width).min(self.width - width - 4.)
             }
             .max(4.);
-            let offset = if markdown {
-                72.
-            } else if matches!(&menu.target, Target::Editor(_)) && self.scope() == Scope::Pdf {
-                38.
-            } else {
-                0.
-            };
+            let offset = if has_quick { 44. } else { 0. } + if markdown { 34. } else { 0. };
             let sy = (y + offset + branch_row as f32 * 31.)
                 .min(self.height - child_height - 4.)
                 .max(4.);
@@ -1029,7 +1199,7 @@ impl Shell {
                 ("继续编辑", Msg::Cancel),
             ],
             Modal::PdfPassword { .. } => vec![("解锁", Msg::Confirm), ("取消", Msg::Cancel)],
-            Modal::Info { .. } | Modal::Shortcuts => vec![("关闭", Msg::Cancel)],
+            Modal::Info { .. } | Modal::Shortcuts(_) => vec![("关闭", Msg::Cancel)],
             _ => vec![("确定", Msg::Confirm), ("取消", Msg::Cancel)],
         }
     }
@@ -1061,7 +1231,10 @@ impl Shell {
             }
             input = matches!(
                 m,
-                Modal::Form { .. } | Modal::Search { .. } | Modal::PdfPassword { .. }
+                Modal::Form { .. }
+                    | Modal::Search { .. }
+                    | Modal::PdfPassword { .. }
+                    | Modal::Shortcuts(_)
             );
             let mut list = Vec::new();
             if let Modal::Encoding { choices, .. } = m {
@@ -1097,7 +1270,12 @@ impl Shell {
         } else {
             return Ok(None);
         };
-        let len = actions.len() + usize::from(input);
+        let inputs = match &self.modal {
+            Some(Modal::Editor(form)) => form.fields.len(),
+            _ => usize::from(input),
+        };
+        let input = inputs > 0;
+        let len = actions.len() + inputs;
         if len == 0 {
             return Ok(Some(Task::none()));
         }
@@ -1116,17 +1294,17 @@ impl Shell {
                     |i| (i + if backward { len - 1 } else { 1 }) % len,
                 );
                 self.interactions.modal_index = Some(next);
-                return Ok(Some(iced::widget::operation::focus(
-                    if input && next == 0 {
-                        "wenlan-modal-input"
-                    } else {
-                        "wenlan-overlay-navigation"
-                    },
-                )));
+                return Ok(Some(iced::widget::operation::focus(if next < inputs {
+                    editor_dialog::FIELD_IDS[next]
+                } else {
+                    "wenlan-overlay-navigation"
+                })));
             }
-            Key::Named(Named::Enter | Named::Space) if !input || pos.is_some_and(|i| i > 0) => {
+            Key::Named(Named::Enter | Named::Space)
+                if !input || pos.is_some_and(|i| i >= inputs) =>
+            {
                 if let Some(action) = actions
-                    .get(pos.unwrap_or(0).saturating_sub(usize::from(input)))
+                    .get(pos.unwrap_or(0).saturating_sub(inputs))
                     .cloned()
                 {
                     return Ok(Some(self.dispatch(action)?));

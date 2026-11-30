@@ -15,10 +15,13 @@ pub struct CaptionState {
     pub hovered: Option<CaptionButton>,
     pub pressed: Option<CaptionButton>,
     pub maximized: bool,
+    pub fullscreen: bool,
     pub settings_serial: u32,
 }
 #[cfg(windows)]
-pub use windows::{attach_caption, caption_state, computer_drives};
+pub use windows::{
+    attach_caption, caption_state, computer_drives, set_caption_dark, set_caption_fullscreen,
+};
 #[cfg(windows)]
 pub use windows::{clipboard_markdown, copy_markdown_html};
 #[cfg(not(windows))]

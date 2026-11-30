@@ -151,8 +151,12 @@ impl Book {
                 .padding([1, 6]),
             ui.action("✓", send(SheetEvent::Commit), Button::Plain)
                 .padding([1, 6]),
-            ui.action("ƒx", send(SheetEvent::Edit(false)), Button::Plain)
-                .padding([1, 6]),
+            ui.action(
+                "ƒx",
+                send(SheetEvent::Cmd(SheetCmd::Functions)),
+                Button::Plain
+            )
+            .padding([1, 6]),
             container(formula)
                 .width(Fill)
                 .height(26)
@@ -171,25 +175,28 @@ impl Book {
                 && let Some(b) = self.focus_bounds(&self.axes(size))
             {
                 layers = layers.push(
-                    widget::pin(container(e.view(ui)).width(b.width).height(b.height))
+                    widget::pin(container(e.field(ui, true)).width(b.width).height(b.height))
                         .position(b.position()),
                 );
             }
             layers.into()
         });
         let mut tabs = Row::new().align_y(iced::Alignment::Center).spacing(3);
-        for (i, s) in self.data.sheets.iter().enumerate() {
+        for (i, s) in self.data.book.sheets.iter().enumerate() {
             tabs = tabs.push(
-                ui.action(
-                    &s.name,
-                    send(SheetEvent::Tab(i)),
-                    if i == self.active {
-                        Button::Active
-                    } else {
-                        Button::Plain
-                    },
+                widget::mouse_area(
+                    ui.action(
+                        &s.name,
+                        send(SheetEvent::Tab(i)),
+                        if i == self.active {
+                            Button::Active
+                        } else {
+                            Button::Plain
+                        },
+                    )
+                    .padding([3, 12]),
                 )
-                .padding([3, 12]),
+                .on_right_press(Message::Context(ContextTarget::SheetTab(i))),
             );
         }
         if !self.restricted {
@@ -224,6 +231,40 @@ impl Book {
                 .push(ui.action("确定", send(SheetEvent::Rename), Button::Outline));
         }
         let mut all = Column::new();
+        if self.functions {
+            let catalog = wenlan_calc::formula::SUPPORTED_FUNCTIONS;
+            all = all.push(
+                row![
+                    ui.label(
+                        format!("函数库 · {} 个函数", catalog.len()),
+                        13.,
+                        T::ImportantText
+                    ),
+                    widget::pick_list(catalog, None::<&str>, |name| Message::Sheet(
+                        SheetEvent::Function(name)
+                    ))
+                    .placeholder("选择函数")
+                    .text_size(13)
+                ]
+                .align_y(iced::Alignment::Center)
+                .spacing(8)
+                .padding([4, 8]),
+            );
+        }
+        let choices = self.validation_choices();
+        if !choices.is_empty() {
+            all = all.push(
+                row![
+                    ui.label("有效值", 12., T::SecondaryText),
+                    iced::widget::pick_list(choices, None::<String>, |s| Message::Sheet(
+                        SheetEvent::ValidationValue(s)
+                    ))
+                    .placeholder("选择列表值")
+                    .text_size(12)
+                ]
+                .spacing(5),
+            );
+        }
         if self.restricted {
             all = all.push(
                 row![
@@ -248,8 +289,12 @@ impl Book {
         {
             all = all.push(scrollable(ui.label(code.as_str(), 13., T::ImportantText)).height(130));
         }
+        let mut workspace = row![grid].height(Fill);
+        if self.inspecting {
+            workspace = workspace.push(self.inspection(ui));
+        }
         all.push(bar)
-            .push(grid)
+            .push(workspace)
             .push(
                 row![
                     widget::scrollable(tabs)
@@ -322,6 +367,12 @@ impl Program<Message> for Grid<'_> {
         let p = cur.position_in(b);
         let ax = self.book.axes(b.size());
         let m = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                return Some(
+                    Action::publish(Message::Context(ContextTarget::Grid(ax.hit(p?)?)))
+                        .and_capture(),
+                );
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let p = p?;
                 if let Some((c, a)) = ax.edge(p) {
@@ -404,7 +455,15 @@ impl Program<Message> for Grid<'_> {
         let mut frame = Frame::new(renderer, b.size());
         let axes = book.axes(b.size());
         let area = book.area();
-        frame.fill_rectangle(Point::ORIGIN, b.size(), ui.color(T::Paper));
+        let mut rules = self
+            .book
+            .data
+            .book
+            .conditional_rules(self.book.active)
+            .iter()
+            .collect::<Vec<_>>();
+        rules.sort_by_key(|r| r.priority);
+        frame.fill_rectangle(Point::ORIGIN, b.size(), UiTheme::document_color(T::Paper));
         let frame_size = b.size();
         let put = |f: &mut Frame,
                    content: String,
@@ -468,14 +527,18 @@ impl Program<Message> for Grid<'_> {
                         .sum();
                 }
                 let cell = s.cells.get(&pos);
-                let xf = cell.and_then(|c| book.data.styles.get(c.style));
+                let xf = cell.and_then(|c| book.data.book.styles.get(c.style));
+                let overlay = book.effective_colors(pos, &rules);
                 let content_color = |rgb: [u8; 3]| iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
                 let bg = if area.contains(r.rank, c.rank)
                     && (area.top != area.bottom || area.left != area.right)
                 {
-                    Some(ui.color(T::Selected))
+                    Some(UiTheme::document_color(T::Selected))
                 } else {
-                    xf.and_then(|x| x.style.fill).map(content_color)
+                    overlay
+                        .fill
+                        .or_else(|| xf.and_then(|x| x.style.fill))
+                        .map(content_color)
                 };
                 if let Some(color) = bg {
                     frame.fill_rectangle(rect.position(), rect.size(), color);
@@ -504,10 +567,11 @@ impl Program<Message> for Grid<'_> {
                         value,
                         rect,
                         14. * f32::from(book.zoom) / 100.,
-                        style
+                        overlay
                             .color
+                            .or(style.color)
                             .map(content_color)
-                            .unwrap_or(ui.color(T::ImportantText)),
+                            .unwrap_or(UiTheme::document_color(T::ImportantText)),
                         iced::Font {
                             weight: if style.bold == Some(true) {
                                 iced::font::Weight::Bold
@@ -517,6 +581,17 @@ impl Program<Message> for Grid<'_> {
                             ..iced::Font::with_name("Microsoft YaHei UI")
                         },
                         align,
+                    );
+                }
+                if let Some(rule) = book.validation(pos) {
+                    put(
+                        &mut frame,
+                        if rule.kind == "list" { "▾" } else { "◆" }.into(),
+                        rect,
+                        10.,
+                        UiTheme::document_color(T::FileExcel),
+                        iced::Font::default(),
+                        iced::alignment::Horizontal::Right,
                     );
                 }
                 if pos == book.focus {

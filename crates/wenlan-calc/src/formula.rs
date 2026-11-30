@@ -5,6 +5,7 @@ mod projection;
 pub use projection::FormulaProjection;
 mod structure;
 mod syntax;
+mod wave3_functions;
 use crate::{GridRead, Rect, axis::AxisIndex};
 use eval::{Area, Fault, Runtime};
 use std::{
@@ -16,6 +17,7 @@ use std::{
 };
 pub use structure::{AxisKind, RemovedSheet, StructureUndo};
 use syntax::{End, Formula, Reference, column_name};
+pub use wave3_functions::SUPPORTED_FUNCTIONS;
 use wenlan_model::{
     ModelError, Validate,
     id::SheetId,
@@ -323,6 +325,10 @@ impl FormulaBook {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub(crate) fn is_formula_cell(&self, sheet: SheetId, r: u32, c: u32) -> bool {
+        self.key(sheet, r, c)
+            .is_some_and(|k| matches!(self.entries.get(&k), Some(Entry::Formula(_))))
     }
     fn advance(&mut self) {
         self.revision += 1;

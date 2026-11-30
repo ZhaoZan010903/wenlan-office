@@ -9,8 +9,8 @@ mod tests;
 mod viewport;
 use crate::ui::UiTheme;
 use crate::ui::text_input;
-pub use document::PdfSnapshot;
 use document::{Change, History, Mark, Original, invalid};
+pub use document::{CopyTool, PdfSnapshot};
 use iced::{Element, Task};
 use jobs::{RenderJob, Scene, SearchResult};
 use layout::Layout;
@@ -32,7 +32,10 @@ use wenlan_pdf::{
 };
 #[derive(Clone, Debug)]
 pub enum PdfEffect {
+    EditTool(bool),
+    ToolCopy(CopyTool),
     ContextMenu,
+    ThumbnailMenu,
     SaveCopy,
     WriteOriginal,
     PickMerge,
@@ -74,12 +77,14 @@ pub enum PdfMessage {
     OutlineOffset(usize),
     Rotate(i32),
     Move(i32),
+    Reorder(usize, usize),
     Delete,
     ConfirmDelete(bool),
     Range(String),
     Extract,
     Merge,
     ContextPage(usize),
+    ContextThumbnail(usize),
     Underline,
     Strikeout,
     InsertBlank,
@@ -93,6 +98,9 @@ pub enum PdfMessage {
     WriteOriginal,
     SaveCopy,
     RequestOriginal,
+    Watermark,
+    EncryptedCopy,
+    ApplyTool(CopyTool),
     CancelCopy,
     ConfirmCopy,
     PageNumber(String),
@@ -155,6 +163,13 @@ impl PdfView {
             P::Zoom(zoom) => self.zoom == *zoom,
             _ => false,
         }
+    }
+    pub fn has_selection(&self) -> bool {
+        self.drag.is_none()
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|(_, h)| !h.bytes.is_empty())
     }
     pub fn history_available(&self, redo: bool) -> bool {
         self.history.available(redo)
@@ -501,7 +516,9 @@ impl PdfView {
         Ok(())
     }
     fn request_copy(&mut self, e: PdfEffect) -> Option<PdfEffect> {
-        if self.signed() && (self.dirty() || matches!(e, PdfEffect::Extract(_))) {
+        if self.signed()
+            && (self.dirty() || matches!(e, PdfEffect::Extract(_) | PdfEffect::ToolCopy(_)))
+        {
             self.copy_confirm = Some(e);
             None
         } else {
@@ -714,6 +731,11 @@ impl PdfView {
                 self.history.change(Change::Rotate(self.page, d))?;
                 task = self.changed("已旋转页面")?
             }
+            Reorder(from, to) if from < self.page_count() && to < self.page_count() => {
+                self.page = from;
+                return self.handle(PdfMessage::Move(to as i32 - from as i32));
+            }
+            Reorder(_, _) => {}
             Move(d) => {
                 let to = self
                     .page
@@ -747,6 +769,12 @@ impl PdfView {
                 fx = self.request_copy(PdfEffect::Extract(pages))
             }
             Merge => fx = Some(PdfEffect::PickMerge),
+            ContextThumbnail(i) if i < self.page_count() => {
+                self.selection = None;
+                task = self.jump_to(i, None);
+                fx = Some(PdfEffect::ThumbnailMenu);
+            }
+            ContextThumbnail(_) => {}
             ContextPage(i) => {
                 if i < self.page_count() {
                     self.page = i;
@@ -836,6 +864,8 @@ impl PdfView {
                 }
                 fx = Some(PdfEffect::WriteOriginal)
             }
+            Watermark | EncryptedCopy => fx = Some(PdfEffect::EditTool(matches!(m, EncryptedCopy))),
+            ApplyTool(tool) => fx = self.request_copy(PdfEffect::ToolCopy(tool)),
             SaveCopy => fx = self.request_copy(PdfEffect::SaveCopy),
             ConfirmCopy => fx = self.copy_confirm.take(),
             CancelCopy => {

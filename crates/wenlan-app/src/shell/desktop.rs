@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 mod session;
 mod transition;
 mod widgets;
-pub(crate) use session::{Preference, Preferences, Session};
+pub(crate) use session::{AppTheme, Preference, Preferences, Session};
 
 use wenlan_app::ui::motion::{DURATION, Tween, ease};
 const SPLITTER_HOVER: Duration = Duration::from_millis(140);
@@ -72,6 +72,7 @@ pub(crate) struct Desktop {
     drag: Option<(Pane, f32, f32)>,
     tip: Option<(&'static str, Instant)>,
     tip_warm: Option<Instant>,
+    native_hover: Option<(platform::CaptionButton, Instant)>,
     tip_immediate: bool,
     tab_strip: bool,
     tab_offset: f32,
@@ -80,6 +81,7 @@ pub(crate) struct Desktop {
     added: Option<(TabId, Instant)>,
     pub closed: Option<(usize, f32, Instant)>,
     pub dropped: bool,
+    pub pending_images: Option<(TabId, Vec<PathBuf>)>,
     pub hwnd: Option<isize>,
     pub position: Option<[f32; 2]>,
     pub normal_size: Option<[f32; 2]>,
@@ -118,6 +120,7 @@ impl Desktop {
             drag: None,
             tip: None,
             tip_warm: None,
+            native_hover: None,
             tip_immediate: false,
             tab_strip: false,
             tab_offset: 0.,
@@ -126,6 +129,7 @@ impl Desktop {
             added: None,
             closed: None,
             dropped: false,
+            pending_images: None,
             hwnd: None,
             position: None,
             normal_size: None,
@@ -316,6 +320,13 @@ impl Shell {
         let tab_count = self.tabs.len();
         let d = &mut self.desktop;
         d.now = now;
+        let hovered = platform::caption_state().hovered;
+        if d.native_hover.map(|(role, _)| role) != hovered {
+            d.native_hover = hovered.map(|role| (role, now));
+            if hovered.is_some() {
+                d.animate_for(TIP_DELAY.as_millis() as u64 + 50);
+            }
+        }
         if !motion {
             d.added = None;
             d.closed = None;
@@ -369,7 +380,7 @@ impl Shell {
         ((width - 365.).max(120.) / n.max(1) as f32).clamp(83., 175.)
     }
     pub(super) fn tab_strip_width(&self) -> f32 {
-        (self.width - 340.).max(56.)
+        (self.width - 416.).max(56.)
     }
     pub(super) fn reveal_tab(&self, index: usize) -> Task<Msg> {
         use iced::widget::operation::{self, AbsoluteOffset};
@@ -443,11 +454,19 @@ impl Shell {
         } else {
             let apply_theme = matches!(change, Preference::MarkdownTheme(_));
             self.desktop.prefs = Preferences::change(&self.profile, |s| match change {
+                Preference::Theme(v) => s.app_theme = v,
                 Preference::SmoothMotion(v) => s.smooth_motion = v,
                 Preference::RememberSession(v) => s.remember_session = v,
                 Preference::MarkdownTheme(v) => s.markdown_theme = v,
                 Preference::BackupBeforeSave(_) => {}
             })?;
+            let software = self.ui.software;
+            self.ui = UiTheme::new(self.desktop.prefs.app_theme.model());
+            self.ui.software = software;
+            #[cfg(windows)]
+            if let Some(hwnd) = self.desktop.hwnd {
+                platform::set_caption_dark(hwnd, self.desktop.prefs.app_theme == AppTheme::Dark);
+            }
             if apply_theme {
                 let theme = self.desktop.prefs.manuscript_theme();
                 for tab in &mut self.tabs {
@@ -486,6 +505,61 @@ impl Shell {
     }
     pub(super) fn drop_file(&mut self, path: PathBuf) -> Result<Task<Msg>> {
         let path = std::path::absolute(&path).unwrap_or(path);
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            if matches!(
+                self.tab().origin,
+                Origin::Untitled {
+                    format: FileFormat::Md,
+                    ..
+                }
+            ) {
+                let id = self.active;
+                if let Some((tab, images)) = &mut self.desktop.pending_images
+                    && *tab == id
+                {
+                    images.push(path);
+                    return Ok(Task::none());
+                }
+                if self.on_selection.is_some() {
+                    return Ok(Task::none());
+                }
+                self.desktop.pending_images = Some((id, vec![path]));
+                if self.tab().working {
+                    return Ok(Task::none());
+                }
+                return self.pick_first_save(id, false);
+            }
+            if let Some(w) = self.writer().filter(|w| w.is_markdown()) {
+                w.insert_picture(&path)?;
+                self.reframe()?;
+                return Ok(self.debounce());
+            }
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg")
+                && let Body::Office(p) = &self.tab().body
+                && p.editable()
+                && matches!(p.format(), FileFormat::Pptx | FileFormat::Docx)
+            {
+                let ppt = p.format() == FileFormat::Pptx;
+                let mut bytes = Vec::new();
+                self.db()?
+                    .import_source(&path)?
+                    .take((32 << 20) + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() <= 32 << 20, "图片超过 32 MiB");
+                use wenlan_app::office::{Message as O, SlideCmd, SlideEvent, WordCmd, WordEvent};
+                let msg = if ppt {
+                    O::Slide(SlideEvent::Cmd(SlideCmd::Picture(Arc::new(bytes))))
+                } else {
+                    O::Word(WordEvent::Cmd(WordCmd::PictureData(Arc::new(bytes))))
+                };
+                return self.office_action(self.active, msg);
+            }
+        }
         self.desktop.restore_active = Some(path.clone());
         if self.desktop.restore_current.as_ref() != Some(&path)
             && !self.desktop.restore.contains(&path)

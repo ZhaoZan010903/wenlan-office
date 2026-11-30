@@ -7,7 +7,7 @@ mod timing;
 mod xml;
 use crate::opc::{Limits, Package, Parts, invalid};
 use crate::preserve::wire::decoded;
-pub use author::{DeckBuilder, Image, LayoutKind, SlideDraft};
+pub use author::{DeckBuilder, Image, LayoutKind, SlideDraft, WIDE};
 use sha2::{Digest, Sha256};
 use shape::*;
 pub use shape::{Geometry, Layer, ObjectKind, Paragraph, Run, Shape, TextStyle};
@@ -16,7 +16,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
 };
-pub use theme::{SlideTable, SlideTableCell};
+pub use theme::{SlideTable, SlideTableCell, ThemePalette};
 pub use timing::{Effect, EffectKind, MotionSegment, Transition, TransitionKind, Trigger};
 use wenlan_model::id::{FileId, SlideId, SlideObjectId};
 use xml::*;

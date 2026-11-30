@@ -8,9 +8,11 @@ mod preflight;
 mod reader;
 pub mod text_layer;
 pub mod tiles;
+pub mod toolkit;
 
 pub use geometry::{PageGeometry, Quad};
 pub use reader::{Limits, PageId, PageInfo, PdfDocument};
+pub use toolkit::WatermarkOptions;
 pub use wenlan_model::drawing::{Point, Rect};
 
 use std::{

@@ -1,5 +1,7 @@
 //! Corporate Clean adapter shared by the workbench and editor widgets.
 mod icons;
+mod reorder;
+pub use reorder::reorderable;
 pub mod motion;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Vector,
@@ -90,6 +92,14 @@ impl UiTheme {
             native,
             software: false,
         }
+    }
+    /// The default paper and ink of imported Office/PDF content are independent of window chrome.
+    pub fn document_model() -> &'static Theme {
+        static PAPER: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+        PAPER.get_or_init(Theme::corporate_clean_light)
+    }
+    pub fn document_color(role: T) -> Color {
+        resolve(Self::document_model(), role)
     }
     pub fn iced(&self) -> iced::Theme {
         self.native.clone()
@@ -232,13 +242,13 @@ pub fn floating_scroll<'a, M: 'a>(
                     is_horizontal_scrollbar_dragged,
                 ),
             };
-            let ink = theme.extended_palette().background.stronger.color;
+            let palette = &theme.extended_palette().background;
             let rail = |expanded, angle| {
                 let background = if expanded {
-                    ink.scale_alpha(0.76).into()
+                    palette.stronger.color.scale_alpha(0.76).into()
                 } else {
-                    let thin = ink.scale_alpha(0.44);
-                    let clear = ink.scale_alpha(0.);
+                    let thin = palette.strong.color.scale_alpha(0.90);
+                    let clear = palette.strong.color.scale_alpha(0.);
                     iced::gradient::Linear::new(angle)
                         .add_stop(0.28, clear)
                         .add_stop(0.36, thin)
@@ -247,7 +257,7 @@ pub fn floating_scroll<'a, M: 'a>(
                         .into()
                 };
                 scrollable::Rail {
-                    background: None,
+                    background: expanded.then(|| palette.neutral.color.scale_alpha(0.26).into()),
                     border: Border::default(),
                     scroller: scrollable::Scroller {
                         background,

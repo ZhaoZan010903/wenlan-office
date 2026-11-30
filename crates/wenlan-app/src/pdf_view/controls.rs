@@ -16,6 +16,16 @@ fn label_for(kind: PageTextKind) -> &'static str {
     }
 }
 impl PdfView {
+    pub fn copy_tools() -> [(crate::ui::UiIcon, &'static str, PdfMessage); 2] {
+        [
+            (crate::ui::UiIcon::Watermark, "水印", PdfMessage::Watermark),
+            (
+                crate::ui::UiIcon::LockPdf,
+                "加密另存为",
+                PdfMessage::EncryptedCopy,
+            ),
+        ]
+    }
     pub(super) fn controls<'a>(
         &'a self,
         ui: &'a UiTheme,
@@ -243,7 +253,7 @@ impl PdfView {
                     pages = pages.push(
                         iced::widget::mouse_area(container(thumb).height(122))
                             .on_press(M::Goto(i))
-                            .on_right_press(M::ContextPage(i))
+                            .on_right_press(M::ContextThumbnail(i))
                             .interaction(iced::mouse::Interaction::Pointer),
                     );
                 }
@@ -252,11 +262,16 @@ impl PdfView {
                         .height(self.page_count().saturating_sub(range.end) as f32 * 122.),
                 );
                 nav = nav.push(
-                    floating_scroll(pages)
-                        .id("wenlan-pdf-thumbnails")
-                        .on_scroll(|v| {
-                            M::ThumbnailViewport(v.absolute_offset().y, v.bounds().height)
-                        }),
+                    floating_scroll(crate::ui::reorderable(
+                        pages,
+                        std::iter::once(None)
+                            .chain(range.clone().map(Some))
+                            .chain(std::iter::once(None))
+                            .collect(),
+                        M::Reorder,
+                    ))
+                    .id("wenlan-pdf-thumbnails")
+                    .on_scroll(|v| M::ThumbnailViewport(v.absolute_offset().y, v.bounds().height)),
                 );
             }
             let bg = ui.panel(T::Sidebar, Some(T::Border), 0., false);

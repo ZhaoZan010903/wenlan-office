@@ -58,6 +58,13 @@ impl Shell {
                         Msg::Office(id, wenlan_app::office::Message::ExportPdf),
                     );
                 }
+                if matches!(&tab.body, Body::Office(p) if p.editable() && matches!(p.format(), FileFormat::Xlsx|FileFormat::Xlsm))
+                {
+                    use wenlan_app::office::Message as O;
+                    add("导入 CSV 为新工作表…", Msg::Office(id, O::ImportCsv));
+                    add("导出 CSV · UTF-8…", Msg::Office(id, O::ExportCsv(false)));
+                    add("导出 CSV · UTF-8 BOM…", Msg::Office(id, O::ExportCsv(true)));
+                }
                 add("打印…    Ctrl+P", cmd(Command::Print));
                 add("原件备份", Msg::Act(Act::Nav(Nav::Backups)));
 

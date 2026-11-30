@@ -43,18 +43,48 @@ impl Shell {
         .height(Fill)
         .into()
     }
+    pub(crate) fn native_caption_tip(&self) -> Option<Element<'_, Msg>> {
+        let (role, since) = self.desktop.native_hover?;
+        if self.desktop.now.saturating_duration_since(since) < TIP_DELAY
+            || platform::caption_state().pressed.is_some()
+        {
+            return None;
+        }
+        use platform::CaptionButton::*;
+        let (title, chord, buttons_from_right) = match role {
+            Minimize => ("最小化", "", 3.),
+            Maximize if platform::caption_state().maximized => ("还原窗口", "", 2.),
+            Maximize => ("最大化", "", 2.),
+            Close => ("关闭窗口", "Alt+F4", 1.),
+        };
+        let mut content = row![self.ui.label(title, 12., T::Text)]
+            .spacing(7)
+            .align_y(Alignment::Center);
+        if !chord.is_empty() {
+            content = content.push(self.ui.badge(chord, T::SurfaceMuted, T::SecondaryText));
+        }
+        let style = self.ui.panel(T::Popover, Some(T::Border), 8., true);
+        let width = if chord.is_empty() { 77. } else { 123. };
+        let x = (self.width - buttons_from_right * platform::CAPTION_BUTTON_WIDTH as f32)
+            .clamp(3., (self.width - width - 3.).max(3.));
+        Some(
+            widget::pin(container(content).padding(6).style(move |_| style))
+                .position(Point::new(x, platform::CAPTION_HEIGHT as f32 + 4.))
+                .into(),
+        )
+    }
     pub(crate) fn smart_tip<'a>(
         &'a self,
         contents: impl Into<Element<'a, Msg>>,
         action: &'static str,
         chord: &'static str,
     ) -> Element<'a, Msg> {
-        let text = if chord.is_empty() {
-            action.to_owned()
-        } else {
-            format!("{action}   {chord}")
-        };
-        let tip = self.ui.label(text, 12., T::Text);
+        let mut tip = row![self.ui.label(action, 12., T::Text)]
+            .align_y(Alignment::Center)
+            .spacing(7);
+        if !chord.is_empty() {
+            tip = tip.push(self.ui.badge(chord, T::SurfaceMuted, T::SecondaryText));
+        }
         let bg = self.ui.panel(T::Popover, Some(T::Border), 8., true);
         let contents = widget::mouse_area(contents.into())
             .on_enter(Msg::Desktop(Interaction::TipEnter(action)))

@@ -51,8 +51,8 @@ fn text_run(run: pptx::Run) -> TextRun {
         link: None,
     }
 }
-pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
-    let mut source = Presentation::open(reader, Default::default())?;
+pub(super) fn read(bytes: &[u8]) -> io::Result<Document> {
+    let mut source = Presentation::open(Cursor::new(bytes), Default::default())?;
     let mut sh = Shaper::new();
     let mut doc = Document::default();
     let (cx, cy) = source.page_size();
@@ -159,33 +159,17 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
         let mut list = display::slide(&mut sh, document_id(), &model, 0)?;
         for table in tables {
             use wenlan_model::drawing::{DrawItem, PaintedPath, Stroke};
-            let Some(g) = table.geometry else { continue };
-            let count = table.rows.len().max(1);
-            let n = table
-                .col_widths
-                .len()
-                .max(table.rows.iter().map(Vec::len).max().unwrap_or(1))
-                .max(1);
-            let sum = table.col_widths.iter().copied().sum::<i64>();
-            let widths = (0..n)
-                .map(|i| {
-                    if sum > 0 {
-                        pt(g.cx) * (*table.col_widths.get(i).unwrap_or(&0) as f64) / sum as f64
-                    } else {
-                        pt(g.cx) / n as f64
-                    }
-                })
-                .collect::<Vec<_>>();
+            let Some(layout) = super::slide_tables::TableLayout::new(&table) else {
+                continue;
+            };
             for (r, row) in table.rows.iter().enumerate() {
-                let mut x = pt(g.x);
                 for (c, cell) in row.iter().enumerate() {
-                    let width = widths.get(c).copied().unwrap_or_default();
-                    if !cell.h_merge && !cell.v_merge {
+                    if let Some(g) = layout.cell(r, c) {
                         let b = Rect {
-                            x,
-                            y: pt(g.y) + pt(g.cy) * r as f64 / count as f64,
-                            width: widths.iter().skip(c).take(cell.col_span.max(1)).sum(),
-                            height: pt(g.cy) * cell.row_span.max(1) as f64 / count as f64,
+                            x: pt(g.x),
+                            y: pt(g.y),
+                            width: pt(g.cx),
+                            height: pt(g.cy),
                         };
                         list.items.push(DrawItem {
                             anchor: None,
@@ -198,25 +182,36 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
                                 }),
                             }),
                         });
-                        display::shaped_text(
+                        let fallback = cell
+                            .fill
+                            .as_deref()
+                            .and_then(color)
+                            .or_else(|| native.background.as_deref().and_then(color))
+                            .map_or(Paint::Theme(T::Text), super::slide_tables::readable_ink);
+                        let runs: Vec<_> = cell
+                            .runs
+                            .iter()
+                            .cloned()
+                            .map(text_run)
+                            .map(|mut run| {
+                                run.foreground.get_or_insert(fallback);
+                                run
+                            })
+                            .collect();
+                        display::rich_text(
                             &mut list,
                             &mut sh,
-                            &cell.text,
-                            &wenlan_doc::shaping::TextStyle {
-                                size_pt: 13.,
-                                bold: cell.bold,
-                                ..Default::default()
-                            },
+                            &runs,
                             Rect {
                                 x: b.x + 3.,
                                 y: b.y + 2.,
                                 width: (b.width - 6.).max(1.),
                                 height: b.height,
                             },
+                            13.,
                             None,
                         )?;
                     }
-                    x += width;
                 }
             }
         }

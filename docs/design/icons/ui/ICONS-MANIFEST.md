@@ -1,4 +1,4 @@
-# 文澜 WenLan Office · UI 线框矢量图标清单（68 枚）
+# 文澜 WenLan Office · UI 线框矢量图标清单（127 枚）
 
 - 规范：`viewBox="0 0 24 24"` · `fill="none"` · `stroke="currentColor"` · `stroke-width="1.65"` · `stroke-linecap="round"` · `stroke-linejoin="round"`
 - 适配：`wenlan-app` `UiIcon` 枚举按同名自动内嵌（大按钮 `20px`，紧凑栈 `14px`），零 `<text>` 元素，GPU 与软件渲染完全一致。
@@ -113,3 +113,32 @@
 | 101 | `SlideShow` | `slide-show.svg` | 放映 · 从头放映 |
 | 102 | `SlideShowCurrent` | `slide-show-current.svg` | 放映 · 从当前页放映 |
 | 103 | `SpeakerNotes` | `speaker-notes.svg` | 演示 · 演讲者备注 |
+
+## Wave 3 新增办公协同与主题图标（24 枚，总计 127 枚）
+
+| # | `UiIcon` 枚举 | 文件名 | 语义用途 |
+| --- | --- | --- | --- |
+| 104 | `TrackChanges` | `track-changes.svg` | Word 审阅 · 修订追踪 |
+| 105 | `AcceptChange` | `accept-change.svg` | Word 审阅 · 接受修订 |
+| 106 | `RejectChange` | `reject-change.svg` | Word 审阅 · 拒绝修订 |
+| 107 | `CommentAdd` | `comment-add.svg` | Word 审阅 · 新建批注 |
+| 108 | `CommentDelete` | `comment-delete.svg` | Word 审阅 · 删除批注 |
+| 109 | `HeaderFooter` | `header-footer.svg` | Word 插入 · 页眉与页脚 |
+| 110 | `DeleteRow` | `delete-row.svg` | 表格 · 删除行 |
+| 111 | `InsertColumn` | `insert-column.svg` | 表格 · 插入列 |
+| 112 | `DeleteColumn` | `delete-column.svg` | 表格 · 删除列 |
+| 113 | `Replace` | `replace.svg` | 编辑 · 查找和替换 |
+| 114 | `ChartBar` | `chart-bar.svg` | Excel · 柱状/条形图表 |
+| 115 | `PivotTable` | `pivot-table.svg` | Excel · 数据透视表 |
+| 116 | `ConditionalFormat` | `conditional-format.svg` | Excel · 条件格式 |
+| 117 | `DataValidation` | `data-validation.svg` | Excel · 数据验证 |
+| 118 | `ImportCsv` | `import-csv.svg` | Excel · 导入 CSV |
+| 119 | `ExportCsv` | `export-csv.svg` | Excel · 导出 CSV |
+| 120 | `Transition` | `transition.svg` | PPT · 幻灯片切换 |
+| 121 | `Animation` | `animation.svg` | PPT · 动画效果 |
+| 122 | `LaserPointer` | `laser-pointer.svg` | PPT 放映 · 激光笔 |
+| 123 | `Watermark` | `watermark.svg` | PDF · 文本水印 |
+| 124 | `LockPdf` | `lock-pdf.svg` | PDF · 加密另存为 |
+| 125 | `ThemeDark` | `theme-dark.svg` | 主题 · 暗色模式 |
+| 126 | `ThemeWarm` | `theme-warm.svg` | 主题 · 宣纸暖光模式 |
+| 127 | `Shortcuts` | `shortcuts.svg` | 帮助 · 快捷键速查 |

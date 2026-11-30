@@ -161,7 +161,7 @@ pub fn table(rows: &[Vec<TableCell>]) -> io::Result<Element> {
     Ok(tbl)
 }
 impl Document {
-    fn related_root_mut(&mut self, kind: &str) -> io::Result<&mut Element> {
+    pub(super) fn related_root_mut(&mut self, kind: &str) -> io::Result<&mut Element> {
         let path = if let Some(r) = self
             .known_relationships
             .iter()

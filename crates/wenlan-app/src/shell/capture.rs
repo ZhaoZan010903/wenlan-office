@@ -12,6 +12,7 @@ use wenlan_doc::markdown::InsertBlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
+    Wave(Wave),
     Home,
     Files,
     Library,
@@ -37,7 +38,16 @@ enum Screen {
     Menu,
     Close,
 }
+#[path = "capture_wave3.rs"]
+mod wave3;
+use wave3::Wave;
 impl Screen {
+    fn base(self) -> Self {
+        match self {
+            Self::Wave(w) => w.base(),
+            s => s,
+        }
+    }
     const ALL: [Self; 4] = [Self::Home, Self::Markdown, Self::Txt, Self::Pdf];
     const STEP7: [Self; 10] = [
         Self::Home,
@@ -82,6 +92,7 @@ impl Screen {
     }
     fn name(self) -> &'static str {
         match self {
+            Self::Wave(w) => w.name(),
             Self::Home => "01-file-center",
             Self::Files => "05-files",
             Self::Library => "06-library",
@@ -110,6 +121,7 @@ impl Screen {
     }
     fn sample(self) -> Option<&'static str> {
         match self {
+            Self::Wave(w) => w.base().sample(),
             Self::Home | Self::Files | Self::Library | Self::Settings | Self::Backups => None,
             Self::Markdown
             | Self::Theme
@@ -138,9 +150,11 @@ pub(super) struct Capture {
     index: usize,
     started: Instant,
     fixtures_ms: u128,
+    theme_switch: Option<(Instant, f64)>,
     stage: Instant,
     waiting: bool,
     prepared: bool,
+    last_caption: Option<Vec<u8>>,
     hold_ms: u64,
     // Performance-only launches open the ordinary shell with the supplied path/profile.
     measure: bool,
@@ -182,6 +196,7 @@ impl Launch {
         let mut measure = false;
         let mut capturing = false;
         let mut step7 = false;
+        let mut wave3 = false;
         while let Some(arg) = args.next() {
             let word = arg.to_string_lossy();
             match word.as_ref() {
@@ -216,6 +231,13 @@ impl Launch {
                         dir = args.next().map(PathBuf::from);
                     }
                 }
+                "--capture-wave3" => {
+                    capturing = true;
+                    wave3 = true;
+                    dir = Some(PathBuf::from(
+                        args.next().context("--capture-wave3 需要目录")?,
+                    ));
+                }
                 "--measure-step6" => {
                     capturing = true;
                     measure = true;
@@ -249,7 +271,9 @@ impl Launch {
         let folder = folder.canonicalize()?;
         let sandbox = Arc::new(
             tempfile::Builder::new()
-                .prefix(if step7 {
+                .prefix(if wave3 {
+                    "wenlan-wave3-"
+                } else if step7 {
                     "wenlan-step7-"
                 } else {
                     "wenlan-step6-"
@@ -293,7 +317,9 @@ impl Launch {
                 sandbox.path().join("profile"),
                 screen.map_or_else(
                     || {
-                        if step7 {
+                        if wave3 {
+                            Wave::screens(software)
+                        } else if step7 {
                             Screen::STEP7.to_vec()
                         } else {
                             Screen::ALL.to_vec()
@@ -310,9 +336,11 @@ impl Launch {
             index: 0,
             started,
             fixtures_ms: 0,
+            theme_switch: None,
             stage: Instant::now(),
             waiting: false,
             prepared: false,
+            last_caption: None,
             hold_ms,
             measure,
             open: open.clone(),
@@ -336,7 +364,7 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
         xlsx::{Cell, Spreadsheet, Worksheet, Xf},
     };
     let mut bytes = vec![];
-    match kind {
+    match kind.base() {
         Screen::Excel => {
             let mut sheet = Worksheet::new(
                 wenlan_model::id::SheetId::from_u128(5)?,
@@ -385,6 +413,9 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
                 fill: Some([224, 239, 230]),
                 ..Default::default()
             }));
+            if matches!(kind, Screen::Wave(_)) {
+                wave3::budget(&mut workbook)?;
+            }
             workbook.write(&mut bytes)?;
         }
         Screen::Word | Screen::Legacy => {
@@ -422,6 +453,9 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
                 .context("缺少样例表格的首个单元格")?;
             first.push(Element::word("gridSpan").with_attr("w:val", "2"));
             doc.insert_block(table)?;
+            if matches!(kind, Screen::Wave(_)) {
+                wave3::review(&mut doc)?;
+            }
             doc.write_new(&mut bytes)?;
         }
         Screen::Slides | Screen::Show => {
@@ -432,6 +466,13 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
                 "产品研发  ·  用户研究  ·  交付进度",
                 "",
             );
+            if matches!(kind, Screen::Wave(_)) {
+                use wenlan_ooxml::pptx::{Geometry, WIDE};
+                cover.objects[0].geometry =
+                    Some(Geometry::fractions(WIDE, 0.07, 0.12, 0.86, 0.16)?);
+                cover.objects[1].geometry =
+                    Some(Geometry::fractions(WIDE, 0.07, 0.34, 0.86, 0.12)?);
+            }
             cover.notes = "先介绍本季交付目标，再进入预算与进度。".into();
             let [r, g, b] = COVER_BACKGROUND;
             cover.background = Some(format!("{r:02X}{g:02X}{b:02X}"));
@@ -445,6 +486,9 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
             let mut deck = DeckBuilder::default();
             deck.slides = vec![cover, next];
             deck.write(&mut bytes)?;
+            if matches!(kind, Screen::Wave(_)) {
+                bytes = wave3::design(&bytes)?;
+            }
         }
         Screen::Rtf => {
             bytes = concat!(
@@ -580,9 +624,20 @@ impl Shell {
                     local.save_as(&target, bytes.as_slice())?;
                 }
             }
-            for &kind in &cap.screens {
+            // Seed both renderers from the same documents so their Home scenes are comparable.
+            let wave_documents = [
+                Screen::Wave(Wave::Review),
+                Screen::Wave(Wave::Analysis),
+                Screen::Wave(Wave::Design),
+            ];
+            let fixtures = if cap.screens.iter().any(|s| matches!(s, Screen::Wave(_))) {
+                &wave_documents[..]
+            } else {
+                &cap.screens[..]
+            };
+            for &kind in fixtures {
                 if matches!(
-                    kind,
+                    kind.base(),
                     Screen::Excel
                         | Screen::Word
                         | Screen::Slides
@@ -691,7 +746,7 @@ impl Shell {
         let Some(win) = self.window else {
             return Ok(Self::capture_timer());
         };
-        let ready = match (&self.tab().body, screen) {
+        let ready = match (&self.tab().body, screen.base()) {
             (Body::Home, Screen::Files) => {
                 self.nav == Nav::Folder
                     && self.local.is_some()
@@ -760,6 +815,7 @@ impl Shell {
                 self.reframe()?;
             }
             let action = match screen {
+                Screen::Wave(w) => self.prepare_wave(w)?,
                 Screen::Excel => {
                     use wenlan_app::office::{Message as O, SheetEvent as S};
                     let _ = self.office_action(self.active, O::Sheet(S::Select((1, 3), false)))?;
@@ -836,10 +892,22 @@ impl Shell {
             if let Some(c) = &mut self.capture {
                 c.prepared = true;
             }
+            if matches!(
+                screen,
+                Screen::Wave(Wave::Dark | Wave::Warm | Wave::Software)
+            ) {
+                if let Some(c) = &mut self.capture {
+                    c.waiting = true;
+                }
+                return Ok(Task::batch([
+                    action,
+                    window::screenshot(win).map(|s| Msg::Shot(s, None)),
+                ]));
+            }
             return Ok(Task::batch([action, Self::capture_timer()]));
         }
         if !cap.measure
-            && (Instant::now() < self.desktop.until
+            && (self.desktop.now < self.desktop.until
                 || screen == Screen::Backups
                     && self
                         .backups
@@ -895,6 +963,51 @@ impl Shell {
                 return Ok(Self::capture_timer());
             }
         }
+        if let Screen::Wave(w) = c.screens[c.index]
+            && let Some(theme) = w.theme()
+        {
+            let bg = theme
+                .model()
+                .color(wenlan_model::drawing::ColorToken::AppShell);
+            if !shot
+                .rgba
+                .chunks_exact(4)
+                .step_by(29)
+                .any(|p| p[..3] == [bg.r, bg.g, bg.b])
+            {
+                anyhow::ensure!(
+                    c.stage.elapsed() < Duration::from_secs(15),
+                    "窗口尚未呈现目标主题"
+                );
+                c.waiting = false;
+                return Ok(Self::capture_timer());
+            }
+        }
+        // Screenshot readback can precede the final glyph upload when an editor tab opens.
+        // Compare two actual caption frames after the desktop entrance animation has settled.
+        if matches!(
+            c.screens[c.index],
+            Screen::Wave(
+                Wave::Review | Wave::Analysis | Wave::Design | Wave::Toolkit | Wave::Shortcuts
+            )
+        ) {
+            let rows = ((platform::CAPTION_HEIGHT as f32 * shot.scale_factor).ceil() as usize)
+                .min(shot.size.height as usize);
+            let caption = &shot.rgba[..rows * shot.size.width as usize * 4];
+            if c.last_caption.as_deref() != Some(caption) {
+                anyhow::ensure!(
+                    c.stage.elapsed() < Duration::from_secs(15),
+                    "窗口标题栏未稳定"
+                );
+                c.last_caption = Some(caption.to_vec());
+                c.waiting = false;
+                return Ok(Self::capture_timer());
+            }
+        }
+        let switch = c
+            .theme_switch
+            .take()
+            .map(|(t, dispatch)| (t.elapsed().as_secs_f64() * 1000., dispatch));
         c.trace("screenshot received");
         let observed = c.started.elapsed().as_millis();
         let stage_ms = c.stage.elapsed().as_millis();
@@ -923,7 +1036,7 @@ impl Shell {
         }
         let data = serde_json::json!({"screen":name,"pid":std::process::id(),"width":shot.size.width,"height":shot.size.height,"scale_factor":shot.scale_factor,
             "observed_frame_ms":observed,"fixture_setup_ms":c.fixtures_ms,"view_load_to_observed_frame_ms":stage_ms,"method":"iced window screenshot of rendered frame",
-            "working_set_sample_hold_ms":c.hold_ms,"capture_without_fixtures":c.measure});
+            "theme_switch_to_captured_frame_ms":switch.map(|s|s.0),"theme_dispatch_ms":switch.map(|s|s.1),"renderer":std::env::var("ICED_BACKEND").ok(),"working_set_sample_hold_ms":c.hold_ms,"capture_without_fixtures":c.measure});
         let mut mark = tempfile::NamedTempFile::new_in(&c.folder)?;
         serde_json::to_writer_pretty(&mut mark, &data)?;
         mark.persist(c.folder.join(format!("{name}.json")))?;
@@ -942,6 +1055,7 @@ impl Shell {
         c.stage = Instant::now();
         c.waiting = false;
         c.prepared = false;
+        c.last_caption = None;
         Ok(Task::batch([self.capture_open()?, Self::capture_timer()]))
     }
 }

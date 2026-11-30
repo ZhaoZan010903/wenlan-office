@@ -11,6 +11,22 @@ fn desk() -> PdfView {
     PdfView::open(Cursor::new(sample())).unwrap()
 }
 #[test]
+fn thumbnail_drag_and_context_address_the_hit_page_and_reorder_is_undoable() -> io::Result<()> {
+    let mut view = desk();
+    let _ = view.append(Cursor::new(sample()))?;
+    let last = view.page_count() - 1;
+    let (_, effect) = view.update(PdfMessage::ContextThumbnail(last));
+    assert!(matches!(effect, Some(PdfEffect::ThumbnailMenu)));
+    assert_eq!(view.visible_page(), last + 1);
+    let before = view.revision();
+    let _ = view.update(PdfMessage::Reorder(last, 0));
+    assert_eq!(view.visible_page(), 1);
+    assert_ne!(view.revision(), before);
+    let _ = view.update(PdfMessage::Undo);
+    assert_eq!(view.revision(), before);
+    Ok(())
+}
+#[test]
 fn ribbon_and_quick_history_follow_current_pdf_state() {
     use PdfMessage as M;
     let mut p = desk();

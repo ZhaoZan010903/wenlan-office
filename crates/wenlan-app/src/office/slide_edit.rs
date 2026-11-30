@@ -9,6 +9,9 @@ use iced::{
 };
 use std::{collections::VecDeque, time::Instant};
 use wenlan_ooxml::pptx::{Geometry, ObjectId, Presentation, Shape};
+#[path = "deck_edit.rs"]
+mod deck_edit;
+pub use deck_edit::{Animation, SLIDE_BACKGROUNDS, ShowEvent};
 #[derive(Clone, Debug)]
 pub enum SlideCmd {
     New,
@@ -18,8 +21,13 @@ pub enum SlideCmd {
     Delete,
     TextBox,
     Shape,
+    Table,
+    Palette(&'static wenlan_ooxml::pptx::ThemePalette),
     RemoveShape,
     Theme(&'static str),
+    Transition(bool, Option<u32>),
+    Animate(Option<Animation>),
+    Picture(Arc<Vec<u8>>),
     Notes,
     Show(bool),
     Stop,
@@ -30,14 +38,20 @@ pub enum SlideEvent {
     Cmd(SlideCmd),
     Select(Option<ObjectId>),
     Edit(ObjectId),
+    EditCell(ObjectId, usize, usize),
     Geometry(ObjectId, Geometry),
     EditNotes,
     Page(usize),
+    Reorder(usize, usize),
+    TimedAdvance(usize, Instant),
+    Playback(ShowEvent),
 }
 #[derive(Clone)]
 struct Meta {
     objects: Vec<Shape>,
+    tables: Vec<wenlan_ooxml::pptx::SlideTable>,
     notes: String,
+    after_ms: Option<u32>,
 }
 #[derive(Clone)]
 struct DeckState {
@@ -60,7 +74,13 @@ impl DeckState {
                 .collect();
             pages.push(Meta {
                 objects,
+                tables: p.slide_tables(info.id)?,
                 notes: p.notes(info.id)?,
+                after_ms: p
+                    .transition(info.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.after_ms),
             });
         }
         if pages.is_empty() {
@@ -78,7 +98,9 @@ pub struct Slides {
     pub selected: Option<ObjectId>,
     pub notes: bool,
     pub editing_notes: bool,
+    editing_cell: Option<(usize, usize)>,
     pub show: bool,
+    playback: deck_edit::Playback,
 }
 impl Slides {
     pub fn read(bytes: Arc<[u8]>) -> io::Result<Self> {
@@ -90,7 +112,9 @@ impl Slides {
             selected: None,
             notes: true,
             editing_notes: false,
+            editing_cell: None,
             show: false,
+            playback: Default::default(),
         })
     }
     fn meta(&self) -> &Meta {
@@ -115,6 +139,14 @@ impl Slides {
     pub fn value(&self) -> String {
         if self.editing_notes {
             self.meta().notes.clone()
+        } else if let Some((r, c)) = self.editing_cell {
+            self.meta()
+                .tables
+                .iter()
+                .find(|t| Some(t.object_id) == self.selected)
+                .and_then(|t| t.rows.get(r)?.get(c))
+                .map(|c| c.text.clone())
+                .unwrap_or_default()
         } else {
             self.selected_shape().map(Shape::text).unwrap_or_default()
         }
@@ -162,13 +194,18 @@ impl Slides {
             return Ok(false);
         }
         let notes = self.editing_notes;
+        let cell = self.editing_cell;
         let selected = self.selected;
         self.mutate(|p, i| {
             let slide = p.slides()[i].clone();
             if notes {
                 p.set_notes(slide.id, text)?;
             } else if let Some(id) = selected {
-                p.set_shape_text(&slide.part, id, text)?;
+                if let Some((r, c)) = cell {
+                    p.set_table_cell_text(&slide.part, id, r, c, text)?;
+                } else {
+                    p.set_shape_text(&slide.part, id, text)?;
+                }
             } else {
                 return Err(invalid("请选择一个文本框"));
             }
@@ -179,7 +216,27 @@ impl Slides {
     pub fn event(&mut self, event: SlideEvent) -> io::Result<bool> {
         let selected = self.selected;
         let count = self.data.pages.len();
+        let previous = self.page;
+        self.editing_cell = None;
         match event {
+            SlideEvent::EditCell(id, r, c) => {
+                self.meta()
+                    .tables
+                    .iter()
+                    .find(|t| t.object_id == id)
+                    .and_then(|t| t.rows.get(r)?.get(c))
+                    .filter(|v| !v.h_merge && !v.v_merge)
+                    .ok_or_else(|| invalid("请选择可编辑的表格单元格"))?;
+                self.selected = Some(id);
+                self.editing_notes = false;
+                self.editing_cell = Some((r, c));
+            }
+            SlideEvent::TimedAdvance(page, since) => {
+                if self.show && self.page == page && self.playback.entered == since {
+                    self.page = (self.page + 1).min(count - 1);
+                }
+            }
+            SlideEvent::Playback(e) => self.playback.update(e),
             SlideEvent::Page(i) => {
                 self.page = i.min(count - 1);
                 self.selected = None;
@@ -189,6 +246,9 @@ impl Slides {
                 self.editing_notes = false;
             }
             SlideEvent::Edit(id) => {
+                if self.meta().tables.iter().any(|t| t.object_id == id) {
+                    return self.event(SlideEvent::EditCell(id, 0, 0));
+                }
                 self.selected = Some(id);
                 self.editing_notes = false;
             }
@@ -198,6 +258,7 @@ impl Slides {
             }
             SlideEvent::Cmd(SlideCmd::Show(first)) => {
                 self.show = true;
+                self.playback = Default::default();
                 if first {
                     self.page = 0;
                 }
@@ -214,6 +275,19 @@ impl Slides {
                     let mut next = i;
                     let mut object = selected;
                     match other {
+                        SlideEvent::Reorder(from, to) => {
+                            let moved = p
+                                .slides()
+                                .get(from)
+                                .ok_or_else(|| invalid("幻灯片已移动"))?
+                                .id;
+                            if to >= count {
+                                return Err(invalid("目标幻灯片已移动"));
+                            }
+                            p.move_slide(moved, to)?;
+                            next = to;
+                            object = None;
+                        }
                         SlideEvent::Geometry(id, g) => {
                             p.set_geometry(&s.part, id, g)?;
                             object = Some(id);
@@ -243,6 +317,53 @@ impl Slides {
                                 (i + 1).min(count - 1)
                             };
                             p.move_slide(s.id, next)?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::Transition(fade, delay)) => {
+                            Self::set_transition(p, i, fade, delay)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::Animate(effect)) => {
+                            Self::set_animation(p, i, object, effect)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::Picture(bytes)) => {
+                            let (w, h) =
+                                image_reader(&bytes)?.into_dimensions().map_err(invalid)?;
+                            let mime = match ::image::guess_format(&bytes).map_err(invalid)? {
+                                ::image::ImageFormat::Png => "image/png",
+                                ::image::ImageFormat::Jpeg => "image/jpeg",
+                                _ => return Err(invalid("请选择 PNG 或 JPEG 图片")),
+                            };
+                            let (pw, ph) = p.page_size();
+                            let scale = (pw as f64 * 0.65 / f64::from(w.max(1)))
+                                .min(ph as f64 * 0.65 / f64::from(h.max(1)));
+                            let (cx, cy) =
+                                ((f64::from(w) * scale) as i64, (f64::from(h) * scale) as i64);
+                            let id = p.next_object_id(&s.part)?;
+                            p.add_picture(
+                                &s.part,
+                                id,
+                                "图片",
+                                Geometry {
+                                    x: (pw - cx) / 2,
+                                    y: (ph - cy) / 2,
+                                    cx,
+                                    cy,
+                                    ..Default::default()
+                                },
+                                mime,
+                                bytes.as_slice(),
+                            )?;
+                            object = Some(id);
+                        }
+                        SlideEvent::Cmd(SlideCmd::Palette(palette)) => {
+                            p.apply_theme_palette(s.id, palette)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::Table) => {
+                            let rows = [
+                                vec!["项目".into(), "负责人".into(), "状态".into()],
+                                vec![String::new(); 3],
+                                vec![String::new(); 3],
+                            ];
+                            object = Some(p.add_default_table(s.id, &rows)?);
                         }
                         SlideEvent::Cmd(SlideCmd::Theme(color)) => {
                             p.set_background(&s.part, color)?
@@ -274,6 +395,9 @@ impl Slides {
                 })?;
                 return Ok(true);
             }
+        }
+        if self.show && previous != self.page {
+            self.playback.entered = Instant::now();
         }
         Ok(false)
     }
@@ -316,10 +440,18 @@ impl Slides {
                     && let Some(entry) = &p.entry
                     && let Some(g) = self.selected_shape().and_then(|o| o.geometry)
                 {
-                    let b = self.rect(g, size);
+                    let cell = self.editing_cell.and_then(|(r, c)| {
+                        let table = self
+                            .meta()
+                            .tables
+                            .iter()
+                            .find(|t| Some(t.object_id) == self.selected)?;
+                        super::slide_tables::TableLayout::new(table)?.cell(r, c)
+                    });
+                    let b = self.rect(cell.unwrap_or(g), size);
                     layers = layers.push(
                         widget::pin(
-                            container(entry.view(ui))
+                            container(entry.field(ui, true))
                                 .width(b.width.max(40.))
                                 .height(b.height.max(28.))
                                 .style(move |_| ui.panel(T::Paper, Some(T::FilePpt), 0., false)),
@@ -331,16 +463,11 @@ impl Slides {
             container(layers)
                 .center(Fill)
                 .style(move |_| {
-                    ui.panel(
-                        if self.show {
-                            T::ImportantText
-                        } else {
-                            T::Canvas
-                        },
-                        None,
-                        0.,
-                        false,
-                    )
+                    let mut style = ui.panel(T::Canvas, None, 0., false);
+                    if self.show {
+                        style.background = Some(iced::Color::BLACK.into());
+                    }
+                    style
                 })
                 .into()
         })
@@ -348,7 +475,7 @@ impl Slides {
     }
     pub fn view<'a>(&'a self, p: &'a Preview, ui: &'a UiTheme) -> Element<'a, Message> {
         if self.show {
-            return self.stage(p, ui);
+            return self.slideshow(p, ui);
         }
         let mut film = Column::new().spacing(8);
         for i in 0..self.data.pages.len() {
@@ -358,20 +485,23 @@ impl Slides {
             }
             slide = slide.push(ui.label(format!("第 {} 张", i + 1), 12., T::SecondaryText));
             film = film.push(
-                widget::button(slide)
-                    .padding(4)
-                    .style(move |_, status| {
-                        let mut style = widget::button::Style::default();
-                        if i == self.page || matches!(status, widget::button::Status::Hovered) {
-                            style.background = Some(ui.color(T::Selected).into());
-                            style.border = iced::Border::default()
-                                .color(ui.color(T::FilePpt))
-                                .width(1.)
-                                .rounded(4.);
-                        }
-                        style
-                    })
-                    .on_press(Message::Slide(SlideEvent::Page(i))),
+                widget::mouse_area(
+                    widget::button(slide)
+                        .padding(4)
+                        .style(move |_, status| {
+                            let mut style = widget::button::Style::default();
+                            if i == self.page || matches!(status, widget::button::Status::Hovered) {
+                                style.background = Some(ui.color(T::Selected).into());
+                                style.border = iced::Border::default()
+                                    .color(ui.color(T::FilePpt))
+                                    .width(1.)
+                                    .rounded(4.);
+                            }
+                            style
+                        })
+                        .on_press(Message::Slide(SlideEvent::Page(i))),
+                )
+                .on_right_press(Message::Context(ContextTarget::SlideThumb(i))),
             );
         }
         use crate::ui::UiIcon as U;
@@ -406,6 +536,9 @@ impl Slides {
                 enabled.then_some(Message::Slide(SlideEvent::Cmd(cmd))),
             ));
         }
+        let film = crate::ui::reorderable(film, (0..total).map(Some).collect(), |a, b| {
+            Message::Slide(SlideEvent::Reorder(a, b))
+        });
         let strip = container(column![scrollable(film).height(Fill), tools].spacing(5))
             .width(153)
             .height(Fill)
@@ -554,6 +687,22 @@ impl Program<Message> for Stage<'_> {
         let pos = c.position_from(b.position());
         let deck = self.slides;
         let msg = match e {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let p = c.position_in(b)?;
+                let id = deck
+                    .meta()
+                    .objects
+                    .iter()
+                    .rev()
+                    .find(|o| {
+                        o.geometry
+                            .is_some_and(|g| deck.rect(g, b.size()).contains(p))
+                    })
+                    .map(|o| o.id);
+                return Some(
+                    Action::publish(Message::Context(ContextTarget::Shape(id))).and_capture(),
+                );
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let p = c.position_in(b)?;
                 let handle = deck.selected_shape().and_then(|sh| {
@@ -576,7 +725,22 @@ impl Program<Message> for Stage<'_> {
                         && s.last
                             .is_some_and(|(k, t)| k == id && t.elapsed().as_millis() < 420);
                     s.last = Some((id, Instant::now()));
-                    if double {
+                    let table = deck.meta().tables.iter().find(|t| t.object_id == id);
+                    let cell = table.filter(|_| h.is_none()).and_then(|t| {
+                        let layout = super::slide_tables::TableLayout::new(t)?;
+                        t.rows.iter().enumerate().find_map(|(r, row)| {
+                            (0..row.len())
+                                .find(|&c| {
+                                    layout
+                                        .cell(r, c)
+                                        .is_some_and(|g| deck.rect(g, b.size()).contains(p))
+                                })
+                                .map(|c| (r, c))
+                        })
+                    });
+                    if let Some((r, c)) = cell {
+                        SlideEvent::EditCell(id, r, c)
+                    } else if double {
                         SlideEvent::Edit(id)
                     } else {
                         s.drag = Some((id, g, h, p, p));

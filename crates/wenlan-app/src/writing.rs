@@ -526,6 +526,9 @@ impl Writing {
             Body::Text { anchor, head, .. } => (*anchor, *head),
         }
     }
+    pub fn has_selection(&self) -> bool {
+        !self.selected().is_empty()
+    }
     fn selected(&self) -> Range<usize> {
         let (a, b) = self.selection();
         a.min(b)..a.max(b)

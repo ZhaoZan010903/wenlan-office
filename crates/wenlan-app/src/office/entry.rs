@@ -20,6 +20,7 @@ pub struct Entry {
     pub editor: Editor,
     pub bounds: Rectangle,
     pub font: f32,
+    pub(super) selecting: bool,
     pub(super) word: Option<WordText>,
 }
 #[derive(Clone)]
@@ -78,6 +79,7 @@ impl Entry {
             editor,
             bounds: Rectangle::with_size(Size::new(170., 25.)),
             font: size,
+            selecting: false,
             word: None,
         }
     }
@@ -217,15 +219,23 @@ impl Entry {
         self.editor.click(&scene, p.x - dx, p.y - dy, extend);
     }
     pub fn view<'a>(&'a self, ui: &'a UiTheme) -> Element<'a, Message> {
-        canvas(Field { entry: self, ui })
-            .width(Fill)
-            .height(Fill)
-            .into()
+        self.field(ui, self.word.is_some())
+    }
+    pub(super) fn field<'a>(&'a self, ui: &'a UiTheme, document: bool) -> Element<'a, Message> {
+        canvas(Field {
+            entry: self,
+            ui,
+            document,
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 }
 struct Field<'a> {
     entry: &'a Entry,
     ui: &'a UiTheme,
+    document: bool,
 }
 #[derive(Default)]
 struct FieldState {
@@ -250,9 +260,10 @@ impl Field<'_> {
             b.width.ceil().clamp(1., 4096.) as u16,
             b.height.ceil().clamp(1., 4096.) as u16,
         );
+        let paper = UiTheme::document_model();
         if let Some(p) = state.painted.borrow().as_ref()
             && p.size == size
-            && p.theme == self.ui.model
+            && &p.theme == paper
             && p.font == self.entry.font
             && p.scene.text == scene.text
             && p.scene.styles == scene.styles
@@ -266,7 +277,7 @@ impl Field<'_> {
         let (dx, dy) = self.entry.inset();
         let frame = crate::render::Frame::viewport(
             scene,
-            self.ui.model.clone(),
+            paper.clone(),
             [dx, dy],
             1.,
             f32::from(size.0),
@@ -278,7 +289,7 @@ impl Field<'_> {
         *state.painted.borrow_mut() = Some(PaintedEntry {
             size,
             scene: scene.clone(),
-            theme: self.ui.model.clone(),
+            theme: paper.clone(),
             font: self.entry.font,
             image: image.clone(),
         });
@@ -305,12 +316,21 @@ impl canvas::Program<Message> for Field<'_> {
                 state.held = true;
                 Message::EntryPoint(p, false)
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.held => {
-                Message::EntryPoint(cursor.position_in(bounds)?, true)
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                if state.held || self.entry.selecting =>
+            {
+                let p = cursor.position_from(bounds.position())?;
+                Message::EntryPoint(
+                    Point::new(p.x.clamp(0., bounds.width), p.y.clamp(0., bounds.height)),
+                    true,
+                )
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Window(iced::window::Event::Unfocused)
+                if state.held || self.entry.selecting =>
+            {
                 state.held = false;
-                return None;
+                Message::EntryReleased
             }
             _ => return None,
         };
@@ -326,7 +346,14 @@ impl canvas::Program<Message> for Field<'_> {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(r, b.size());
         let scene = self.entry.scene();
-        frame.fill_rectangle(Point::ORIGIN, b.size(), self.ui.color(T::Paper));
+        let color = |role| {
+            if self.document {
+                UiTheme::document_color(role)
+            } else {
+                self.ui.color(role)
+            }
+        };
+        frame.fill_rectangle(Point::ORIGIN, b.size(), color(T::Paper));
         if self.entry.word.is_some()
             && let Some(image) = self.rich_image(state, &scene, b)
         {
@@ -341,7 +368,7 @@ impl canvas::Program<Message> for Field<'_> {
             frame.fill_rectangle(
                 Point::new(s.x + 4., s.y + 2.),
                 Size::new(s.width, s.height),
-                self.ui.color(T::Selected),
+                color(T::Selected),
             );
         }
         let mut acp = 0;
@@ -354,7 +381,7 @@ impl canvas::Program<Message> for Field<'_> {
                     content: g.to_owned(),
                     position: Point::new(box2.x + 4., box2.y + 2.),
                     size: self.entry.font.into(),
-                    color: self.ui.color(T::ImportantText),
+                    color: color(T::ImportantText),
                     ..Default::default()
                 });
             }
@@ -364,13 +391,13 @@ impl canvas::Program<Message> for Field<'_> {
             frame.fill_rectangle(
                 Point::new(s.x + 4., s.y + s.height),
                 Size::new(s.width, 1.),
-                self.ui.color(T::Primary),
+                color(T::Primary),
             );
         }
         frame.fill_rectangle(
             Point::new(scene.caret.x + 4., scene.caret.y + 2.),
             Size::new(1., scene.caret.height),
-            self.ui.color(T::ImportantText),
+            color(T::ImportantText),
         );
         vec![frame.into_geometry()]
     }

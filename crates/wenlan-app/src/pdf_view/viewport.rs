@@ -118,7 +118,11 @@ impl Program<M> for Paper<'_> {
                 Size::new(wh.width + 2., wh.height + 2.),
                 self.ui.color(T::Border),
             );
-            frame.fill_rectangle(Point::new(x, y), wh, self.ui.color(T::Paper));
+            frame.fill_rectangle(
+                Point::new(x, y),
+                wh,
+                crate::ui::UiTheme::document_color(T::Paper),
+            );
             let Some(sheet) = pdf.history.sheets.get(page) else {
                 continue;
             };

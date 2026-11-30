@@ -3,7 +3,7 @@ mod caption;
 mod clipboard;
 pub use clipboard::{clipboard_markdown, copy_markdown_html};
 mod placement;
-pub use caption::{attach_caption, caption_state};
+pub use caption::{attach_caption, caption_state, set_caption_dark, set_caption_fullscreen};
 pub use placement::{normal_placement, restore_placement};
 mod dialogs;
 mod host;
