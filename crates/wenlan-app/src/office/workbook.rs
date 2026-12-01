@@ -14,6 +14,9 @@ use wenlan_ooxml::{
     xlsx::{Cell, ColumnLayout, Filter as SheetFilter, FrozenPane, Spreadsheet, Worksheet, Xf},
 };
 mod clipboard;
+mod formatting;
+pub use formatting::Edges;
+use wenlan_calc::style::{StyleColor, Vertical};
 mod color_scale;
 mod grid;
 #[path = "sheet_edit.rs"]
@@ -30,6 +33,21 @@ pub enum Analysis {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetCmd {
+    Recalculate,
+    Italic,
+    Underline,
+    Strike,
+    Wrap,
+    Vertical(Vertical),
+    Indent(bool),
+    Font(&'static str),
+    Size(u16),
+    Grow(bool),
+    Number(NumberFormat),
+    Edges(Edges),
+    Swatch { fill: bool, color: StyleColor },
+    Painter,
+    Spotlight,
     Bold,
     Left,
     Center,
@@ -81,7 +99,35 @@ pub enum SheetEvent {
     ValidationValue(String),
     Function(&'static str),
 }
+#[derive(Clone)]
+enum History {
+    Cells {
+        sheet: usize,
+        old: Vec<(Pos, Option<Cell>, Option<Constant>)>,
+        txn: wenlan_calc::formula::CellDelta,
+    },
+    Layout {
+        sheet: usize,
+        state: Box<Worksheet>,
+        area: Option<Area>,
+    },
+    Axis(structure::AxisHistory),
+    Sheet(Box<SheetHistory>, usize),
+    Rename(usize, String),
+}
+#[derive(Clone)]
+enum SheetHistory {
+    Remove(usize),
+    Restore(
+        usize,
+        Worksheet,
+        wenlan_calc::formula::RemovedSheet,
+        Vec<(usize, wenlan_ooxml::objects::Chart)>,
+        Vec<(usize, wenlan_ooxml::objects::PivotTable)>,
+    ),
+}
 struct Data {
+    calc: Arc<wenlan_calc::formula::FormulaBook>,
     book: Spreadsheet,
     summaries: Vec<std::sync::OnceLock<Vec<wenlan_ooxml::xlsx::ChartSummary>>>,
     color_scales: BTreeMap<(SheetId, u32), color_scale::Scale>,
@@ -89,16 +135,12 @@ struct Data {
 }
 impl Clone for Data {
     fn clone(&self) -> Self {
-        // Snapshots hold editable projections. Saving always reopens the original OPC package.
-        let mut book = Spreadsheet::new(self.book.sheets[0].clone());
-        book.sheets.extend_from_slice(&self.book.sheets[1..]);
-        book.styles = self.book.styles.clone();
-        book.differential_styles = self.book.differential_styles.clone();
-        book.objects = self.book.objects.clone();
-        book.active = self.book.active;
         Self {
-            summaries: Vec::new(),
-            book,
+            calc: self.calc.clone(),
+            summaries: (0..self.book.sheets.len())
+                .map(|_| Default::default())
+                .collect(),
+            book: self.book.clone(),
             color_scales: self.color_scales.clone(),
             constants: self.constants.clone(),
         }
@@ -111,6 +153,9 @@ pub struct Book {
     analysis: Option<Analysis>,
     functions: bool,
     pub active: usize,
+    theme_slots: [[u8; 3]; 10],
+    spotlight: bool,
+    painter: Option<(usize, bool)>,
     anchor: Pos,
     pub focus: Pos,
     top: u32,
@@ -119,8 +164,8 @@ pub struct Book {
     pub inline: bool,
     rename: Option<String>,
     pub(super) zoom: u16,
-    past: VecDeque<(Arc<Data>, usize)>,
-    future: Vec<(Arc<Data>, usize)>,
+    past: VecDeque<Arc<History>>,
+    future: Vec<Arc<History>>,
     restricted: bool,
     vba: Option<Arc<String>>,
     show_vba: bool,
@@ -251,11 +296,13 @@ fn parsed(value: &str) -> Cell {
 impl Book {
     pub fn read(bytes: &[u8], macros: bool) -> io::Result<Self> {
         let mut pkg = Package::open(Cursor::new(bytes), Default::default())?;
+        let theme_slots = Spreadsheet::theme_slots(&mut pkg)?;
         let mut book = Spreadsheet::read(&mut pkg)?;
         if book.sheets.is_empty() {
             return Err(invalid("没有可打开的工作表"));
         }
-        super::sheets::calculate(&mut book)?;
+        let calc = book.formula_book()?;
+        super::sheets::update_formula_values(&mut book.sheets, &calc);
         let vba = if macros {
             Some(Arc::new(
                 match wenlan_ooxml::preserve::vba_project(&mut pkg) {
@@ -279,9 +326,19 @@ impl Book {
             None
         };
         let active = book.active.min(book.sheets.len() - 1);
-        let color_scales = color_scale::read(&mut pkg, &book.sheets)?;
+        let mut color_scales = book
+            .sheets
+            .iter()
+            .flat_map(|s| {
+                s.color_scales
+                    .iter()
+                    .map(move |(&priority, scale)| ((s.id, priority), scale.clone()))
+            })
+            .collect();
+        color_scale::refresh(&mut color_scales, &book.sheets);
         Ok(Self {
             data: Arc::new(Data {
+                calc: Arc::new(calc),
                 summaries: (0..book.sheets.len()).map(|_| Default::default()).collect(),
                 book,
                 color_scales,
@@ -290,6 +347,9 @@ impl Book {
             inspecting: false,
             analysis: None,
             functions: false,
+            theme_slots,
+            spotlight: false,
+            painter: None,
             active,
             anchor: (0, 0),
             focus: (0, 0),
@@ -305,6 +365,9 @@ impl Book {
             vba,
             show_vba: false,
         })
+    }
+    pub(super) fn print_document(&self) -> io::Result<super::Document> {
+        super::sheets::project(&self.data.book, &self.data.calc, self.data.book.date1904)
     }
     pub(super) fn restricted(&self) -> bool {
         self.restricted
@@ -332,52 +395,318 @@ impl Book {
             right: self.anchor.1.max(self.focus.1),
         }
     }
-    fn change(
-        &mut self,
-        calculate: bool,
-        f: impl FnOnce(&mut Data, usize) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let mut next = (*self.data).clone();
-        next.book.active = self.active;
-        f(&mut next, self.active)?;
-        next.book.active = next.book.active.min(next.book.sheets.len() - 1);
-        if calculate {
-            let calc = next.book.formula_book()?;
-            super::sheets::update_formula_values(&mut next.book.sheets, &calc);
-        }
-        color_scale::refresh(&mut next.color_scales, &next.book.sheets);
-        next.summaries
-            .resize_with(next.book.sheets.len(), Default::default);
-        self.past.push_back((self.data.clone(), self.active));
+    fn remember(&mut self, state: History) {
+        self.past.push_back(Arc::new(state));
         if self.past.len() > 40 {
             self.past.pop_front();
         }
         self.future.clear();
-        self.data = Arc::new(next);
-        self.active = self.active.min(self.data.book.sheets.len() - 1);
+    }
+    fn capture_layout(sheet: &mut Worksheet, area: Option<Area>) -> Box<Worksheet> {
+        let cells = std::mem::take(&mut sheet.cells);
+        let mut saved = Box::new(sheet.clone());
+        sheet.cells = cells;
+        if let Some(a) = area {
+            saved.cells.extend(
+                sheet
+                    .cells
+                    .range((a.top, a.left)..=(a.bottom, a.right))
+                    .filter(|(p, _)| a.contains(p.0, p.1))
+                    .map(|(&p, c)| (p, c.clone())),
+            );
+        }
+        saved
+    }
+    fn restore_layout(sheet: &mut Worksheet, mut saved: Box<Worksheet>, area: Option<Area>) {
+        let mut cells = std::mem::take(&mut sheet.cells);
+        if let Some(a) = area {
+            let selected = cells
+                .range((a.top, a.left)..=(a.bottom, a.right))
+                .filter(|(p, _)| a.contains(p.0, p.1))
+                .map(|(&p, _)| p)
+                .collect::<Vec<_>>();
+            for p in selected {
+                cells.remove(&p);
+            }
+        }
+        cells.append(&mut saved.cells);
+        saved.cells = cells;
+        *sheet = *saved;
+    }
+    fn change_layout(
+        &mut self,
+        area: Option<Area>,
+        f: impl FnOnce(&mut Data, usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let i = self.active;
+        let d = Arc::make_mut(&mut self.data);
+        let saved = Self::capture_layout(&mut d.book.sheets[i], area);
+        let styles = d.book.styles.len();
+        if let Err(e) = f(d, i) {
+            Self::restore_layout(&mut d.book.sheets[i], saved, area);
+            d.book.styles.truncate(styles);
+            return Err(e);
+        }
+        self.remember(History::Layout {
+            sheet: i,
+            state: saved,
+            area,
+        });
         Ok(true)
+    }
+    fn sync_structure(data: &mut Data) {
+        use wenlan_calc::GridRead;
+        let calc = Arc::make_mut(&mut data.calc);
+        calc.recalculate();
+        for (scope, name, expr) in &mut data.book.defined_names {
+            if let Some(text) = calc.defined_name_expression(*scope, name) {
+                *expr = text;
+            }
+        }
+        for sheet in &mut data.book.sheets {
+            for (&(r, c), v) in &mut sheet.cells {
+                if v.formula.is_some()
+                    && let Some(CellInput::Formula(f)) = calc.cell_input(sheet.id, r, c)
+                {
+                    v.formula = Some(f);
+                    v.value = calc.cell(sheet.id, r, c);
+                }
+            }
+        }
+        data.summaries = (0..data.book.sheets.len())
+            .map(|_| Default::default())
+            .collect();
+        color_scale::refresh(&mut data.color_scales, &data.book.sheets);
+    }
+    fn append_sheet(&mut self, sheet: Worksheet) -> io::Result<()> {
+        let d = Arc::make_mut(&mut self.data);
+        let index = d.book.sheets.len();
+        let single = Spreadsheet::new(sheet);
+        let mut model = single.model()?;
+        Arc::make_mut(&mut d.calc)
+            .append_sheet(model.sheets.remove(0))
+            .map_err(invalid)?;
+        d.book.sheets.extend(single.sheets);
+        Self::sync_structure(d);
+        self.remember(History::Sheet(
+            Box::new(SheetHistory::Remove(index)),
+            self.active,
+        ));
+        Ok(())
+    }
+    fn swap_sheet(d: &mut Data, action: SheetHistory) -> io::Result<SheetHistory> {
+        let calc = Arc::make_mut(&mut d.calc);
+        let inverse = match action {
+            SheetHistory::Remove(i) => {
+                let id = d
+                    .book
+                    .sheets
+                    .get(i)
+                    .ok_or_else(|| invalid("工作表不存在"))?
+                    .id;
+                // Validate OOXML reference constraints before detaching the engine sheet.
+                let charts = d
+                    .book
+                    .objects
+                    .charts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.sheet == id)
+                    .map(|(i, x)| (i, x.clone()))
+                    .collect::<Vec<_>>();
+                let pivots = d
+                    .book
+                    .objects
+                    .pivots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.sheet == id)
+                    .map(|(i, x)| (i, x.clone()))
+                    .collect::<Vec<_>>();
+                let removed = d.book.delete_sheet(i)?;
+                match calc.remove_sheet(id) {
+                    Ok(undo) => SheetHistory::Restore(i, removed, undo, charts, pivots),
+                    Err(e) => {
+                        d.book.sheets.insert(i, removed);
+                        for (j, c) in charts {
+                            d.book.objects.charts.insert(j, c)
+                        }
+                        for (j, p) in pivots {
+                            d.book.objects.pivots.insert(j, p)
+                        }
+                        return Err(invalid(e));
+                    }
+                }
+            }
+            SheetHistory::Restore(i, sheet, mut undo, charts, pivots) => {
+                calc.undo_remove_sheet(&mut undo).map_err(invalid)?;
+                d.book.sheets.insert(i, sheet);
+                for (j, c) in charts {
+                    d.book.objects.charts.insert(j, c)
+                }
+                for (j, p) in pivots {
+                    d.book.objects.pivots.insert(j, p)
+                }
+                SheetHistory::Remove(i)
+            }
+        };
+        Self::sync_structure(d);
+        Ok(inverse)
+    }
+    fn rename_sheet(d: &mut Data, i: usize, name: String) -> io::Result<String> {
+        Arc::make_mut(&mut d.calc)
+            .rename_sheet(d.book.sheets[i].id, &name)
+            .map_err(invalid)?;
+        let old = std::mem::replace(&mut d.book.sheets[i].name, name);
+        Self::sync_structure(d);
+        Ok(old)
     }
     pub fn undo(&mut self, redo: bool) -> bool {
         let state = if redo {
-            self.future
-                .pop()
-                .inspect(|_| self.past.push_back((self.data.clone(), self.active)))
+            self.future.pop()
         } else {
-            self.past
-                .pop_back()
-                .inspect(|_| self.future.push((self.data.clone(), self.active)))
+            self.past.pop_back()
         };
-        if let Some((s, active)) = state {
-            self.data = s;
-            self.active = active.min(self.data.book.sheets.len() - 1);
-            true
+        let Some(state) = state else { return false };
+        let inverse = match Arc::unwrap_or_clone(state) {
+            History::Layout { sheet, state, area } => {
+                let s = &mut Arc::make_mut(&mut self.data).book.sheets[sheet];
+                let old = Self::capture_layout(s, area);
+                Self::restore_layout(s, state, area);
+                self.active = sheet;
+                History::Layout {
+                    sheet,
+                    state: old,
+                    area,
+                }
+            }
+            History::Sheet(action, active) => {
+                let Ok(next) = Self::swap_sheet(Arc::make_mut(&mut self.data), *action) else {
+                    return false;
+                };
+                let previous = std::mem::replace(
+                    &mut self.active,
+                    active.min(self.data.book.sheets.len() - 1),
+                );
+                History::Sheet(Box::new(next), previous)
+            }
+            History::Rename(i, name) => {
+                let Ok(previous) = Self::rename_sheet(Arc::make_mut(&mut self.data), i, name)
+                else {
+                    return false;
+                };
+                History::Rename(i, previous)
+            }
+            History::Axis(mut edit) => {
+                if edit.swap(Arc::make_mut(&mut self.data), redo).is_err() {
+                    return false;
+                }
+                self.active = edit.sheet;
+                History::Axis(edit)
+            }
+            History::Cells { sheet, old, txn } => {
+                let Ok(reversed) = self.apply_cells(sheet, old, Some(txn)) else {
+                    return false;
+                };
+                self.active = sheet;
+                reversed
+            }
+        };
+        if redo {
+            self.past.push_back(Arc::new(inverse))
         } else {
-            false
+            self.future.push(Arc::new(inverse))
         }
+        true
+    }
+    fn apply_cells(
+        &mut self,
+        i: usize,
+        changes: Vec<(Pos, Option<Cell>, Option<Constant>)>,
+        txn: Option<wenlan_calc::formula::CellDelta>,
+    ) -> io::Result<History> {
+        use wenlan_calc::GridRead;
+        let d = Arc::make_mut(&mut self.data);
+        d.summaries
+            .resize_with(d.book.sheets.len(), Default::default);
+        let sheet = &mut d.book.sheets[i];
+        let id = sheet.id;
+        let edits = changes
+            .iter()
+            .map(|(p, c, _)| (p.0, p.1, c.as_ref().and_then(Cell::formula_input)))
+            .collect();
+        let calc = Arc::make_mut(&mut d.calc);
+        let txn = if let Some(mut delta) = txn {
+            calc.swap_cells(&mut delta).map_err(invalid)?;
+            delta
+        } else {
+            calc.edit_cells(id, edits).map_err(invalid)?
+        };
+        let mut inverse = Vec::with_capacity(changes.len());
+        let mut changed_values = BTreeMap::new();
+        for (pos, cell, constant) in changes {
+            let old = match cell {
+                Some(c) => sheet.cells.insert(pos, c),
+                None => sheet.cells.remove(&pos),
+            };
+            if !d.color_scales.is_empty() {
+                changed_values.insert((id, pos), old.as_ref().and_then(color_scale::numeric));
+            }
+            let prev = if self.restricted {
+                let key = (sheet.name.clone(), address(pos));
+                match constant {
+                    Some(c) => d.constants.insert(key, c),
+                    None => d.constants.remove(&key),
+                }
+            } else {
+                None
+            };
+            inverse.push((pos, old, prev));
+        }
+        let stats = calc.recalculate();
+        let mut touched = std::collections::BTreeSet::from([id]);
+        for (sheet, row, col) in stats.evaluated_cells {
+            if let Some(pos) = calc.address_of(sheet, row, col)
+                && let Some(s) = d.book.sheets.iter_mut().find(|s| s.id == sheet)
+                && let Some(c) = s.cells.get_mut(&pos)
+            {
+                if !d.color_scales.is_empty() {
+                    changed_values
+                        .entry((sheet, pos))
+                        .or_insert_with(|| color_scale::numeric(c));
+                }
+                c.value = calc.cell(sheet, pos.0, pos.1);
+                touched.insert(sheet);
+            }
+        }
+        for (i, s) in d.book.sheets.iter().enumerate() {
+            if touched.contains(&s.id) {
+                d.summaries[i].take();
+            }
+        }
+        if !changed_values.is_empty() {
+            color_scale::update(&mut d.color_scales, &d.book.sheets, changed_values);
+        }
+        Ok(History::Cells {
+            sheet: i,
+            old: inverse,
+            txn,
+        })
+    }
+    fn record_cells(
+        &mut self,
+        changes: Vec<(Pos, Option<Cell>, Option<Constant>)>,
+    ) -> io::Result<bool> {
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let delta = self.apply_cells(self.active, changes, None)?;
+        self.remember(delta);
+        Ok(true)
     }
     pub fn bytes(&self, original: &[u8]) -> io::Result<Arc<[u8]>> {
         let mut pkg = Package::open(Cursor::new(original), Default::default())?;
-        let mut model = Spreadsheet::read(&mut pkg)?;
+        let mut model = std::borrow::Cow::Borrowed(&self.data.book);
         let mut bytes = Vec::new();
         if self.restricted {
             let edits = self
@@ -392,10 +721,9 @@ impl Book {
                 .collect::<Vec<_>>();
             model.save_original(&mut pkg, &edits, &mut bytes)?;
         } else {
-            model.sheets = self.data.book.sheets.clone();
-            model.styles = self.data.book.styles.clone();
-            model.objects = self.data.book.objects.clone();
-            model.active = self.active;
+            if model.active != self.active {
+                model.to_mut().active = self.active;
+            }
             model.save(&mut pkg, &mut bytes)?;
         }
         Ok(bytes.into())
@@ -422,6 +750,22 @@ impl Book {
         }
     }
     pub fn value(&self) -> String {
+        if let Some(owner) = self
+            .data
+            .calc
+            .spill_owner(self.sheet().id, self.focus.0, self.focus.1)
+        {
+            return format!(
+                "{} · 溢出自 {}（只读）",
+                wenlan_calc::GridRead::cell(
+                    self.data.calc.as_ref(),
+                    self.sheet().id,
+                    self.focus.0,
+                    self.focus.1
+                ),
+                address(owner)
+            );
+        }
         raw(self.sheet().cells.get(&self.focus))
     }
     pub fn write(&mut self, text: &str) -> io::Result<bool> {
@@ -430,14 +774,19 @@ impl Book {
             return Ok(false);
         }
         let restricted = self.restricted;
-        self.change(true, |d, i| Self::set_cell(d, i, pos, text, restricted))
+        let (cell, constant) = Self::prepare_cell(self.sheet(), pos, text, restricted)?;
+        self.record_cells(vec![(pos, cell, constant)])
     }
-    fn set_cell(d: &mut Data, i: usize, pos: Pos, text: &str, restricted: bool) -> io::Result<()> {
-        let sheet = &mut d.book.sheets[i];
+    fn prepare_cell(
+        sheet: &Worksheet,
+        pos: Pos,
+        text: &str,
+        restricted: bool,
+    ) -> io::Result<(Option<Cell>, Option<Constant>)> {
         let old = sheet.cells.get(&pos);
         let mut cell = parsed(text);
         cell.style = old.map_or(0, |v| v.style);
-        if restricted {
+        let constant = if restricted {
             if cell.formula.is_some() || old.is_some_and(|c| c.formula.is_some()) {
                 return Err(invalid("宏工作簿的原包保护模式仅允许编辑常量单元格"));
             }
@@ -448,22 +797,28 @@ impl Book {
                 Scalar::Text(v) => Constant::Text(v.clone()),
                 _ => return Err(invalid("无法保存这个值")),
             };
-            d.constants
-                .insert((sheet.name.clone(), address(pos)), value);
-        }
-        if cell.value == Scalar::Blank && cell.formula.is_none() && cell.style == 0 {
-            sheet.cells.remove(&pos);
+            Some(value)
         } else {
-            sheet.cells.insert(pos, cell);
-        }
-        Ok(())
+            None
+        };
+        let empty = cell.value == Scalar::Blank && cell.formula.is_none() && cell.style == 0;
+        Ok(((!empty).then_some(cell), constant))
     }
     pub(super) fn active_command(&self, cmd: SheetCmd) -> bool {
         let s = self.sheet();
         let cell = s.cells.get(&self.focus);
-        let xf = cell.and_then(|c| self.data.book.styles.get(c.style));
+        let xf = self.data.book.styles.get(self.focus_style_index());
         let style = xf.map(|x| &x.style);
         match cmd {
+            SheetCmd::Painter => self.painter.is_some(),
+            SheetCmd::Spotlight => self.spotlight,
+            SheetCmd::Wrap => style.is_some_and(|s| s.wrap_text == Some(true)),
+            SheetCmd::Italic => style.is_some_and(|s| s.italic == Some(true)),
+            SheetCmd::Underline => style.is_some_and(|s| s.underline.is_some()),
+            SheetCmd::Strike => style.is_some_and(|s| s.strike == Some(true)),
+            SheetCmd::Vertical(v) => {
+                style.and_then(|s| s.vertical).unwrap_or(Vertical::Bottom) == v
+            }
             SheetCmd::FreezeRow => s.pane.as_ref().is_some_and(|p| p.rows > 0),
             SheetCmd::FreezeColumn => s.pane.as_ref().is_some_and(|p| p.columns > 0),
             SheetCmd::Filter => s.filter.is_some(),
@@ -583,34 +938,47 @@ impl Book {
         if rows.iter().copied().eq(first..=range.bottom) {
             return Ok(false);
         }
-        let original = self.data.clone();
-        let calc = original.book.formula_book()?;
-        self.change(true, |data, i| {
-            let target = &mut data.book.sheets[i];
-            for (to, from) in (first..=range.bottom).zip(rows) {
-                for col in range.left..=range.right {
-                    if let Some(mut value) =
-                        original.book.sheets[i].cells.get(&(from, col)).cloned()
-                    {
-                        if value.formula.is_some()
-                            && let Some(CellInput::Formula(formula)) = calc
-                                .copy_formula(target.id, (from, col), (to, col))
-                                .map_err(invalid)?
-                        {
-                            value.formula = Some(formula);
-                        }
-                        target.cells.insert((to, col), value);
-                    } else {
-                        target.cells.remove(&(to, col));
-                    }
+        let mut changes = Vec::new();
+        for (to, from) in (first..=range.bottom).zip(rows) {
+            for col in range.left..=range.right {
+                let mut value = sheet.cells.get(&(from, col)).cloned();
+                if let Some(v) = &mut value
+                    && v.formula.is_some()
+                    && let Some(CellInput::Formula(f)) = self
+                        .data
+                        .calc
+                        .copy_formula(sheet.id, (from, col), (to, col))
+                        .map_err(invalid)?
+                {
+                    v.formula = Some(f);
                 }
+                changes.push(((to, col), value, None));
             }
-            Ok(())
-        })
+        }
+        self.record_cells(changes)
     }
     fn command(&mut self, cmd: SheetCmd) -> io::Result<bool> {
         use SheetCmd::*;
         match cmd {
+            Spotlight => {
+                self.spotlight = !self.spotlight;
+                return Ok(false);
+            }
+            Painter if !self.restricted => {
+                self.painter = match self.painter {
+                    None => Some((self.focus_style_index(), false)),
+                    Some((style, false)) => Some((style, true)),
+                    Some((_, true)) => None,
+                };
+                return Ok(false);
+            }
+            Recalculate => {
+                let d = Arc::make_mut(&mut self.data);
+                let calc = Arc::make_mut(&mut d.calc);
+                calc.recalculate_volatile();
+                super::sheets::update_formula_values(&mut d.book.sheets, calc);
+                return Ok(true);
+            }
             Inspect => {
                 self.inspecting = !self.inspecting;
                 self.analysis = None;
@@ -645,7 +1013,7 @@ impl Book {
             Axis { column, insert } => return self.edit_axis(column, insert),
             ClearStyle => {
                 let area = self.area();
-                return self.change(false, |d, i| {
+                return self.change_layout(Some(area), |d, i| {
                     for (&(r, c), cell) in &mut d.book.sheets[i].cells {
                         if area.contains(r, c) {
                             cell.style = 0;
@@ -667,14 +1035,11 @@ impl Book {
                 }) {
                     n += 1;
                 }
-                self.change(false, |d, _| {
-                    d.book.sheets.push(Worksheet::new(
-                        SheetId::from_bytes(*uuid::Uuid::now_v7().as_bytes()).map_err(invalid)?,
-                        format!("工作表{n}"),
-                        format!("xl/worksheets/sheet{n}.xml"),
-                    ));
-                    Ok(())
-                })?;
+                self.append_sheet(Worksheet::new(
+                    SheetId::from_bytes(*uuid::Uuid::now_v7().as_bytes()).map_err(invalid)?,
+                    format!("工作表{n}"),
+                    format!("xl/worksheets/sheet{n}.xml"),
+                ))?;
                 self.active = self.data.book.sheets.len() - 1;
                 self.select((0, 0), false, true);
                 return Ok(true);
@@ -683,10 +1048,14 @@ impl Book {
                 if self.data.book.sheets.len() == 1 {
                     return Err(invalid("至少保留一个工作表"));
                 }
-                return self.change(true, |d, i| {
-                    d.book.delete_sheet(i)?;
-                    Ok(())
-                });
+                let inverse = Self::swap_sheet(
+                    Arc::make_mut(&mut self.data),
+                    SheetHistory::Remove(self.active),
+                )?;
+                let old = self.active;
+                self.active = self.active.min(self.data.book.sheets.len() - 1);
+                self.remember(History::Sheet(Box::new(inverse), old));
+                return Ok(true);
             }
             _ => {}
         }
@@ -726,143 +1095,204 @@ impl Book {
             };
             return self.write(&format!("={fun}({}:{})", address(first), address(last)));
         }
-        let bold = self.active_command(Bold);
+        let was_active = self.active_command(cmd);
         if cmd == Merge && count == 1 && !self.active_command(Merge) {
             return Ok(false);
         }
-        self.change(false, |d, i| {
-            let s = &mut d.book.sheets[i];
-            match cmd {
-                FreezeRow | FreezeColumn => {
-                    let pane = s.pane.get_or_insert_with(FrozenPane::default);
-                    if cmd == FreezeRow {
-                        pane.rows = u32::from(pane.rows == 0);
-                    } else {
-                        pane.columns = u32::from(pane.columns == 0);
-                    }
-                    pane.top_left = Some(address((pane.rows, pane.columns)));
-                    if pane.rows + pane.columns == 0 {
-                        s.pane = None;
-                    }
-                }
-                Merge => {
-                    if let Some(idx) = s.merges.iter().position(|m| m.contains(pos.0, pos.1)) {
-                        s.merges.remove(idx);
-                    } else if count > 1 {
-                        if s.merges.iter().any(|m| a.intersects(*m)) {
-                            return Err(invalid("选区与已有合并单元格交叠"));
+        self.change_layout(
+            (!matches!(cmd, FreezeRow | FreezeColumn | Filter)).then_some(a),
+            |d, i| {
+                let s = &mut d.book.sheets[i];
+                match cmd {
+                    FreezeRow | FreezeColumn => {
+                        let pane = s.pane.get_or_insert_with(FrozenPane::default);
+                        if cmd == FreezeRow {
+                            pane.rows = u32::from(pane.rows == 0);
+                        } else {
+                            pane.columns = u32::from(pane.columns == 0);
                         }
-                        s.merges.push(a);
+                        pane.top_left = Some(address((pane.rows, pane.columns)));
+                        if pane.rows + pane.columns == 0 {
+                            s.pane = None;
+                        }
                     }
-                }
-                Filter => {
-                    if s.filter.is_some() {
-                        s.filter = None;
-                    } else {
-                        let bottom = s.cells.keys().map(|c| c.0).max().unwrap_or(pos.0);
-                        let end = s.cells.keys().map(|c| c.1).max().unwrap_or(pos.1);
-                        let area = Area::new(0, 0, bottom, end).map_err(invalid)?;
-                        let value = s
-                            .cells
-                            .get(&pos)
-                            .map(|v| v.value.to_string())
-                            .unwrap_or_default();
-                        s.filter = Some(SheetFilter {
-                            area,
-                            values: BTreeMap::from([(pos.1, vec![value])]),
-                            blanks: BTreeSet::new(),
-                        });
-                    }
-                }
-                _ => {
-                    for row in a.top..=a.bottom {
-                        for col in a.left..=a.right {
-                            let cell = s
-                                .cells
-                                .entry((row, col))
-                                .or_insert_with(|| Cell::new(Scalar::Blank));
-                            let mut xf = d.book.styles.get(cell.style).cloned().unwrap_or_default();
-                            match cmd {
-                                Bold => xf.style.bold = Some(!bold),
-                                Left | Center | Right => {
-                                    xf.style.horizontal = Some(match cmd {
-                                        Center => Horizontal::Center,
-                                        Right => Horizontal::Right,
-                                        _ => Horizontal::Left,
-                                    })
-                                }
-                                FontColor(color) => xf.style.color = color.rgb(),
-                                Fill(color) => xf.style.fill = color.rgb(),
-                                Currency | Percent => {
-                                    xf.style.number = Some(if cmd == Currency {
-                                        NumberFormat::Currency
-                                    } else {
-                                        NumberFormat::Percent
+                    Merge => {
+                        if let Some(idx) = s.merges.iter().position(|m| m.contains(pos.0, pos.1)) {
+                            s.merges.remove(idx);
+                        } else if count > 1 {
+                            if s.merges.iter().any(|m| a.intersects(*m)) {
+                                return Err(invalid("选区与已有合并单元格交叠"));
+                            }
+                            s.merges.push(a);
+                            let pos = (a.top, a.left);
+                            let index = Self::style_index(s, pos);
+                            let mut xf = d.book.styles.get(index).cloned().unwrap_or_default();
+                            xf.style.horizontal = Some(Horizontal::Center);
+                            let style =
+                                d.book
+                                    .styles
+                                    .iter()
+                                    .position(|f| *f == xf)
+                                    .unwrap_or_else(|| {
+                                        d.book.styles.push(xf);
+                                        d.book.styles.len() - 1
                                     });
-                                    xf = Xf::new(xf.style);
-                                }
-                                MoreDecimal | LessDecimal => {
-                                    let (unit, digits) =
-                                        super::sheets::decimal_format(&xf, &cell.value)
-                                            .ok_or_else(|| {
-                                                invalid("请先选择数字、货币或百分比格式")
-                                            })?;
-                                    let n = if cmd == MoreDecimal {
-                                        (digits + 1).min(15)
-                                    } else {
-                                        digits.saturating_sub(1)
-                                    };
-                                    let mut code = if unit == NumberFormat::Currency {
-                                        "\"¥\"0"
-                                    } else {
-                                        "0"
+                            s.cells
+                                .entry(pos)
+                                .or_insert_with(|| Cell::new(Scalar::Blank))
+                                .style = style;
+                        }
+                    }
+                    Filter => {
+                        if s.filter.is_some() {
+                            s.filter = None;
+                        } else {
+                            let bottom = s.cells.keys().map(|c| c.0).max().unwrap_or(pos.0);
+                            let end = s.cells.keys().map(|c| c.1).max().unwrap_or(pos.1);
+                            let area = Area::new(0, 0, bottom, end).map_err(invalid)?;
+                            let value = s
+                                .cells
+                                .get(&pos)
+                                .map(|v| v.value.to_string())
+                                .unwrap_or_default();
+                            s.filter = Some(SheetFilter {
+                                area,
+                                values: BTreeMap::from([(pos.1, vec![value])]),
+                                blanks: BTreeSet::new(),
+                            });
+                        }
+                    }
+                    _ => {
+                        for row in a.top..=a.bottom {
+                            for col in a.left..=a.right {
+                                let previous = Self::style_index(s, (row, col));
+                                let cell = s
+                                    .cells
+                                    .entry((row, col))
+                                    .or_insert_with(|| Cell::new(Scalar::Blank));
+                                let mut xf =
+                                    d.book.styles.get(previous).cloned().unwrap_or_default();
+                                match cmd {
+                                    Bold => xf.style.bold = Some(!was_active),
+                                    Italic => xf.style.italic = Some(!was_active),
+                                    Strike => xf.style.strike = Some(!was_active),
+                                    Underline => {
+                                        xf.style.underline = (!was_active)
+                                            .then_some(wenlan_calc::style::Underline::Single)
                                     }
-                                    .to_owned();
-                                    if n > 0 {
-                                        code.push('.');
-                                        code.push_str(&"0".repeat(n));
+                                    Wrap => xf.style.wrap_text = Some(!was_active),
+                                    Vertical(v) => xf.style.vertical = Some(v),
+                                    Indent(add) => {
+                                        let old = xf.style.indent.unwrap_or(0);
+                                        xf.style.indent = Some(if add {
+                                            old.saturating_add(1).min(250)
+                                        } else {
+                                            old.saturating_sub(1)
+                                        });
                                     }
-                                    if unit == NumberFormat::Percent {
-                                        code.push('%');
+                                    Font(name) => xf.style.font = Some(name.into()),
+                                    Size(n) => xf.style.size = Some(f64::from(n.clamp(1, 409))),
+                                    Grow(up) => {
+                                        xf.style.size = Some(
+                                            (xf.style.size.unwrap_or(11.)
+                                                + if up { 1. } else { -1. })
+                                            .clamp(1., 409.),
+                                        )
                                     }
-                                    xf.num_fmt = match d
-                                        .book
-                                        .styles
-                                        .iter()
-                                        .find(|s| s.format_code.as_ref() == Some(&code))
-                                    {
-                                        Some(s) => s.num_fmt,
-                                        None => d
+                                    Edges(preset) => preset.apply(&mut xf.style, a, (row, col)),
+                                    Swatch { fill, color } => xf.set_swatch(fill, color),
+                                    Number(unit) => {
+                                        xf.style.number = Some(unit);
+                                        xf.num_fmt = Xf::new(xf.style.clone()).num_fmt;
+                                        xf.format_code = None;
+                                    }
+                                    Left | Center | Right => {
+                                        xf.style.horizontal = Some(match cmd {
+                                            Center => Horizontal::Center,
+                                            Right => Horizontal::Right,
+                                            _ => Horizontal::Left,
+                                        })
+                                    }
+                                    FontColor(color) => xf.set_swatch(
+                                        false,
+                                        color.rgb().map_or(StyleColor::Auto, StyleColor::Rgb),
+                                    ),
+                                    Fill(color) => xf.set_swatch(
+                                        true,
+                                        color.rgb().map_or(StyleColor::None, StyleColor::Rgb),
+                                    ),
+                                    Currency | Percent => {
+                                        xf.style.number = Some(if cmd == Currency {
+                                            NumberFormat::Currency
+                                        } else {
+                                            NumberFormat::Percent
+                                        });
+                                        xf.num_fmt = Xf::new(xf.style.clone()).num_fmt;
+                                        xf.format_code = None;
+                                    }
+                                    MoreDecimal | LessDecimal => {
+                                        let (unit, digits) =
+                                            super::sheets::decimal_format(&xf, &cell.value)
+                                                .ok_or_else(|| {
+                                                    invalid("请先选择数字、货币或百分比格式")
+                                                })?;
+                                        let n = if cmd == MoreDecimal {
+                                            (digits + 1).min(15)
+                                        } else {
+                                            digits.saturating_sub(1)
+                                        };
+                                        let mut code = if unit == NumberFormat::Currency {
+                                            "\"¥\"0"
+                                        } else if unit == NumberFormat::GroupedDecimal {
+                                            "#,##0"
+                                        } else {
+                                            "0"
+                                        }
+                                        .to_owned();
+                                        if n > 0 {
+                                            code.push('.');
+                                            code.push_str(&"0".repeat(n));
+                                        }
+                                        if unit == NumberFormat::Percent {
+                                            code.push('%');
+                                        }
+                                        xf.num_fmt = match d
                                             .book
                                             .styles
                                             .iter()
-                                            .map(|s| s.num_fmt)
-                                            .max()
-                                            .unwrap_or(0)
-                                            .max(163)
-                                            .checked_add(1)
-                                            .ok_or_else(|| invalid("数字格式已达上限"))?,
-                                    };
-                                    xf.format_code = Some(code);
-                                    xf.style.number = Some(unit);
+                                            .find(|s| s.format_code.as_ref() == Some(&code))
+                                        {
+                                            Some(s) => s.num_fmt,
+                                            None => d
+                                                .book
+                                                .styles
+                                                .iter()
+                                                .map(|s| s.num_fmt)
+                                                .max()
+                                                .unwrap_or(0)
+                                                .max(163)
+                                                .checked_add(1)
+                                                .ok_or_else(|| invalid("数字格式已达上限"))?,
+                                        };
+                                        xf.format_code = Some(code);
+                                        xf.style.number = Some(unit);
+                                    }
+                                    _ => return Err(invalid(format!("{name} 无法执行此操作"))),
                                 }
-                                _ => return Err(invalid(format!("{name} 无法执行此操作"))),
+                                cell.style =
+                                    d.book.styles.iter().position(|x| *x == xf).unwrap_or_else(
+                                        || {
+                                            d.book.styles.push(xf);
+                                            d.book.styles.len() - 1
+                                        },
+                                    );
                             }
-                            cell.style = d
-                                .book
-                                .styles
-                                .iter()
-                                .position(|x| *x == xf)
-                                .unwrap_or_else(|| {
-                                    d.book.styles.push(xf);
-                                    d.book.styles.len() - 1
-                                });
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         if cmd == Merge {
             self.select((a.top, a.left), false, true);
         }
@@ -875,7 +1305,16 @@ impl Book {
             }
             SheetEvent::ValidationValue(s) => return self.write(&s),
             SheetEvent::Cmd(c) => return self.command(c),
-            SheetEvent::Select(p, extend) => self.select(p, extend, false),
+            SheetEvent::Select(p, extend) => {
+                self.select(p, extend, false);
+                if let Some((index, continuous)) = self.painter {
+                    let changed = self.paint_selection(index)?;
+                    if !continuous {
+                        self.painter = None;
+                    }
+                    return Ok(changed);
+                }
+            }
             SheetEvent::Navigate(r, c, extend) => {
                 let (mut row, mut col) = self.focus;
                 if let Some(merged) = self.sheet().merges.iter().find(|m| m.contains(row, col)) {
@@ -929,22 +1368,8 @@ impl Book {
                     {
                         return Err(invalid("工作表名称无效或已存在"));
                     }
-                    self.change(true, |d, i| {
-                        let mut calc = d.book.formula_book()?;
-                        let id = d.book.sheets[i].id;
-                        calc.rename_sheet(id, &name).map_err(invalid)?;
-                        d.book.sheets[i].name = name;
-                        for s in &mut d.book.sheets {
-                            for (&(r, c), cell) in &mut s.cells {
-                                if cell.formula.is_some()
-                                    && let Some(CellInput::Formula(f)) = calc.cell_input(s.id, r, c)
-                                {
-                                    cell.formula = Some(f);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
+                    let old = Self::rename_sheet(Arc::make_mut(&mut self.data), self.active, name)?;
+                    self.remember(History::Rename(self.active, old));
                     self.rename = None;
                     return Ok(true);
                 }
@@ -953,7 +1378,7 @@ impl Book {
                 if self.restricted {
                     return Err(invalid("此工作簿已启用结构保护"));
                 }
-                return self.change(false, |d, i| {
+                return self.change_layout(None, |d, i| {
                     let s = &mut d.book.sheets[i];
                     if column {
                         let mut layout = Vec::new();
@@ -1002,27 +1427,25 @@ impl Book {
                 {
                     return Err(invalid("填充范围过大"));
                 }
-                self.change(true, |d, i| {
-                    let calc = d.book.formula_book()?;
-                    let s = &mut d.book.sheets[i];
-                    let origin = s.cells.get(&start).cloned();
-                    for r in row_range {
-                        for c in col_range.clone() {
-                            if let Some(mut cell) = origin.clone() {
-                                if cell.formula.is_some()
-                                    && let Some(CellInput::Formula(f)) =
-                                        calc.copy_formula(s.id, start, (r, c)).map_err(invalid)?
-                                {
-                                    cell.formula = Some(f);
-                                }
-                                s.cells.insert((r, c), cell);
-                            } else {
-                                s.cells.remove(&(r, c));
-                            }
+                let calc = &self.data.calc;
+                let sheet = self.sheet();
+                let origin = sheet.cells.get(&start);
+                let mut changes = Vec::new();
+                for r in row_range {
+                    for c in col_range.clone() {
+                        let mut cell = origin.cloned();
+                        if let Some(cell) = &mut cell
+                            && cell.formula.is_some()
+                            && let Some(CellInput::Formula(formula)) = calc
+                                .copy_formula(sheet.id, start, (r, c))
+                                .map_err(invalid)?
+                        {
+                            cell.formula = Some(formula);
                         }
+                        changes.push(((r, c), cell, None));
                     }
-                    Ok(())
-                })?;
+                }
+                self.record_cells(changes)?;
                 self.select(end, true, false);
                 return Ok(true);
             }

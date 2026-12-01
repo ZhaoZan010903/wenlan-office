@@ -19,6 +19,7 @@ pub(super) struct Area {
 pub(super) enum Arg {
     Scalar(Scalar),
     Ref(Area, bool),
+    Matrix(std::sync::Arc<super::arrays::Matrix>),
 }
 pub(super) enum Fault {
     Need(Cell),
@@ -31,8 +32,25 @@ impl From<E> for Fault {
         Self::Error(e)
     }
 }
+pub(super) fn rand_state(k: Cell, rev: u64) -> std::cell::Cell<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::OnceLock;
+    static SEED: OnceLock<u128> = OnceLock::new();
+    let wall = SEED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    });
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (wall, k, rev).hash(&mut h);
+    std::cell::Cell::new(h.finish() | 1)
+}
 pub(super) struct Runtime<'a> {
     pub book: &'a FormulaBook,
+    pub rng: std::cell::Cell<u64>,
+    pub dirty: &'a BTreeSet<Cell>,
+    pub spills: &'a super::arrays::Spills,
     pub staged: &'a BTreeMap<Cell, Scalar>,
     pub visiting: &'a BTreeSet<Cell>,
     pub cancel: &'a AtomicBool,
@@ -217,17 +235,42 @@ impl Runtime<'_> {
         if let Some(value) = self.staged.get(&cell) {
             return Ok(value.clone());
         }
-        if self.book.dirty.contains(&cell) {
+        if let Some((_, v)) = self.spills.values.get(&(sheet, r, c)) {
+            return Ok(v.clone());
+        }
+        if self.dirty.contains(&cell) {
             if self.visiting.contains(&cell) {
                 return Ok(Scalar::Error(E::Cycle));
             }
             return Err(Fault::Need(cell));
         }
-        Ok(self.book.cached(cell))
+        Ok(self.book.authored_value(cell))
+    }
+    pub(super) fn for_values<X>(
+        &self,
+        sheet: SheetId,
+        rect: Rect,
+        mut visit: impl FnMut(u32, u32, Cell) -> Result<(), X>,
+    ) -> Result<(), X> {
+        self.book.for_cells(sheet, rect, &mut visit)?;
+        for (&(_, r, c), _) in self
+            .spills
+            .values
+            .range((sheet, rect.top, rect.left)..=(sheet, rect.bottom, rect.right))
+        {
+            if c >= rect.left
+                && c <= rect.right
+                && let Some(k) = self.book.key(sheet, r, c)
+            {
+                visit(r, c, k)?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn scalar(&self, arg: &Arg) -> Res<Scalar> {
         match arg {
             Arg::Scalar(v) => scalar(v.clone()),
+            Arg::Matrix(m) => scalar(m.values[0].clone()),
             Arg::Ref(a, false) => scalar(self.read(a.sheet, a.rect.top, a.rect.left)?),
             Arg::Ref(_, true) => Err(E::Value.into()),
         }
@@ -249,7 +292,7 @@ impl Runtime<'_> {
             _ => Err(E::Value.into()),
         }
     }
-    fn binary(&self, op: &str, a: &Arg, b: &Arg) -> Res<Scalar> {
+    pub(super) fn binary(&self, op: &str, a: &Arg, b: &Arg) -> Res<Scalar> {
         let a = self.scalar(a)?;
         let b = self.scalar(b)?;
         match op {
@@ -290,10 +333,15 @@ impl Runtime<'_> {
         for a in args {
             match a {
                 Arg::Ref(area, _) => {
-                    self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                    self.for_values(area.sheet, area.rect, |r, c, _| {
                         self.check()?;
                         add(self.read(area.sheet, r, c)?)
                     })?;
+                }
+                Arg::Matrix(m) => {
+                    for v in &m.values {
+                        add(v.clone())?;
+                    }
                 }
                 _ => add(self.scalar(a)?)?,
             }
@@ -312,13 +360,23 @@ impl Runtime<'_> {
     /// Single-criterion functions accept scalars and compare two flattened areas
     /// by row-major offset. Logical holes never enter the sparse value map.
     pub(super) fn flat_values(&self, arg: &Arg) -> Res<(u64, BTreeMap<u64, Scalar>)> {
+        if let Arg::Matrix(m) = arg {
+            return Ok((
+                m.values.len() as u64,
+                m.values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i as u64, v.clone()))
+                    .collect(),
+            ));
+        }
         let Arg::Ref(area, _) = arg else {
             return Ok((1, BTreeMap::from([(0, self.scalar(arg)?)])));
         };
         let width = u64::from(area.rect.right - area.rect.left + 1);
         let len = width * u64::from(area.rect.bottom - area.rect.top + 1);
         let mut values = BTreeMap::new();
-        self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+        self.for_values(area.sheet, area.rect, |r, c, _| {
             self.check()?;
             let offset = u64::from(r - area.rect.top) * width + u64::from(c - area.rect.left);
             values.insert(offset, scalar(self.read(area.sheet, r, c)?)?);
@@ -406,7 +464,7 @@ impl Runtime<'_> {
         // populated criterion coordinate as it may hold a spreadsheet error.
         let mut offsets = BTreeSet::new();
         for area in amounts.into_iter().chain(criteria.iter().map(|p| p.0)) {
-            self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+            self.for_values(area.sheet, area.rect, |r, c, _| {
                 self.check()?;
                 offsets.insert((r - area.rect.top, c - area.rect.left));
                 Ok::<(), Fault>(())
@@ -508,7 +566,7 @@ impl Runtime<'_> {
         let v = scalar(self.read(area.sheet, row, area.rect.left + (n as u32 - 1))?)?;
         Ok(v.zero_if_blank())
     }
-    fn call(&self, name: &str, args: &[&Arg]) -> Res<Scalar> {
+    pub(super) fn call(&self, name: &str, args: &[&Arg]) -> Res<Scalar> {
         match name {
             "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "MIN" | "MAX" => self.aggregate(name, args),
             "COUNTIF" | "SUMIF" => self.single_conditional(name, args),
@@ -537,7 +595,7 @@ impl Runtime<'_> {
             _ => self.call_extended(name, args),
         }
     }
-    pub fn evaluate(&self, f: &Formula) -> Res<Scalar> {
+    pub fn evaluate(&self, f: &Formula) -> Res<Arg> {
         enum Work {
             Visit(usize),
             Finish(usize),
@@ -550,6 +608,7 @@ impl Runtime<'_> {
             self.check()?;
             let (id, result) = match step {
                 Work::Visit(i) => match &f.expr[i] {
+                    Expr::Name(..) => (i, Err(E::Name.into())),
                     Expr::Value(v) => (i, Ok(Arg::Scalar(v.clone()))),
                     Expr::Ref(r) => {
                         self.active.borrow_mut().insert(*r);
@@ -617,20 +676,20 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                Work::Selected(i, c) => (i, self.scalar(&values[c]).map(Arg::Scalar)),
+                Work::Selected(i, c) => (i, Ok(values[c].clone())),
                 Work::Finish(i) => {
                     let result = match &f.expr[i] {
                         Expr::Unary(op, a) => self
                             .scalar(&values[*a])
                             .and_then(num)
-                            .map(|v| Scalar::number(if *op == '-' { -v } else { v })),
-                        Expr::Binary(op, a, b) => self.binary(op, &values[*a], &values[*b]),
+                            .map(|v| Arg::Scalar(Scalar::number(if *op == '-' { -v } else { v }))),
+                        Expr::Binary(op, a, b) => self.array_binary(op, &values[*a], &values[*b]),
                         Expr::Call(n, args) => {
-                            self.call(n, &args.iter().map(|i| &values[*i]).collect::<Vec<_>>())
+                            self.dispatch(n, &args.iter().map(|i| &values[*i]).collect::<Vec<_>>())
                         }
                         _ => Err(E::Value.into()),
                     };
-                    (i, result.map(Arg::Scalar))
+                    (i, result)
                 }
             };
             values[id] = match result {
@@ -639,10 +698,9 @@ impl Runtime<'_> {
                 Err(other) => return Err(other),
             };
         }
-        match self.scalar(&values[f.root]) {
-            Ok(v) => Ok(v.zero_if_blank()),
-            Err(Fault::Error(e)) => Ok(Scalar::Error(e)),
-            other => other,
+        match &values[f.root] {
+            Arg::Matrix(m) => Ok(Arg::Matrix(m.clone())),
+            a => self.scalar(a).map(|v| Arg::Scalar(v.zero_if_blank())),
         }
     }
 }

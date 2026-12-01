@@ -110,8 +110,80 @@ pub enum ContextTarget {
     SlideThumb(usize),
 }
 
+pub use crate::ui::color_picker::{SwatchColor, ThemeColorPalette};
+use wenlan_calc::style::StyleColor;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonMenu {
+    Font,
+    Fill,
+    Borders,
+    ReviewMore,
+    SlideShapes,
+    SlideBackground,
+}
+
+#[derive(Debug, Clone)]
+pub enum RibbonEvent {
+    Open(RibbonMenu),
+    Close,
+    Move(i32, i32),
+    Hex(String),
+    ApplyHex,
+    ApplyFocused,
+    Pick(RibbonMenu, SwatchColor),
+    Repeat(RibbonMenu),
+}
+
+#[derive(Clone)]
+pub struct RibbonState {
+    pub menu: Option<RibbonMenu>,
+    pub focus: Option<usize>,
+    pub hex: String,
+    pub palette: ThemeColorPalette,
+    last_font: SwatchColor,
+    last_fill: SwatchColor,
+}
+impl Default for RibbonState {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            focus: None,
+            hex: String::new(),
+            palette: ThemeColorPalette::default(),
+            last_font: SwatchColor::Auto,
+            last_fill: SwatchColor::None,
+        }
+    }
+}
+fn slide_paint(c: SwatchColor) -> wenlan_ooxml::pptx::SlidePaint {
+    match c {
+        SwatchColor::Auto | SwatchColor::None => wenlan_ooxml::pptx::SlidePaint::None,
+        SwatchColor::Rgb(rgb) => wenlan_ooxml::pptx::SlidePaint::Rgb(rgb),
+        SwatchColor::Theme {
+            slot, tint_milli, ..
+        } => wenlan_ooxml::pptx::SlidePaint::from_theme_slot(slot, tint_milli),
+    }
+}
+fn document_color(c: SwatchColor) -> StyleColor {
+    match c {
+        SwatchColor::Auto => StyleColor::Auto,
+        SwatchColor::None => StyleColor::None,
+        SwatchColor::Rgb(v) => StyleColor::Rgb(v),
+        SwatchColor::Theme {
+            slot,
+            tint_milli,
+            rgb,
+        } => StyleColor::Theme {
+            slot,
+            tint_milli,
+            rgb,
+        },
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Message {
+    Ribbon(RibbonEvent),
     Context(ContextTarget),
     Find(FindEvent),
     Sheet(SheetEvent),
@@ -251,6 +323,7 @@ pub struct Preview {
     revision: u64,
     find: find::Find,
     pub ribbon_tab: usize,
+    pub ribbon: RibbonState,
     pub import_notice: Option<String>,
     doc: Arc<Document>,
     current: usize,
@@ -298,6 +371,7 @@ impl Preview {
             revision: 0,
             find: Default::default(),
             ribbon_tab: 0,
+            ribbon: RibbonState::default(),
             import_notice: None,
             current: doc.initial_page,
             pending: None,
@@ -316,16 +390,55 @@ impl Preview {
     pub fn desktop(format: FileFormat, mut reader: impl Read + Seek) -> io::Result<Self> {
         if format == FileFormat::Pptx {
             let mut p = Self::open(format, reader)?;
-            p.slides = Some(slide_edit::Slides::read(p.source.clone())?);
+            let slides = slide_edit::Slides::read(p.source.clone())?;
+            p.ribbon.palette = slides.theme_palette();
+            p.slides = Some(slides);
             return Ok(p);
         }
         if format == FileFormat::Docx {
-            let mut p = Self::open(format, reader)?;
-            match word_edit::Word::read(&p.source) {
-                Ok(word) => p.word = Some(word),
-                Err(e) => p.import_notice = Some(format!("文稿受保护，已打开只读预览。{e}")),
-            }
-            return Ok(p);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            let source: Arc<[u8]> = bytes.into();
+            let mut package =
+                wenlan_ooxml::opc::Package::open(Cursor::new(source.as_ref()), Default::default())?;
+            let palette = ThemeColorPalette::from_slots(
+                wenlan_ooxml::xlsx::Spreadsheet::theme_slots(&mut package)?,
+            );
+            let word = match word_edit::Word::read(&source) {
+                Ok(w) => w,
+                Err(e) => {
+                    let mut p = Self::open(format, Cursor::new(source))?;
+                    p.import_notice = Some(format!("文稿受保护，已打开只读预览。{e}"));
+                    return Ok(p);
+                }
+            };
+            let mut doc = word.layout(source.clone())?;
+            doc.bind_fonts()?;
+            let handle = Self::render_page(&doc, 0)?;
+            return Ok(Self {
+                format,
+                source,
+                word: Some(word),
+                book: None,
+                slides: None,
+                layout_request: None,
+                word_reflow: None,
+                entry: None,
+                revision: 0,
+                find: Default::default(),
+                ribbon_tab: 0,
+                ribbon: RibbonState {
+                    palette,
+                    ..Default::default()
+                },
+                import_notice: None,
+                doc: Arc::new(doc),
+                current: 0,
+                pending: None,
+                wheel_pixels: 0.,
+                zoomed: false,
+                handle,
+            });
         }
         if !matches!(format, FileFormat::Xlsx | FileFormat::Xlsm) {
             return Self::open(format, reader);
@@ -333,6 +446,7 @@ impl Preview {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         let book = workbook::Book::read(&bytes, format == FileFormat::Xlsm)?;
+        let palette = ThemeColorPalette::from_slots(book.theme_slots());
         Ok(Self {
             format,
             source: bytes.into(),
@@ -345,6 +459,10 @@ impl Preview {
             revision: 0,
             find: Default::default(),
             ribbon_tab: 0,
+            ribbon: RibbonState {
+                palette,
+                ..Default::default()
+            },
             import_notice: None,
             doc: Arc::new(Document::default()),
             current: 0,
@@ -366,7 +484,9 @@ impl Preview {
                     )?)
                 }
                 FileFormat::Pptx => {
-                    self.slides = Some(slide_edit::Slides::read(self.source.clone())?)
+                    let slides = slide_edit::Slides::read(self.source.clone())?;
+                    self.ribbon.palette = slides.theme_palette();
+                    self.slides = Some(slides);
                 }
                 _ => return Err(invalid("文稿没有对应的编辑器")),
             }
@@ -434,6 +554,31 @@ impl Preview {
     }
     pub fn ime(&mut self, e: crate::platform::ImeEvent) {
         if let Some(entry) = &mut self.entry {
+            if let crate::platform::ImeEvent::Commit { text, selection } = &e
+                && let Some(w) = &mut self.word
+                && w.flow.is_some()
+            {
+                let mut trial = entry.editor.clone();
+                if trial.native_commit(text, selection.clone()) {
+                    let bounds = entry.bounds;
+                    match w
+                        .replace_flow(text)
+                        .and_then(|pos| w.entry_at(pos.unwrap_or(0)))
+                    {
+                        Ok(mut updated) => {
+                            updated.bounds = bounds;
+                            *entry = updated;
+                            self.revision += 1;
+                            self.schedule_word_reflow();
+                        }
+                        Err(e) => {
+                            entry.editor.native_cancel();
+                            self.import_notice = Some(e.to_string());
+                        }
+                    }
+                }
+                return;
+            }
             let before = entry.editor.committed().to_owned();
             entry.ime(e);
             if before != entry.editor.committed() {
@@ -470,6 +615,9 @@ impl Preview {
         Ok(self.source.clone())
     }
     pub fn has_word_selection(&self) -> bool {
+        if self.word.as_ref().is_some_and(|w| w.flow.is_some()) {
+            return true;
+        }
         self.word.is_some()
             && !self.find.open
             && self
@@ -477,7 +625,147 @@ impl Preview {
                 .as_ref()
                 .is_some_and(|e| !e.editor.selection().is_empty())
     }
+    pub fn sheet_style(&self) -> Option<&wenlan_ooxml::xlsx::Xf> {
+        self.book.as_ref().map(|b| b.focus_style())
+    }
+    pub fn current_swatch(&self, menu: RibbonMenu) -> SwatchColor {
+        let fill = matches!(menu, RibbonMenu::Fill | RibbonMenu::SlideBackground);
+        if let Some(x) = self.sheet_style() {
+            return match x.swatch(fill) {
+                StyleColor::Auto => SwatchColor::Auto,
+                StyleColor::None => SwatchColor::None,
+                StyleColor::Rgb(v) => SwatchColor::Rgb(v),
+                StyleColor::Theme {
+                    slot,
+                    tint_milli,
+                    rgb,
+                } => SwatchColor::Theme {
+                    slot,
+                    tint_milli,
+                    rgb,
+                },
+            };
+        }
+        if let Some(w) = &self.word {
+            let pos = self
+                .entry
+                .as_ref()
+                .map_or(0, |e| e.editor.selection().start);
+            return w.selection_swatch(fill, pos);
+        }
+        if fill {
+            SwatchColor::None
+        } else {
+            SwatchColor::Auto
+        }
+    }
+    pub fn repeat_color(&self, menu: RibbonMenu) -> SwatchColor {
+        if matches!(menu, RibbonMenu::Fill | RibbonMenu::SlideBackground) {
+            self.ribbon.last_fill
+        } else {
+            self.ribbon.last_font
+        }
+    }
+    fn ribbon_event(&mut self, event: RibbonEvent) -> io::Result<Option<PageRender>> {
+        use crate::ui::color_picker::{TOTAL_SWATCHES, move_grid_focus, parse_hex_rgb};
+        use RibbonEvent::*;
+        let (menu, color) = match event {
+            Open(m) => {
+                if self.ribbon.menu == Some(m) {
+                    self.ribbon.menu = None;
+                    return Ok(None);
+                }
+                let color = self.current_swatch(m);
+                self.ribbon.menu = Some(m);
+                self.ribbon.focus = (0..TOTAL_SWATCHES)
+                    .find(|&i| self.ribbon.palette.swatch_at_index(i) == Some(color));
+                self.ribbon.hex.clear();
+                return Ok(None);
+            }
+            Close => {
+                self.ribbon.menu = None;
+                return Ok(None);
+            }
+            Hex(s) => {
+                self.ribbon.hex = s;
+                return Ok(None);
+            }
+            Move(dx, dy) => {
+                if self.ribbon.menu.is_some() {
+                    self.ribbon.focus = Some(move_grid_focus(self.ribbon.focus, dx, dy));
+                }
+                return Ok(None);
+            }
+            ApplyFocused => {
+                let Some(m) = self.ribbon.menu else {
+                    return Ok(None);
+                };
+                let Some(c) = self
+                    .ribbon
+                    .palette
+                    .swatch_at_index(self.ribbon.focus.unwrap_or(0))
+                else {
+                    return Ok(None);
+                };
+                (m, c)
+            }
+            ApplyHex => {
+                let Some(m) = self.ribbon.menu else {
+                    return Ok(None);
+                };
+                let hex = self.ribbon.hex.trim();
+                let plain = hex.strip_prefix('#').unwrap_or(hex);
+                let Some(rgb) = parse_hex_rgb(hex)
+                    .filter(|_| plain.len() == 6 && plain.bytes().all(|b| b.is_ascii_hexdigit()))
+                else {
+                    return Err(invalid("请输入六位十六进制颜色，如 #1E40AF"));
+                };
+                (m, SwatchColor::Rgb(rgb))
+            }
+            Repeat(m) => (
+                m,
+                if matches!(m, RibbonMenu::Fill | RibbonMenu::SlideBackground) {
+                    self.ribbon.last_fill
+                } else {
+                    self.ribbon.last_font
+                },
+            ),
+            Pick(m, c) => (m, c),
+        };
+        let fill = matches!(menu, RibbonMenu::Fill | RibbonMenu::SlideBackground);
+        if !fill && menu != RibbonMenu::Font {
+            return Ok(None);
+        }
+        let action = if self.slides.is_some() {
+            let paint = slide_paint(color);
+            let cmd = match menu {
+                RibbonMenu::SlideBackground => SlideCmd::SlideBackground(paint),
+                RibbonMenu::Fill => SlideCmd::ShapeFill(paint),
+                _ => SlideCmd::ShapeStroke(paint),
+            };
+            Message::Slide(SlideEvent::Cmd(cmd))
+        } else if self.book.is_some() {
+            Message::Sheet(SheetEvent::Cmd(SheetCmd::Swatch {
+                fill,
+                color: document_color(color),
+            }))
+        } else {
+            Message::Word(WordEvent::Cmd(WordCmd::Swatch {
+                highlight: fill,
+                color,
+            }))
+        };
+        let job = self.update(action)?;
+        if fill {
+            self.ribbon.last_fill = color;
+        } else {
+            self.ribbon.last_font = color;
+        }
+        self.ribbon.menu = None;
+        Ok(job)
+    }
     pub fn select_ribbon(&mut self, index: usize) {
+        self.ribbon.menu = None;
         self.ribbon_tab = index;
         if index == 4
             && let Some(word) = &mut self.word
@@ -489,6 +777,9 @@ impl Preview {
         self.word.as_ref().is_some_and(|w| w.target.cell.is_some())
     }
     pub fn copy_text(&self) -> io::Result<String> {
+        if let Some(value) = self.word.as_ref().and_then(|w| w.flow_text()) {
+            return Ok(value);
+        }
         if let Some(e) = &self.entry {
             return Ok(e.editor.selected_text().to_owned());
         }
@@ -627,6 +918,50 @@ impl Preview {
                     _ => return None,
                 }
             }
+            if let Some(e) = &self.entry
+                && w.target.cell.is_none()
+                && !modifiers.command()
+            {
+                let r = e.editor.selection();
+                let has_flow = w.flow.is_some();
+                if matches!(key, Key::Named(Named::Backspace | Named::Delete)) && has_flow {
+                    return Some(Message::Cut);
+                }
+                if r.is_empty() && r.start == 0 && key == &Key::Named(Named::Backspace) {
+                    return Some(Message::Word(WordEvent::JoinPrevious));
+                }
+                if let Key::Named(Named::ArrowUp | Named::ArrowDown) = key {
+                    let scene = e.scene();
+                    let down = key == &Key::Named(Named::ArrowDown);
+                    let next_y = scene.caret.y + scene.caret.height * if down { 1.5 } else { -0.5 };
+                    let within = (next_y >= 0. && next_y < scene.height)
+                        .then(|| scene.hit(scene.caret.x, next_y));
+                    if within.is_none() || has_flow {
+                        return Some(Message::Word(WordEvent::TravelLine {
+                            down,
+                            extend: modifiers.shift(),
+                            x: scene.caret.x,
+                            within,
+                            bounds: e.bounds,
+                        }));
+                    }
+                }
+                if let Key::Named(Named::ArrowLeft | Named::ArrowRight) = key {
+                    let right = key == &Key::Named(Named::ArrowRight);
+                    if has_flow
+                        || (if right {
+                            r.end == e.editor.committed().len()
+                        } else {
+                            r.start == 0
+                        })
+                    {
+                        return Some(Message::Word(WordEvent::Travel {
+                            right,
+                            extend: modifiers.shift(),
+                        }));
+                    }
+                }
+            }
             if key == &Key::Named(Named::Enter) {
                 return Some(Message::Word(WordEvent::Cmd(WordCmd::Paragraph)));
             }
@@ -639,6 +974,9 @@ impl Preview {
             }
         }
         if self.book.is_some() {
+            if key == &Key::Named(Named::F9) {
+                return Some(Message::Sheet(SheetEvent::Cmd(SheetCmd::Recalculate)));
+            }
             let extend = modifiers.shift();
             if modifiers.command() {
                 if modifiers.shift() || modifiers.alt() {
@@ -653,7 +991,15 @@ impl Preview {
                 };
             }
             let action = match key {
-                Key::Named(Named::Escape) if self.has_entry() => SheetEvent::Cancel,
+                Key::Named(Named::Escape)
+                    if self.has_entry()
+                        || self
+                            .book
+                            .as_ref()
+                            .is_some_and(|b| b.active_command(SheetCmd::Painter)) =>
+                {
+                    SheetEvent::Cancel
+                }
                 Key::Named(Named::F2) => SheetEvent::Edit(true),
                 Key::Named(Named::Delete) if !self.has_entry() => return Some(Message::Cut),
                 Key::Named(Named::Enter) => {
@@ -795,6 +1141,18 @@ impl Preview {
     }
     pub fn update(&mut self, message: Message) -> io::Result<Option<PageRender>> {
         let before = self.revision;
+        if let Message::Ribbon(event) = message {
+            return self.ribbon_event(event);
+        }
+        if matches!(
+            message,
+            Message::Sheet(SheetEvent::Cmd(_))
+                | Message::Word(WordEvent::Cmd(_))
+                | Message::Slide(SlideEvent::Cmd(_))
+                | Message::Find(_)
+        ) {
+            self.ribbon.menu = None;
+        }
         if let Message::Find(event) = message {
             return self.find_event(event);
         }
@@ -879,6 +1237,7 @@ impl Preview {
                 if deck.event(event)? {
                     self.revision += 1;
                 }
+                self.ribbon.palette = deck.theme_palette();
                 if edit {
                     self.entry = Some(entry::Entry::new(deck.value(), 16.));
                 }
@@ -907,6 +1266,10 @@ impl Preview {
                             .map_or(0, |s| s.len());
                         end..end
                     });
+                let backward = self.entry.as_ref().is_some_and(|e| {
+                    !e.editor.selection().is_empty() && e.scene().active_at_start()
+                });
+                let old_bounds = self.entry.as_ref().map(|e| e.bounds);
                 self.commit_entry()?;
                 let w = self
                     .word
@@ -927,7 +1290,116 @@ impl Preview {
                         }
                         return Ok(Some(self.rebuild_at(i)));
                     }
+                    WordEvent::Travel { right, extend } => {
+                        let byte = w.flow.map_or(
+                            if right {
+                                selection.end
+                            } else {
+                                selection.start
+                            },
+                            |f| f.1.1,
+                        );
+                        let start = w.flow.map_or(
+                            (
+                                w.target.block,
+                                if right {
+                                    selection.start
+                                } else {
+                                    selection.end
+                                },
+                            ),
+                            |f| f.0,
+                        );
+                        let dest = w.travel(byte, right, extend)?;
+                        if extend && let Some(f) = &mut w.flow {
+                            f.0 = start;
+                        }
+                        let mut e = w.entry()?;
+                        let u = e.editor.committed()[..dest].encode_utf16().count();
+                        e.editor.select_acp(u..u);
+                        self.entry = Some(e);
+                        if let Some(i) = self
+                            .doc
+                            .word_hits
+                            .iter()
+                            .position(|h| h.iter().any(|h| h.target == w.target))
+                            && i != self.current
+                        {
+                            return self.request(i);
+                        }
+                    }
+                    WordEvent::TravelLine {
+                        down,
+                        extend,
+                        x,
+                        within,
+                        bounds,
+                    } => {
+                        let current = (
+                            w.target.block,
+                            if down { selection.end } else { selection.start },
+                        );
+                        let anchor = w.flow.map_or(
+                            (
+                                current.0,
+                                if down { selection.start } else { selection.end },
+                            ),
+                            |f| f.0,
+                        );
+                        let next = if down {
+                            current.0.checked_add(1)
+                        } else {
+                            current.0.checked_sub(1)
+                        };
+                        let mut dest = current;
+                        if let Some(byte) = within {
+                            dest.1 = byte;
+                        } else if let Some(block) = next {
+                            let target = word_edit::Target { block, cell: None };
+                            if let Ok(mut e) = w.entry_for(target) {
+                                e.bounds = bounds;
+                                let scene = e.scene();
+                                dest = (block, scene.hit(x, if down { 0. } else { scene.height }));
+                                w.target = target;
+                            }
+                        }
+                        w.flow = (extend && anchor != dest).then_some((anchor, dest));
+                        let mut e = w.entry_at(dest.1)?;
+                        e.bounds = bounds;
+                        self.entry = Some(e);
+                        if let Some(i) = self
+                            .doc
+                            .word_hits
+                            .iter()
+                            .position(|hits| hits.iter().any(|h| h.target == w.target))
+                            && i != self.current
+                        {
+                            return self.request(i);
+                        }
+                    }
+                    WordEvent::JoinPrevious => {
+                        if let Some(byte) = w.join_previous()? {
+                            let mut e = w.entry()?;
+                            let u = e.editor.committed()[..byte].encode_utf16().count();
+                            e.editor.select_acp(u..u);
+                            self.entry = Some(e);
+                            self.revision += 1;
+                        }
+                    }
+                    WordEvent::CommentAnchor(id) => {
+                        self.entry = Some(w.select_comment(id)?);
+                        if let Some(i) = self
+                            .doc
+                            .word_hits
+                            .iter()
+                            .position(|hits| hits.iter().any(|h| h.target == w.target))
+                            && i != self.current
+                        {
+                            return self.request(i);
+                        }
+                    }
                     WordEvent::Choose(t) => {
+                        w.flow = None;
                         w.target = t;
                         self.entry = Some(w.entry()?);
                         if !self
@@ -950,11 +1422,13 @@ impl Preview {
                         }
                     }
                     WordEvent::Place(t, point, bounds) => {
+                        w.flow = None;
                         w.target = t;
                         let mut entry = w.entry()?;
                         entry.bounds = bounds;
                         entry.selecting = true;
                         entry.point(point, false);
+                        w.drag_anchor = Some((t.block, entry.editor.selection().start));
                         self.entry = Some(entry);
                     }
                     WordEvent::Point(_) => {
@@ -970,9 +1444,21 @@ impl Preview {
                         self.entry = Some(w.entry()?);
                     }
                     WordEvent::Cmd(c) => {
+                        let toggle_markup = matches!(c, WordCmd::Markup);
                         let enter = matches!(c, WordCmd::Paragraph);
-                        let keep_selection = c.character_property().is_some();
-                        let original = selection.clone();
+                        let keep_selection = c.character_property().is_some()
+                            || matches!(
+                                c,
+                                WordCmd::Review
+                                    | WordCmd::Track
+                                    | WordCmd::Markup
+                                    | WordCmd::Resolve(_)
+                                    | WordCmd::ResolveOne(..)
+                                    | WordCmd::AcceptNext
+                                    | WordCmd::SaveComment(..)
+                                    | WordCmd::DeleteComment(_)
+                            );
+                        let bookmark = keep_selection.then(|| w.review_anchor(selection.clone()));
                         let caret = if w.target.cell.is_some() {
                             selection.start + 1
                         } else {
@@ -981,14 +1467,21 @@ impl Preview {
                         if w.cmd(c, selection)? {
                             self.revision += 1;
                         }
-                        if keep_selection {
+                        if let Some(bookmark) = bookmark {
+                            let original = bookmark.restore(w)?;
                             let value = w.value()?;
                             let to_acp =
                                 |byte| value.get(..byte).map_or(0, |s| s.encode_utf16().count());
                             let range = to_acp(original.start)..to_acp(original.end);
                             let mut entry = w.entry()?;
-                            entry.editor.select_acp(range);
+                            entry.editor.select_acp_directed(range, backward);
+                            if let Some(bounds) = old_bounds {
+                                entry.bounds = bounds;
+                            }
                             self.entry = Some(entry);
+                        }
+                        if toggle_markup {
+                            return Ok(Some(self.rebuild()));
                         }
                         if enter {
                             let value = w.value()?;
@@ -1030,7 +1523,12 @@ impl Preview {
                     entry.editor.select_acp(caret..caret);
                     self.entry = Some(entry);
                 }
-                SheetEvent::Cancel => self.entry = None,
+                SheetEvent::Cancel => {
+                    self.entry = None;
+                    if let Some(b) = &mut self.book {
+                        b.cancel_painter();
+                    }
+                }
                 SheetEvent::Address(_) | SheetEvent::Name(_) | SheetEvent::Scroll(..) => {
                     if let Some(b) = &mut self.book {
                         b.event(e)?;
@@ -1048,19 +1546,114 @@ impl Preview {
             Message::EntryBounds(bounds) => {
                 if let Some(e) = &mut self.entry {
                     e.bounds = bounds;
+                    if let Some(w) = &mut self.word
+                        && let Some(hit) = self
+                            .doc
+                            .word_hits
+                            .get(self.current)
+                            .and_then(|hits| hits.iter().find(|h| h.target == w.target))
+                        && hit.rect.width > 0.
+                        && bounds.width > 8.
+                    {
+                        // Page geometry is in points, Entry and its TSF snapshot use logical pixels.
+                        let scale = bounds.width / hit.rect.width;
+                        w.fit_scale = (scale / w.zoom).clamp(0.1, 96. / 72.);
+                        e.font = 11. * w.fit_scale * w.zoom;
+                    }
                 }
             }
             Message::EntryReleased => {
+                if let Some(w) = &mut self.word {
+                    w.drag_anchor = None;
+                }
                 if let Some(e) = &mut self.entry {
                     e.selecting = false;
                 }
             }
             Message::EntryPoint(p, extend) => {
-                if let Some(e) = &mut self.entry {
+                if let (Some(w), Some(e)) = (&mut self.word, &mut self.entry)
+                    && w.target.cell.is_none()
+                {
+                    if !extend {
+                        e.point(p, false);
+                        w.flow = None;
+                        w.drag_anchor = Some((w.target.block, e.editor.selection().start));
+                    } else if let Some(anchor) = w.drag_anchor {
+                        let hits = self
+                            .doc
+                            .word_hits
+                            .get(self.current)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let hit = hits.iter().find(|h| h.target == w.target);
+                        if let Some(h) = hit
+                            && e.bounds.width > 0.
+                            && h.rect.width > 0.
+                        {
+                            let scale = e.bounds.width / h.rect.width;
+                            let target_point =
+                                iced::Point::new(h.rect.x + p.x / scale, h.rect.y + p.y / scale);
+                            if let Some(to) = hits
+                                .iter()
+                                .filter(|v| v.target.cell.is_none())
+                                .min_by(|a, b| {
+                                    let distance = |v: &word_edit::Hit| {
+                                        (v.rect.y - target_point.y)
+                                            .max(0.)
+                                            .max(target_point.y - v.rect.y - v.rect.height)
+                                    };
+                                    distance(a).total_cmp(&distance(b))
+                                })
+                            {
+                                if to.target != w.target {
+                                    w.write(e.editor.committed())?;
+                                    w.target = to.target;
+                                    let mut next = w.entry()?;
+                                    next.bounds = iced::Rectangle {
+                                        x: e.bounds.x + (to.rect.x - h.rect.x) * scale,
+                                        y: e.bounds.y + (to.rect.y - h.rect.y) * scale,
+                                        width: to.rect.width * scale,
+                                        height: to.rect.height * scale,
+                                    };
+                                    next.selecting = true;
+                                    *e = next;
+                                }
+                                e.point(
+                                    iced::Point::new(
+                                        (target_point.x - to.rect.x) * scale,
+                                        (target_point.y - to.rect.y) * scale,
+                                    ),
+                                    false,
+                                );
+                                let dest = (to.target.block, e.editor.selection().start);
+                                w.flow = (anchor != dest).then_some((anchor, dest));
+                            }
+                        }
+                    } else {
+                        e.point(p, true);
+                    }
+                } else if let Some(e) = &mut self.entry {
                     e.point(p, extend);
                 }
             }
             Message::Key(k) => {
+                if let Some(w) = &mut self.word
+                    && w.flow.is_some()
+                    && let iced::keyboard::Event::KeyPressed {
+                        text: Some(text),
+                        modifiers,
+                        ..
+                    } = &k
+                    && !modifiers.command()
+                    && !text.is_empty()
+                    && !text.chars().any(char::is_control)
+                {
+                    let at = w.replace_flow(text)?.unwrap_or(0);
+                    self.entry = Some(w.entry_at(at)?);
+                    self.revision += 1;
+                    return Ok(Some(self.rebuild()));
+                }
+
                 if self.entry.is_none()
                     && let Some(w) = &self.word
                 {
@@ -1105,6 +1698,7 @@ impl Preview {
                 } else if let Some(s) = &mut self.slides
                     && s.undo(redo)
                 {
+                    self.ribbon.palette = s.theme_palette();
                     self.entry = None;
                     self.revision += 1;
                     return Ok(Some(self.rebuild()));
@@ -1115,6 +1709,17 @@ impl Preview {
                     self.revision += 1;
                     return Ok(Some(self.rebuild()));
                 }
+            }
+            Message::Cut if self.word.as_ref().is_some_and(|w| w.flow.is_some()) => {
+                if let Some(w) = &mut self.word {
+                    let at = w.replace_flow("")?.unwrap_or(0);
+                    let mut e = w.entry()?;
+                    let u = e.editor.committed()[..at].encode_utf16().count();
+                    e.editor.select_acp(u..u);
+                    self.entry = Some(e);
+                }
+                self.revision += 1;
+                return Ok(Some(self.rebuild()));
             }
             Message::Cut => {
                 let changed = if let Some(e) = &mut self.entry {
@@ -1135,6 +1740,27 @@ impl Preview {
                 {
                     self.revision += 1;
                 }
+            }
+            Message::Clipboard(t)
+                if self.word.as_ref().is_some_and(|w| {
+                    w.flow.is_some() || w.target.cell.is_none() && t.contains(['\r', '\n'])
+                }) =>
+            {
+                let w = self.word.as_mut().ok_or_else(|| invalid("文稿已关闭"))?;
+                if w.flow.is_none() {
+                    let range = if let Some(entry) = &self.entry {
+                        w.write(entry.editor.committed())?;
+                        entry.editor.selection()
+                    } else {
+                        let n = w.value()?.len();
+                        n..n
+                    };
+                    w.flow = Some(((w.target.block, range.start), (w.target.block, range.end)));
+                }
+                let at = w.replace_flow(&t)?.unwrap_or(0);
+                self.entry = Some(w.entry_at(at)?);
+                self.revision += 1;
+                return Ok(Some(self.rebuild()));
             }
             Message::Clipboard(t) => {
                 if t.is_empty() {
@@ -1243,13 +1869,27 @@ impl Preview {
     }
     /// Render to a caller-owned staging path. The shell publishes the confirmed destination.
     pub fn export_pdf(&self, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
-        if self.editable() {
+        let projected;
+        let doc = if let Some(mut word) = self.word.clone() {
+            if let Some(entry) = &self.entry {
+                word.write(entry.editor.committed())?;
+            }
+            projected = word.layout(self.source.clone())?;
+            &projected
+        } else if let Some(mut book) = self.book.clone() {
+            if let Some(entry) = &self.entry {
+                book.write(entry.editor.committed())?;
+            }
+            projected = book.print_document()?;
+            &projected
+        } else if self.editable() {
             return Self::open(self.format, Cursor::new(self.bytes()?))?.export_pdf(path, cancel);
-        }
+        } else {
+            self.doc.as_ref()
+        };
         let mut options = ExportOptions::new(0);
-        options.images = self.doc.images.clone();
-        let marks = self
-            .doc
+        options.images = doc.images.clone();
+        let marks = doc
             .labels
             .iter()
             .enumerate()
@@ -1261,8 +1901,8 @@ impl Preview {
             })
             .collect::<Vec<_>>();
         output::export(
-            &self.doc.pages,
-            &self.doc.fonts,
+            &doc.pages,
+            &doc.fonts,
             &marks,
             &options,
             &AtomicU64::new(0),
@@ -1287,6 +1927,9 @@ impl Preview {
             }),
             Message::Slide(SlideEvent::Cmd(SlideCmd::Notes)) => {
                 self.slides.as_ref().is_some_and(|s| s.notes)
+            }
+            Message::Slide(SlideEvent::Cmd(SlideCmd::ToggleGuides)) => {
+                self.slides.as_ref().is_some_and(|s| s.show_guides)
             }
             _ => false,
         }
@@ -1425,6 +2068,32 @@ impl PageRender {
             let result = (|| -> io::Result<_> {
                 if self.request.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(invalid("排版已更新"));
+                }
+                if let Some(mut word) = p.word {
+                    if let Some(e) = &p.entry {
+                        word.write(e.editor.committed())?;
+                    }
+                    let mut doc = word.layout(p.source.clone())?;
+                    doc.bind_fonts()?;
+                    let mut page = self.page.min(doc.pages.len().saturating_sub(1));
+                    if p.entry.is_some()
+                        && !doc
+                            .word_hits
+                            .get(page)
+                            .is_some_and(|hits| hits.iter().any(|h| h.target == word.target))
+                        && let Some(i) = doc
+                            .word_hits
+                            .iter()
+                            .position(|hits| hits.iter().any(|h| h.target == word.target))
+                    {
+                        page = i;
+                    }
+                    let handle = Preview::render_page(&doc, page)?;
+                    return Ok(LayoutReply {
+                        doc: Arc::new(doc),
+                        page,
+                        handle,
+                    });
                 }
                 let fresh = Preview::open(p.format, Cursor::new(p.bytes()?))?;
                 let mut page = self.page.min(fresh.page_count().saturating_sub(1));

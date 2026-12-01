@@ -1,3 +1,5 @@
+mod labels;
+
 use super::super::entry::Entry;
 use super::*;
 use crate::ui::{Button, text_input};
@@ -5,12 +7,12 @@ use iced::{
     Event, Point, Rectangle, Size, mouse,
     widget::{
         self, Action, Column, Row, Space,
-        canvas::{Frame, Geometry, Program, Stroke, Text},
+        canvas::{Frame, Geometry, LineDash, Path, Program, Stroke, Text},
         row, stack,
     },
 };
 use std::time::Instant;
-use wenlan_calc::style::Horizontal;
+use wenlan_calc::style::{Border, CellStyle, Horizontal, Side, Vertical};
 #[derive(Clone, Copy)]
 struct Axis {
     rank: u32,
@@ -99,10 +101,39 @@ impl Book {
                     {
                         continue;
                     }
-                    (v.and_then(|v| v.height)
-                        .or(s.default_row_height)
-                        .unwrap_or(18.)
-                        / 0.75) as f32
+                    let fixed = v.and_then(|v| v.height);
+                    let mut height = (fixed.or(s.default_row_height).unwrap_or(18.) / 0.75) as f32;
+                    if fixed.is_none() {
+                        for (&(_, col), cell) in s.cells.range((rank, 0)..=(rank, MAX_COLUMNS - 1))
+                        {
+                            if let Some(xf) = self.data.book.styles.get(cell.style)
+                                && xf.style.wrap_text == Some(true)
+                            {
+                                let width = s
+                                    .columns
+                                    .iter()
+                                    .find(|v| v.first <= col && col <= v.last)
+                                    .and_then(|v| v.width)
+                                    .or(s.default_column_width)
+                                    .unwrap_or(13.);
+                                let size = xf.style.size.unwrap_or(10.5) as f32 / 0.75;
+                                let text = super::super::sheets::formatted(
+                                    cell,
+                                    Some(xf),
+                                    self.data.book.date1904,
+                                )
+                                .text;
+                                height = height.max(
+                                    wrap_lines(&text, (width as f32 * 7. + 1.).max(1.), size).len()
+                                        as f32
+                                        * size
+                                        * 1.25
+                                        + 4.,
+                                );
+                            }
+                        }
+                    }
+                    height
                 };
                 let sz = (extent * z).max(6.);
                 entries.push(Axis {
@@ -128,11 +159,16 @@ impl Book {
             e.view(ui)
         } else {
             widget::mouse_area(
-                container(ui.label(
-                    if val.is_empty() { " ".into() } else { val },
-                    14.,
-                    T::ImportantText,
-                ))
+                container(
+                    ui.label(
+                        val.split(['\r', '\n'])
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        14.,
+                        T::ImportantText,
+                    ),
+                )
                 .width(Fill)
                 .center_y(Fill)
                 .padding([0, 5]),
@@ -160,6 +196,7 @@ impl Book {
             container(formula)
                 .width(Fill)
                 .height(26)
+                .clip(true)
                 .style(move |_| ui.panel(T::Paper, Some(T::Border), 0., false))
         ]
         .align_y(iced::Alignment::Center)
@@ -167,10 +204,15 @@ impl Book {
         .padding([1, 5])
         .height(30);
         let grid = widget::responsive(move |size| {
-            let surface = widget::canvas(Grid { book: self, ui })
-                .width(Fill)
-                .height(Fill);
-            let mut layers = stack![surface];
+            let labels = labels::Labels::default();
+            let surface = widget::canvas(Grid {
+                book: self,
+                ui,
+                labels: labels.clone(),
+            })
+            .width(Fill)
+            .height(Fill);
+            let mut layers = stack![surface, labels.element()];
             if let Some(e) = entry.filter(|_| self.inline)
                 && let Some(b) = self.focus_bounds(&self.axes(size))
             {
@@ -348,10 +390,12 @@ enum Drag {
 }
 #[derive(Default)]
 struct State {
+    software_group: std::cell::OnceCell<iced::advanced::graphics::cache::Group>,
     drag: Option<Drag>,
     click: Option<(Pos, Instant)>,
 }
 struct Grid<'a> {
+    labels: labels::Labels,
     book: &'a Book,
     ui: &'a UiTheme,
 }
@@ -443,7 +487,7 @@ impl Program<Message> for Grid<'_> {
     }
     fn draw(
         &self,
-        _: &State,
+        state: &State,
         renderer: &iced::Renderer,
         _: &iced::Theme,
         b: Rectangle,
@@ -453,6 +497,8 @@ impl Program<Message> for Grid<'_> {
         let s = book.sheet();
         let ui = self.ui;
         let mut frame = Frame::new(renderer, b.size());
+        self.labels.clear();
+        let software = matches!(renderer, iced::Renderer::Secondary(_));
         let axes = book.axes(b.size());
         let area = book.area();
         let mut rules = self
@@ -471,7 +517,10 @@ impl Program<Message> for Grid<'_> {
                    size: f32,
                    color: iced::Color,
                    font: iced::Font,
-                   align: iced::alignment::Horizontal| {
+                   align: iced::alignment::Horizontal,
+                   vertical: Vertical,
+                   rotation: u16,
+                   decoration: Option<&CellStyle>| {
             let Some(clip) = b.intersection(&Rectangle::with_size(frame_size)) else {
                 return;
             };
@@ -479,24 +528,99 @@ impl Program<Message> for Grid<'_> {
                 return;
             }
             f.with_clip(clip, |f| {
-                f.fill_text(Text {
+                let pivot = Point::new(
+                    b.x + match align {
+                        iced::alignment::Horizontal::Right => b.width - 4.,
+                        iced::alignment::Horizontal::Center => b.width / 2.,
+                        _ => 4.,
+                    },
+                    b.y + match vertical {
+                        Vertical::Top => 2.,
+                        Vertical::Center => b.height / 2.,
+                        Vertical::Bottom => b.height - 2.,
+                    },
+                );
+                let position = if (1..=180).contains(&rotation) {
+                    let angle = if rotation <= 90 {
+                        -f32::from(rotation)
+                    } else {
+                        f32::from(rotation - 90)
+                    };
+                    f.translate(iced::Vector::new(pivot.x, pivot.y));
+                    f.rotate(angle.to_radians());
+                    Point::ORIGIN
+                } else {
+                    pivot
+                };
+                let content = if rotation == 255 {
+                    content
+                        .chars()
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    content
+                };
+                if let Some(style) =
+                    decoration.filter(|s| s.strike == Some(true) || s.underline.is_some())
+                {
+                    let line_height = size * 1.3;
+                    let height = content.lines().count() as f32 * line_height;
+                    let start_y = match vertical {
+                        Vertical::Top => position.y,
+                        Vertical::Center => position.y - height / 2.,
+                        Vertical::Bottom => position.y - height,
+                    };
+                    for (i, line) in content.lines().enumerate() {
+                        let width = text_units(line) * size;
+                        let start = match align {
+                            iced::alignment::Horizontal::Right => position.x - width,
+                            iced::alignment::Horizontal::Center => position.x - width / 2.,
+                            _ => position.x,
+                        };
+                        let top = start_y + i as f32 * line_height;
+                        let mut line_at = |dy| {
+                            f.stroke(
+                                &Path::line(
+                                    Point::new(start, top + dy),
+                                    Point::new(start + width, top + dy),
+                                ),
+                                Stroke::default()
+                                    .with_color(color)
+                                    .with_width((size / 14.).max(1.)),
+                            )
+                        };
+                        if style.strike == Some(true) {
+                            line_at(size * 0.68);
+                        }
+                        if let Some(kind) = style.underline {
+                            line_at(size * 1.12);
+                            if kind == wenlan_calc::style::Underline::Double {
+                                line_at(size * 1.25);
+                            }
+                        }
+                    }
+                }
+                let run = Text {
                     content,
-                    position: Point::new(
-                        b.x + match align {
-                            iced::alignment::Horizontal::Right => b.width - 4.,
-                            iced::alignment::Horizontal::Center => b.width / 2.,
-                            _ => 4.,
-                        },
-                        b.y + b.height / 2.,
-                    ),
+                    position,
                     size: size.into(),
                     color,
                     font,
                     align_x: align.into(),
-                    align_y: iced::alignment::Vertical::Center,
+                    align_y: match vertical {
+                        Vertical::Top => iced::alignment::Vertical::Top,
+                        Vertical::Center => iced::alignment::Vertical::Center,
+                        Vertical::Bottom => iced::alignment::Vertical::Bottom,
+                    },
                     shaping: iced::widget::text::Shaping::Advanced,
                     ..Default::default()
-                })
+                };
+                if software && !(1..=180).contains(&rotation) {
+                    self.labels.push(clip, run);
+                } else {
+                    f.fill_text(run);
+                }
             });
         };
         let mut selected = None;
@@ -526,10 +650,23 @@ impl Program<Message> for Grid<'_> {
                         .map(|v| v.size)
                         .sum();
                 }
-                let cell = s.cells.get(&pos);
-                let xf = cell.and_then(|c| book.data.book.styles.get(c.style));
+                let spill = book.data.calc.spill_owner(s.id, pos.0, pos.1).map(|owner| {
+                    let mut v = Cell::new(wenlan_calc::GridRead::cell(
+                        book.data.calc.as_ref(),
+                        s.id,
+                        pos.0,
+                        pos.1,
+                    ));
+                    v.style = s.cells.get(&owner).map_or(0, |c| c.style);
+                    v
+                });
+                let cell = spill.as_ref().or_else(|| s.cells.get(&pos));
+                let xf = book.data.book.styles.get(
+                    spill
+                        .as_ref()
+                        .map_or_else(|| Book::style_index(s, pos), |c| c.style),
+                );
                 let overlay = book.effective_colors(pos, &rules);
-                let content_color = |rgb: [u8; 3]| iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
                 let bg = if area.contains(r.rank, c.rank)
                     && (area.top != area.bottom || area.left != area.right)
                 {
@@ -543,6 +680,13 @@ impl Program<Message> for Grid<'_> {
                 if let Some(color) = bg {
                     frame.fill_rectangle(rect.position(), rect.size(), color);
                 }
+                if book.spotlight && (r.rank == book.focus.0 || c.rank == book.focus.1) {
+                    frame.fill_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        ui.color(T::FileExcel).scale_alpha(0.12),
+                    );
+                }
                 frame.stroke_rectangle(
                     rect.position(),
                     rect.size(),
@@ -553,7 +697,26 @@ impl Program<Message> for Grid<'_> {
                 if let Some(v) = cell {
                     let default = Default::default();
                     let style = xf.map(|v| &v.style).unwrap_or(&default);
-                    let value = super::super::sheets::cell_value(v, xf);
+                    cell_borders(&mut frame, rect, style, f32::from(book.zoom) / 100.);
+                    let shown = super::super::sheets::formatted(v, xf, book.data.book.date1904);
+                    let mut size =
+                        style.size.unwrap_or(10.5) as f32 / 0.75 * f32::from(book.zoom) / 100.;
+                    rect.x += f32::from(style.indent.unwrap_or(0)) * size;
+                    rect.width = (rect.width - f32::from(style.indent.unwrap_or(0)) * size).max(1.);
+                    if style.shrink_to_fit == Some(true) && style.wrap_text != Some(true) {
+                        size = size
+                            .min((rect.width - 6.) / text_units(&shown.text).max(1.))
+                            .max(1.);
+                    }
+                    let value = if style.wrap_text == Some(true) {
+                        wrap_lines(&shown.text, (rect.width - 8.).max(1.), size).join("\n")
+                    } else {
+                        let mut line = shown.text;
+                        if let Some(end) = line.find(['\r', '\n']) {
+                            line.truncate(end);
+                        }
+                        line
+                    };
                     let align = match style.horizontal {
                         Some(Horizontal::Center) => iced::alignment::Horizontal::Center,
                         Some(Horizontal::Right) => iced::alignment::Horizontal::Right,
@@ -566,9 +729,10 @@ impl Program<Message> for Grid<'_> {
                         &mut frame,
                         value,
                         rect,
-                        14. * f32::from(book.zoom) / 100.,
+                        size,
                         overlay
                             .color
+                            .or(shown.ink)
                             .or(style.color)
                             .map(content_color)
                             .unwrap_or(UiTheme::document_color(T::ImportantText)),
@@ -578,9 +742,26 @@ impl Program<Message> for Grid<'_> {
                             } else {
                                 iced::font::Weight::Normal
                             },
-                            ..iced::Font::with_name("Microsoft YaHei UI")
+                            style: if style.italic == Some(true) {
+                                iced::font::Style::Italic
+                            } else {
+                                iced::font::Style::Normal
+                            },
+                            ..iced::Font::with_name(match style.font.as_deref() {
+                                Some("宋体" | "SimSun") => "SimSun",
+                                Some("等线" | "DengXian") => "DengXian",
+                                Some("黑体" | "SimHei") => "SimHei",
+                                Some("仿宋" | "FangSong") => "FangSong",
+                                Some("Arial") => "Arial",
+                                Some("Calibri") => "Calibri",
+                                Some("Aptos") => "Aptos",
+                                _ => "Microsoft YaHei UI",
+                            })
                         },
                         align,
+                        style.vertical.unwrap_or(Vertical::Bottom),
+                        style.rotation.unwrap_or(0),
+                        Some(style),
                     );
                 }
                 if let Some(rule) = book.validation(pos) {
@@ -592,6 +773,9 @@ impl Program<Message> for Grid<'_> {
                         UiTheme::document_color(T::FileExcel),
                         iced::Font::default(),
                         iced::alignment::Horizontal::Right,
+                        Vertical::Center,
+                        0,
+                        None,
                     );
                 }
                 if pos == book.focus {
@@ -648,6 +832,9 @@ impl Program<Message> for Grid<'_> {
                 ui.color(T::SecondaryText),
                 iced::Font::DEFAULT,
                 iced::alignment::Horizontal::Center,
+                Vertical::Center,
+                0,
+                None,
             );
         }
         if let Some(rect) = selected {
@@ -664,6 +851,100 @@ impl Program<Message> for Grid<'_> {
                 ui.color(T::FileExcel),
             );
         }
-        vec![frame.into_geometry()]
+        let geometry = frame.into_geometry();
+        if software {
+            // A scrolled grid changes as one viewport. Avoid registering each of its hundreds
+            // of border paths as a separate damage rectangle in the software compositor.
+            use iced::advanced::graphics::cache::{Cached, Group};
+            let group = *state.software_group.get_or_init(Group::unique);
+            vec![<Geometry<iced::Renderer> as Cached>::load(
+                &geometry.cache(group, None),
+            )]
+        } else {
+            vec![geometry]
+        }
     }
+}
+
+fn content_color([r, g, b]: [u8; 3]) -> iced::Color {
+    iced::Color::from_rgb8(r, g, b)
+}
+fn cell_borders(frame: &mut Frame, rect: Rectangle, style: &CellStyle, scale: f32) {
+    let Some(borders) = &style.borders else {
+        return;
+    };
+    for (side, border) in borders {
+        let (a, b, inset) = match side {
+            Side::Left => (
+                rect.position(),
+                Point::new(rect.x, rect.y + rect.height),
+                iced::Vector::new(2., 0.),
+            ),
+            Side::Right => (
+                Point::new(rect.x + rect.width, rect.y),
+                Point::new(rect.x + rect.width, rect.y + rect.height),
+                iced::Vector::new(-2., 0.),
+            ),
+            Side::Top => (
+                rect.position(),
+                Point::new(rect.x + rect.width, rect.y),
+                iced::Vector::new(0., 2.),
+            ),
+            Side::Bottom => (
+                Point::new(rect.x, rect.y + rect.height),
+                Point::new(rect.x + rect.width, rect.y + rect.height),
+                iced::Vector::new(0., -2.),
+            ),
+        };
+        let segments: &[f32] = match border {
+            Border::Dashed => &[5., 3.],
+            Border::Dotted => &[1., 2.],
+            Border::DashDot => &[5., 2., 1., 2.],
+            Border::DashDotDot => &[5., 2., 1., 2., 1., 2.],
+            _ => &[],
+        };
+        let color = style
+            .border_colors
+            .as_ref()
+            .and_then(|map| map.get(side))
+            .copied()
+            .map(content_color)
+            .unwrap_or(UiTheme::document_color(T::ImportantText));
+        let stroke = Stroke {
+            line_dash: LineDash {
+                segments,
+                offset: 0,
+            },
+            ..Stroke::default()
+                .with_color(color)
+                .with_width(scale * if *border == Border::Medium { 2. } else { 1. })
+        };
+        frame.stroke(&Path::line(a, b), stroke);
+        if *border == Border::Double {
+            frame.stroke(&Path::line(a + inset * scale, b + inset * scale), stroke);
+        }
+    }
+}
+fn text_units(text: &str) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { 0.56 } else { 1. })
+        .sum()
+}
+fn wrap_lines(text: &str, width: f32, size: f32) -> Vec<String> {
+    let mut result = vec![];
+    for line in text.split('\n') {
+        let mut current = String::new();
+        let mut n = 0.;
+        for c in line.chars() {
+            let advance = if c.is_ascii() { 0.56 * size } else { size };
+            if n + advance > width && !current.is_empty() {
+                result.push(std::mem::take(&mut current));
+                n = 0.;
+            }
+            current.push(c);
+            n += advance;
+        }
+        result.push(current);
+    }
+    result
 }

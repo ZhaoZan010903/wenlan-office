@@ -13,6 +13,7 @@ use wenlan_doc::markdown::InsertBlock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Wave(Wave),
+    Gate(gate::Screen),
     Home,
     Files,
     Library,
@@ -38,6 +39,8 @@ enum Screen {
     Menu,
     Close,
 }
+#[path = "capture_gate.rs"]
+mod gate;
 #[path = "capture_wave3.rs"]
 mod wave3;
 use wave3::Wave;
@@ -45,6 +48,7 @@ impl Screen {
     fn base(self) -> Self {
         match self {
             Self::Wave(w) => w.base(),
+            Self::Gate(s) => s.base(),
             s => s,
         }
     }
@@ -62,6 +66,9 @@ impl Screen {
         Self::Close,
     ];
     fn parse(name: &str) -> Result<Self> {
+        if let Some(s) = gate::Screen::parse(name) {
+            return Ok(Self::Gate(s));
+        }
         match name {
             "home" => Ok(Self::Home),
             "files" => Ok(Self::Files),
@@ -93,6 +100,7 @@ impl Screen {
     fn name(self) -> &'static str {
         match self {
             Self::Wave(w) => w.name(),
+            Self::Gate(s) => s.name(),
             Self::Home => "01-file-center",
             Self::Files => "05-files",
             Self::Library => "06-library",
@@ -122,6 +130,7 @@ impl Screen {
     fn sample(self) -> Option<&'static str> {
         match self {
             Self::Wave(w) => w.base().sample(),
+            Self::Gate(s) => s.base().sample(),
             Self::Home | Self::Files | Self::Library | Self::Settings | Self::Backups => None,
             Self::Markdown
             | Self::Theme
@@ -155,6 +164,7 @@ pub(super) struct Capture {
     waiting: bool,
     prepared: bool,
     last_caption: Option<Vec<u8>>,
+    benchmark: Option<gate::Bench>,
     hold_ms: u64,
     // Performance-only launches open the ordinary shell with the supplied path/profile.
     measure: bool,
@@ -197,6 +207,7 @@ impl Launch {
         let mut capturing = false;
         let mut step7 = false;
         let mut wave3 = false;
+        let mut wave5 = false;
         while let Some(arg) = args.next() {
             let word = arg.to_string_lossy();
             match word.as_ref() {
@@ -230,6 +241,13 @@ impl Launch {
                     {
                         dir = args.next().map(PathBuf::from);
                     }
+                }
+                "--capture-wave5" => {
+                    wave5 = true;
+                    capturing = true;
+                    dir = Some(PathBuf::from(
+                        args.next().context("--capture-wave5 需要目录")?,
+                    ));
                 }
                 "--capture-wave3" => {
                     capturing = true;
@@ -317,7 +335,9 @@ impl Launch {
                 sandbox.path().join("profile"),
                 screen.map_or_else(
                     || {
-                        if wave3 {
+                        if wave5 {
+                            gate::Screen::all()
+                        } else if wave3 {
                             Wave::screens(software)
                         } else if step7 {
                             Screen::STEP7.to_vec()
@@ -341,6 +361,7 @@ impl Launch {
             waiting: false,
             prepared: false,
             last_caption: None,
+            benchmark: None,
             hold_ms,
             measure,
             open: open.clone(),
@@ -416,6 +437,9 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
             if matches!(kind, Screen::Wave(_)) {
                 wave3::budget(&mut workbook)?;
             }
+            if matches!(kind, Screen::Gate(_)) {
+                gate::ledger(&mut workbook)?;
+            }
             workbook.write(&mut bytes)?;
         }
         Screen::Word | Screen::Legacy => {
@@ -453,7 +477,7 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
                 .context("缺少样例表格的首个单元格")?;
             first.push(Element::word("gridSpan").with_attr("w:val", "2"));
             doc.insert_block(table)?;
-            if matches!(kind, Screen::Wave(_)) {
+            if matches!(kind, Screen::Wave(_) | Screen::Gate(_)) {
                 wave3::review(&mut doc)?;
             }
             doc.write_new(&mut bytes)?;
@@ -816,6 +840,7 @@ impl Shell {
             }
             let action = match screen {
                 Screen::Wave(w) => self.prepare_wave(w)?,
+                Screen::Gate(g) => self.prepare_gate(g)?,
                 Screen::Excel => {
                     use wenlan_app::office::{Message as O, SheetEvent as S};
                     let _ = self.office_action(self.active, O::Sheet(S::Select((1, 3), false)))?;
@@ -906,6 +931,29 @@ impl Shell {
             }
             return Ok(Task::batch([action, Self::capture_timer()]));
         }
+        if screen == Screen::Gate(gate::Screen::Narrow) {
+            anyhow::ensure!(
+                cap.stage.elapsed() < Duration::from_secs(12),
+                "窄窗菜单未能稳定显示"
+            );
+            if !self.narrow_review() {
+                return Ok(Self::capture_timer());
+            }
+            if matches!(&self.tab().body,Body::Office(p) if p.ribbon.menu!=Some(wenlan_app::office::RibbonMenu::ReviewMore))
+            {
+                let job = self.office_action(
+                    self.active,
+                    wenlan_app::office::Message::Ribbon(wenlan_app::office::RibbonEvent::Open(
+                        wenlan_app::office::RibbonMenu::ReviewMore,
+                    )),
+                )?;
+                return Ok(Task::batch([job, Self::capture_timer()]));
+            }
+        }
+        if matches!(screen, Screen::Gate(gate::Screen::Bench)) && self.gate_measure(win)? {
+            return Ok(Task::none());
+        }
+        let cap = self.capture.as_ref().context("验收上下文已关闭")?;
         if !cap.measure
             && (self.desktop.now < self.desktop.until
                 || screen == Screen::Backups
@@ -936,6 +984,11 @@ impl Shell {
         let Some(c) = &mut self.capture else {
             return Ok(Task::none());
         };
+        if c.screens[c.index] == Screen::Gate(gate::Screen::Bench)
+            && let Some(task) = gate::feedback(c, &shot, self.window)?
+        {
+            return Ok(task);
+        }
         if c.screens[c.index] == Screen::Show {
             let expected = monitor.context("无法取得放映显示器尺寸")?;
             // The software compositor may resize its buffer before painting the new scene.
@@ -989,9 +1042,19 @@ impl Shell {
             c.screens[c.index],
             Screen::Wave(
                 Wave::Review | Wave::Analysis | Wave::Design | Wave::Toolkit | Wave::Shortcuts
+            ) | Screen::Gate(
+                gate::Screen::Wide
+                    | gate::Screen::Narrow
+                    | gate::Screen::Palette
+                    | gate::Screen::Spotlight
             )
         ) {
-            let rows = ((platform::CAPTION_HEIGHT as f32 * shot.scale_factor).ceil() as usize)
+            let stable_height = if matches!(c.screens[c.index], Screen::Gate(_)) {
+                156.
+            } else {
+                platform::CAPTION_HEIGHT as f32
+            };
+            let rows = ((stable_height * shot.scale_factor).ceil() as usize)
                 .min(shot.size.height as usize);
             let caption = &shot.rgba[..rows * shot.size.width as usize * 4];
             if c.last_caption.as_deref() != Some(caption) {

@@ -131,6 +131,8 @@ pub struct Worksheet {
     pub pane: Option<FrozenPane>,
     pub validations: Vec<Validation>,
     pub conditions: Vec<Conditional>,
+    /// Authored color-scale stops keyed by the sheet-local rule priority.
+    pub color_scales: BTreeMap<u32, wenlan_calc::color_scale::ColorScale>,
     pub filter: Option<Filter>,
     pub notes: BTreeMap<(u32, u32), Note>,
     pub print: PrintSetup,
@@ -155,6 +157,7 @@ impl Worksheet {
             pane: None,
             validations: vec![],
             conditions: vec![],
+            color_scales: BTreeMap::new(),
             filter: None,
             notes: BTreeMap::new(),
             print: PrintSetup::default(),
@@ -174,6 +177,11 @@ impl Worksheet {
     }
 }
 pub struct Spreadsheet {
+    pub date1904: bool,
+    /// Maximum passes and convergence threshold from calcPr (None is strict cycle detection).
+    pub iteration: Option<(usize, f64)>,
+    /// Stable sheet scope, name, and original OOXML expression. None is workbook scope.
+    pub defined_names: Vec<(Option<SheetId>, String, String)>,
     pub sheets: Vec<Worksheet>,
     pub active: usize,
     pub styles: Vec<Xf>,
@@ -186,6 +194,9 @@ pub struct Spreadsheet {
 impl Spreadsheet {
     pub fn new(first: Worksheet) -> Self {
         Self {
+            date1904: false,
+            iteration: None,
+            defined_names: vec![],
             sheets: vec![first],
             active: 0,
             styles: vec![Xf::default()],
@@ -277,6 +288,13 @@ impl Spreadsheet {
         let mut b = FormulaBook::from_excel_model(&self.model()?).map_err(bad)?;
         for s in &self.sheets {
             projection::metrics(&mut b, s)?
+        }
+        b.set_date1904(self.date1904);
+        if self.iteration.is_some() {
+            b.set_iteration(self.iteration).map_err(bad)?;
+        }
+        if !self.defined_names.is_empty() {
+            b.set_defined_names(&self.defined_names);
         }
         b.recalculate();
         Ok(b)

@@ -451,10 +451,10 @@ frame!(Filter, 5);
 use crate::style::{Border, CellStyle, Horizontal, NumberFormat, Side, Underline, Vertical};
 ordinal!(NumberFormat{General=0,Number=1,Currency=2,Percent=3,PercentWhole=4,GroupedDecimal=5,Scientific=6});
 ordinal!(Underline{Single=0,Double=1});
-ordinal!(Horizontal{Left=0,Center=1,Right=2});
+ordinal!(Horizontal{Left=0,Center=1,Right=2,Justify=3});
 ordinal!(Vertical{Top=0,Center=1,Bottom=2});
 ordinal!(Side{Left=0,Right=1,Top=2,Bottom=3});
-ordinal!(Border{Thin=0,Medium=1,Double=2});
+ordinal!(Border{Thin=0,Medium=1,Double=2,Dashed=3,Dotted=4,DashDot=5,DashDotDot=6});
 record!(CellStyle {
     bold,
     italic,
@@ -467,9 +467,53 @@ record!(CellStyle {
     horizontal,
     vertical,
     number,
-    borders
+    borders,
+    wrap_text,
+    shrink_to_fit,
+    indent,
+    rotation,
+    border_colors
 });
-frame!(CellStyle, 6);
+impl CellStyle {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = b"WLCF".to_vec();
+        out.extend([2, 6]);
+        self.put(&mut out)?;
+        Ok(out)
+    }
+    pub fn decode(mut r: &[u8]) -> Result<Self> {
+        if take(&mut r, 4)? != b"WLCF" {
+            return Err(bad());
+        }
+        let version = u8::get(&mut r)?;
+        if u8::get(&mut r)? != 6 {
+            return Err(bad());
+        }
+        let val = match version {
+            2 => Self::get(&mut r)?,
+            1 => Self {
+                bold: Wire::get(&mut r)?,
+                italic: Wire::get(&mut r)?,
+                underline: Wire::get(&mut r)?,
+                strike: Wire::get(&mut r)?,
+                font: Wire::get(&mut r)?,
+                size: Wire::get(&mut r)?,
+                color: Wire::get(&mut r)?,
+                fill: Wire::get(&mut r)?,
+                horizontal: Wire::get(&mut r)?,
+                vertical: Wire::get(&mut r)?,
+                number: Wire::get(&mut r)?,
+                borders: Wire::get(&mut r)?,
+                ..Default::default()
+            },
+            _ => return Err(bad()),
+        };
+        if !r.is_empty() {
+            return Err(bad());
+        }
+        Ok(val)
+    }
+}
 use crate::style::SheetDimensions;
 record!(SheetDimensions {
     widths,

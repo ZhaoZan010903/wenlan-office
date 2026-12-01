@@ -1,4 +1,5 @@
 use super::*;
+mod gate;
 use PdfMessage as P;
 use WritingMsg as W;
 use iced::widget::column;
@@ -546,7 +547,7 @@ impl Shell {
         }
         self.ribbon_group("演示文稿主题", swatches)
     }
-    fn suite_groups<'a>(&'a self, p: &Preview) -> Row<'a, Msg> {
+    fn suite_groups<'a>(&'a self, p: &'a Preview) -> Row<'a, Msg> {
         use wenlan_app::office::{SheetCmd as S, SheetEvent as E, workbook::Analysis};
         let id = self.active;
         let search = || {
@@ -578,46 +579,27 @@ impl Shell {
             };
             let row = Row::new().align_y(Alignment::Center);
             return match p.ribbon_tab {
-                0 => row
+                0 => self.slide_wps_home(p),
+                1 => row
                     .push(group(
-                        "幻灯片",
-                        vec![
-                            (U::SlideNew, "新建", C::New),
-                            (U::SlideDuplicate, "复制页", C::Duplicate),
-                            (U::SlideDelete, "删除页", C::Delete),
-                        ],
-                    ))
-                    .push(group(
-                        "顺序",
-                        vec![
-                            (U::MovePrevious, "上移", C::Up),
-                            (U::MoveNext, "下移", C::Down),
-                        ],
-                    ))
-                    .push(group(
-                        "对象",
+                        "插入",
                         vec![
                             (U::TextBox, "文本框", C::TextBox),
-                            (U::Shape, "形状", C::Shape),
-                            (U::DeletePage, "删除对象", C::RemoveShape),
+                            (U::Table, "表格", C::Table),
+                            (U::SlideNew, "新幻灯片", C::New),
                         ],
+                    ))
+                    .push(wenlan_app::ui::ribbon_kit::wps_group(
+                        &self.ui,
+                        "形状库",
+                        self.smart_tip(
+                            self.slide_shape_gallery(p),
+                            "20 种 WPS DrawingML 形状库",
+                            "",
+                        ),
+                        false,
                     )),
-                1 => row.push(group(
-                    "插入",
-                    vec![
-                        (U::TextBox, "文本框", C::TextBox),
-                        (U::Shape, "矩形", C::Shape),
-                        (U::Table, "表格", C::Table),
-                        (U::SlideNew, "新幻灯片", C::New),
-                    ],
-                )),
-                2 => row.push(self.slide_palettes()).push(group(
-                    "背景",
-                    wenlan_app::office::slide_edit::SLIDE_BACKGROUNDS
-                        .into_iter()
-                        .map(|(name, rgb)| (U::SlideTheme, name, C::Theme(rgb)))
-                        .collect(),
-                )),
+                2 => self.slide_wps_design(p),
                 3 => row.push(group(
                     "切换效果",
                     vec![
@@ -928,6 +910,12 @@ impl Shell {
     fn office_groups<'a>(&'a self, preview: &'a Preview) -> Row<'a, Msg> {
         let id = self.active;
         if preview.editable() {
+            if preview.format() == FileFormat::Xlsx && preview.ribbon_tab == 0 {
+                return self.excel_home(preview);
+            }
+            if preview.format() == FileFormat::Docx && preview.ribbon_tab == 4 {
+                return self.word_review_strip(preview);
+            }
             return self.suite_groups(preview);
         }
         let page = preview.requested();
@@ -1264,6 +1252,18 @@ impl Shell {
         } else {
             Space::new().into()
         };
+        let gate = office.is_some_and(|p| {
+            p.editable()
+                && matches!(
+                    (p.format(), p.ribbon_tab),
+                    (FileFormat::Xlsx, 0) | (FileFormat::Docx, 4)
+                )
+        });
+        let strip_align = if gate {
+            iced::alignment::Horizontal::Left
+        } else {
+            iced::alignment::Horizontal::Center
+        };
         let wide = self.width >= 660.;
         let top = row![
             container(quick).width(if wide {
@@ -1276,7 +1276,8 @@ impl Shell {
                     scrollable::Scrollbar::new().width(1).scroller_width(1)
                 ))
             )
-            .center_x(Fill),
+            .width(Fill)
+            .align_x(strip_align),
             container(row![
                 self.smart_tip(
                     button(U::Shortcuts.view(16., self.ui.color(T::ImportantText)))
@@ -1317,7 +1318,7 @@ impl Shell {
                     container(strip)
                         .width(Fill)
                         .height(82)
-                        .align_x(Alignment::Center)
+                        .align_x(strip_align)
                         .align_y(Alignment::Center),
                     self.ui.rule()
                 ])

@@ -75,6 +75,7 @@ struct FontKey {
     size: u16,
     width: i64,
     tab_stops: Vec<i64>,
+    tab_alignment: Vec<(i64, TabAlignment)>,
     default_tab: i64,
 }
 /// Reuse shaped paragraphs at a given width; cursor offsets refer to the original UTF-8 string.
@@ -82,6 +83,7 @@ pub(super) struct Typesetter<'a> {
     pub shaper: &'a mut Shaper,
     cache: HashMap<FontKey, HashMap<String, Arc<Vec<Line>>>>,
     row_offsets: HashMap<BlockId, Vec<usize>>,
+    rich_cache: HashMap<(FontKey, String, Vec<(Range<usize>, RunStyle)>), Arc<Vec<Line>>>,
 }
 impl<'a> Typesetter<'a> {
     pub fn new(shaper: &'a mut Shaper) -> Self {
@@ -89,6 +91,7 @@ impl<'a> Typesetter<'a> {
             shaper,
             cache: Default::default(),
             row_offsets: Default::default(),
+            rich_cache: Default::default(),
         }
     }
     /// The editable table story uses TAB between cells and LF between rows.
@@ -165,177 +168,184 @@ impl<'a> Typesetter<'a> {
         width: i64,
         styled: &[(Range<usize>, RunStyle)],
     ) -> io::Result<Arc<Vec<Line>>> {
-        if styled.is_empty() {
-            return self.paragraph_lines(text, p, width);
-        }
         if width <= 0 {
             return Err(bad("nonpositive shaping width"));
         }
-        if text.is_empty() {
-            return Ok(Arc::new(vec![Line {
-                range: 0..0,
-                width: 0,
-                height: pt(i64::from(p.size_half_points)) / 2,
-                runs: vec![],
-                decorations: vec![],
-            }]));
+        if text.is_empty()
+            || styled.is_empty()
+                && p.tab_alignment.is_empty()
+                && !text
+                    .chars()
+                    .any(|c| "，。！？；：、）》」】〕〉』”’％…（《「【〔〈『“‘".contains(c))
+        {
+            return self.paragraph_lines(text, p, width);
         }
-        // Build ordered contiguous slices covering `0..text.len()`.
-        let mut slices: Vec<(Range<usize>, RunStyle)> = Vec::new();
-        let mut cursor = 0usize;
-        for (r, st) in styled {
-            let start = r.start.min(text.len());
-            let end = r.end.min(text.len());
-            if start >= end {
+        let key = (
+            FontKey {
+                family: p.family.clone(),
+                size: p.size_half_points,
+                width,
+                tab_stops: p.tab_stops.clone(),
+                tab_alignment: p.tab_alignment.iter().map(|(k, v)| (*k, *v)).collect(),
+                default_tab: p.default_tab,
+            },
+            text.to_owned(),
+            styled.to_vec(),
+        );
+        if let Some(lines) = self.rich_cache.get(&key) {
+            return Ok(lines.clone());
+        }
+
+        let base = TextStyle {
+            family: p.family.clone(),
+            size_pt: f64::from(p.size_half_points) / 2.,
+            ..Default::default()
+        };
+        let ranges: Vec<_> = styled
+            .iter()
+            .map(|(range, style)| {
+                (
+                    range.clone(),
+                    TextStyle {
+                        family: style.family.clone().unwrap_or_else(|| base.family.clone()),
+                        size_pt: style
+                            .size_half_points
+                            .map_or(base.size_pt, |v| f64::from(v) / 2.),
+                        bold: style.bold,
+                        italic: style.italic,
+                        paint: style.color.map_or(base.paint, Paint::Authored),
+                    },
+                )
+            })
+            .collect();
+        let width_dip = points(width) / PT_PER_DIP;
+        let stops = p
+            .tab_stops
+            .iter()
+            .map(|v| points(*v) / PT_PER_DIP)
+            .collect::<Vec<_>>();
+        let default = (points(p.default_tab) / PT_PER_DIP).max(1.);
+        let shaped = if text.contains('\t') {
+            self.shaper
+                .shape_with_tabs(text, &base, Some(width_dip), &stops, default)?
+        } else {
+            self.shaper
+                .shape_rich(text, &base, &ranges, Some(width_dip))?
+        };
+        let mut starts = vec![0];
+        for l in shaped.lines.iter().skip(1) {
+            let mut at = l.range.start;
+            if at >= text.len() {
                 continue;
             }
-            if start > cursor {
-                slices.push((cursor..start, RunStyle::default()));
-            }
-            slices.push((start..end, st.clone()));
-            cursor = end;
-        }
-        if cursor < text.len() {
-            slices.push((cursor..text.len(), RunStyle::default()));
-        }
-
-        let max_dip = points(width) / PT_PER_DIP;
-        let mut out: Vec<Line> = Vec::new();
-        let mut cur_start = 0usize;
-        let mut cur_end = 0usize;
-        let mut cur_x_dip = 0.0f64;
-        let mut cur_height = 1i64;
-        let mut cur_runs: Vec<GlyphRun> = Vec::new();
-        let mut cur_decs: Vec<LineDecoration> = Vec::new();
-
-        let flush = |out: &mut Vec<Line>,
-                     cur_start: &mut usize,
-                     cur_end: &mut usize,
-                     cur_x_dip: &mut f64,
-                     cur_height: &mut i64,
-                     cur_runs: &mut Vec<GlyphRun>,
-                     cur_decs: &mut Vec<LineDecoration>| {
-            if !cur_runs.is_empty() || *cur_end > *cur_start {
-                out.push(Line {
-                    range: *cur_start..*cur_end,
-                    width: emu(*cur_x_dip),
-                    height: (*cur_height).max(1),
-                    runs: std::mem::take(cur_runs),
-                    decorations: std::mem::take(cur_decs),
-                });
-                *cur_start = *cur_end;
-                *cur_x_dip = 0.0;
-                *cur_height = 1;
-            }
-        };
-
-        for (seg_range, st) in slices {
-            let seg_text = &text[seg_range.clone()];
-            let size_hp = st.size_half_points.unwrap_or(p.size_half_points);
-            let size_pt = f64::from(size_hp) / 2.0;
-            let paint = st
-                .color
-                .map(Paint::Authored)
-                .unwrap_or(Paint::Theme(ColorToken::Text));
-            let tstyle = TextStyle {
-                size_pt,
-                family: st.family.clone().unwrap_or_else(|| p.family.clone()),
-                paint,
-                bold: st.bold,
-                italic: st.italic,
-            };
-            // Measure single-line natural width first; if it fits remaining space on
-            // current line, append inline; otherwise flush and wrap at full `max_dip`.
-            let rem = (max_dip - cur_x_dip).max(1.0);
-            let natural = self.shaper.shape(seg_text, &tstyle, None)?;
-            let fits_inline = natural.lines.len() == 1
-                && natural.lines[0].width <= rem + 0.5
-                && !seg_text.contains('\n');
-            let shaped = if fits_inline {
-                natural
-            } else {
-                if cur_x_dip > 0.0 {
-                    flush(
-                        &mut out,
-                        &mut cur_start,
-                        &mut cur_end,
-                        &mut cur_x_dip,
-                        &mut cur_height,
-                        &mut cur_runs,
-                        &mut cur_decs,
-                    );
+            let previous = *starts.last().unwrap_or(&0);
+            // Move the break before its punctuation group. Retain a single
+            // over-wide glyph on an otherwise empty line to guarantee progress.
+            while at > previous && !text[..at].ends_with(['\n', '\r']) {
+                let left = text[..at].char_indices().next_back().unwrap();
+                let right = text[at..].chars().next().unwrap();
+                if !("，。！？；：、）》」】〕〉』”’％…".contains(right)
+                    || "（《「【〔〈『“‘".contains(left.1))
+                {
+                    break;
                 }
-                self.shaper.shape(seg_text, &tstyle, Some(max_dip))?
-            };
-            let line_count = shaped.lines.len();
-            for (idx, sl) in shaped.lines.into_iter().enumerate() {
-                if idx > 0 {
-                    flush(
-                        &mut out,
-                        &mut cur_start,
-                        &mut cur_end,
-                        &mut cur_x_dip,
-                        &mut cur_height,
-                        &mut cur_runs,
-                        &mut cur_decs,
-                    );
+                if left.0 == previous {
+                    break;
                 }
-                let x_off = cur_x_dip;
-                for mut run in sl.runs {
-                    for g in &mut run.glyphs {
-                        g.position.x += x_off;
+                at = left.0;
+            }
+            if at > previous {
+                starts.push(at);
+            }
+        }
+        starts.push(text.len());
+        let mut lines = Vec::new();
+        for pair in starts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let line_text = text[a..b].trim_end_matches(['\n', '\r']);
+            let mut at = a;
+            let mut x = 0.;
+            let mut runs = Vec::new();
+            let mut decorations = Vec::new();
+            let mut height = pt(i64::from(p.size_half_points)) / 2;
+            for (i, field) in line_text.split('\t').enumerate() {
+                let previous = x;
+                if i > 0 {
+                    x = stops
+                        .iter()
+                        .copied()
+                        .find(|v| *v > x + 0.01)
+                        .unwrap_or_else(|| ((x / default).floor() + 1.) * default);
+                    at += 1;
+                }
+                let end = at + field.len();
+                let relative = ranges
+                    .iter()
+                    .filter_map(|(r, style)| {
+                        let start = r.start.max(at);
+                        let finish = r.end.min(end);
+                        (start < finish).then(|| ((start - at)..(finish - at), style.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                if !field.is_empty() {
+                    let shaped = self.shaper.shape_rich(field, &base, &relative, None)?;
+                    if i > 0
+                        && let Some(align) = p.tab_alignment.get(&emu(x))
+                    {
+                        let advance = shaped.lines.first().map_or(0., |l| l.width);
+                        let shift = match align {
+                            TabAlignment::Center => advance / 2.,
+                            TabAlignment::Right => advance,
+                            TabAlignment::Decimal => field
+                                .find(['.', '．'])
+                                .map_or(advance, |byte| shaped.caret(byte, false).x),
+                        };
+                        x = (x - shift).max(previous);
                     }
-                    cur_runs.push(run);
+                    for (r, st) in styled {
+                        let from = r.start.max(at);
+                        let to = r.end.min(end);
+                        if from >= to || !(st.underline || st.strike || st.highlight.is_some()) {
+                            continue;
+                        }
+                        let x1 = shaped.caret(from - at, false).x;
+                        let x2 = shaped.caret(to - at, true).x;
+                        decorations.push(LineDecoration {
+                            x_start_pt: (x + x1.min(x2)) * PT_PER_DIP,
+                            width_pt: (x2 - x1).abs() * PT_PER_DIP,
+                            highlight: st.highlight.map(Paint::Authored),
+                            underline: st.underline,
+                            strike: st.strike,
+                            color: st.color.map_or(base.paint, Paint::Authored),
+                            size_pt: st
+                                .size_half_points
+                                .map_or(base.size_pt, |v| f64::from(v) / 2.),
+                        });
+                    }
+                    for line in shaped.lines {
+                        height = height.max(emu(line.height));
+                        for mut run in line.runs {
+                            for g in &mut run.glyphs {
+                                g.position.x += x;
+                            }
+                            runs.push(run);
+                        }
+                        x += line.width;
+                    }
                 }
-                if st.highlight.is_some() || st.underline || st.strike {
-                    cur_decs.push(LineDecoration {
-                        x_start_pt: x_off * PT_PER_DIP,
-                        width_pt: sl.width * PT_PER_DIP,
-                        highlight: st.highlight.map(Paint::Authored),
-                        underline: st.underline,
-                        strike: st.strike,
-                        color: paint,
-                        size_pt,
-                    });
-                }
-                if cur_runs.len() == 1 && cur_end == cur_start {
-                    cur_start = seg_range.start + sl.range.start;
-                }
-                cur_end = seg_range.start + sl.range.end;
-                cur_x_dip += sl.width;
-                cur_height = cur_height.max(emu(sl.height));
-                if idx + 1 < line_count {
-                    flush(
-                        &mut out,
-                        &mut cur_start,
-                        &mut cur_end,
-                        &mut cur_x_dip,
-                        &mut cur_height,
-                        &mut cur_runs,
-                        &mut cur_decs,
-                    );
-                }
+                at = end;
             }
-        }
-        flush(
-            &mut out,
-            &mut cur_start,
-            &mut cur_end,
-            &mut cur_x_dip,
-            &mut cur_height,
-            &mut cur_runs,
-            &mut cur_decs,
-        );
-        if out.is_empty() {
-            out.push(Line {
-                range: 0..0,
-                width: 0,
-                height: pt(i64::from(p.size_half_points)) / 2,
-                runs: vec![],
-                decorations: vec![],
+            lines.push(Line {
+                range: a..b,
+                width: emu(x),
+                height,
+                runs,
+                decorations,
             });
         }
-        Ok(Arc::new(out))
+        let lines = Arc::new(lines);
+        self.rich_cache.insert(key, lines.clone());
+        Ok(lines)
     }
     pub fn paragraph_lines(
         &mut self,
@@ -369,6 +379,7 @@ impl<'a> Typesetter<'a> {
             size,
             width,
             tab_stops: stops.to_vec(),
+            tab_alignment: vec![],
             default_tab: default,
         };
         if let Some(lines) = self.cache.get(&key).and_then(|m| m.get(text)) {

@@ -711,3 +711,78 @@ fn field_preview_does_not_read_another_documents_bookmarks() -> io::Result<()> {
     assert_eq!(texts(&pager.preview(&other)?.page, Role::Body), ["[?]"]);
     Ok(())
 }
+
+#[test]
+fn chinese_punctuation_wraps_at_legal_boundaries_across_styled_runs() -> io::Result<()> {
+    let content = "审议通过（年度财务报表），提交董事会。";
+    let mut paragraph = Paragraph::new(id(42), "");
+    paragraph.spans = vec![
+        Span::Text("审议通过（".into()),
+        Span::Styled {
+            text: "年度财务报表".into(),
+            style: RunStyle {
+                bold: true,
+                ..Default::default()
+            },
+        },
+        Span::Text("），提交董事会。".into()),
+    ];
+    for width in [84, 90, 96, 105, 110] {
+        let mut page = small();
+        page.width = pt(width);
+        let layout = Paginator::default().paginate(Arc::new(doc(vec![Section {
+            start: SectionBreak::NextPage,
+            page,
+            blocks: vec![Block::Paragraph(paragraph.clone())],
+        }])))?;
+        let lines: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|p| texts(p, Role::Body))
+            .collect();
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), content);
+        for line in lines {
+            assert!(
+                !line.starts_with(['，', '。', '）']),
+                "line starts with punctuation: {line}"
+            );
+            assert!(
+                !line.ends_with('（'),
+                "line ends with opening punctuation: {line}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_tab_aligns_the_separator_using_shaped_glyph_advances() -> io::Result<()> {
+    let mut paragraph = p(71, "税额\t123.45");
+    paragraph.tab_stops = vec![pt(100)];
+    paragraph
+        .tab_alignment
+        .insert(pt(100), TabAlignment::Decimal);
+    let layout = Paginator::default().paginate(Arc::new(doc(vec![Section {
+        start: SectionBreak::NextPage,
+        page: small(),
+        blocks: vec![Block::Paragraph(paragraph)],
+    }])))?;
+    let x = layout.pages[0]
+        .display
+        .items
+        .iter()
+        .find_map(|i| {
+            if let DrawCommand::Glyphs(r) = &i.command {
+                r.glyphs
+                    .iter()
+                    .find(|g| &r.text[g.cluster_start as usize..g.cluster_end as usize] == ".")
+                    .map(|g| g.position.x)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert!((x - 120.).abs() < 1.2, "decimal separator at {x} pt");
+    Ok(())
+}

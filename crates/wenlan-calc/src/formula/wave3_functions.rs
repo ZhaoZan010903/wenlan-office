@@ -5,6 +5,13 @@ use crate::formula::{FormulaError as E, Scalar};
 
 /// Complete list of supported Excel worksheet function names in `wenlan-calc`.
 pub const SUPPORTED_FUNCTIONS: &[&str] = &[
+    "SEQUENCE",
+    "FILTER",
+    "SORT",
+    "SORTBY",
+    "UNIQUE",
+    "RAND",
+    "RANDBETWEEN",
     // Core (eval.rs) — 16
     "SUM",
     "AVERAGE",
@@ -1072,7 +1079,7 @@ impl Runtime<'_> {
         for a in args {
             match a {
                 Arg::Ref(area, _) => {
-                    self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                    self.for_values(area.sheet, area.rect, |r, c, _| {
                         self.check()?;
                         match scalar(self.read(area.sheet, r, c)?)? {
                             Scalar::Number(n) => out.push(n),

@@ -18,6 +18,7 @@ pub const MATH: &str = "http://schemas.openxmlformats.org/officeDocument/2006/ma
 pub fn namespace(prefix: &str) -> &str {
     match prefix {
         "w" => WORD,
+        "mc" => "http://schemas.openxmlformats.org/markup-compatibility/2006",
         "r" => REL,
         "wp" => WPD,
         "m" => MATH,
@@ -170,6 +171,33 @@ impl Element {
             return Err(invalid("element exceeds authoring budget"));
         }
         Ok(parse(xml, 128, &mut 1_000_000)?.0)
+    }
+    /// Select the same supported markup-compatibility branch for rendering and editing.
+    pub fn alternate_branch(&self) -> Option<&Self> {
+        self.children.get(self.alternate_index()?)?.as_element()
+    }
+    pub(super) fn alternate_index(&self) -> Option<usize> {
+        if !self.is("mc", "AlternateContent") {
+            return None;
+        }
+        self.children
+            .iter()
+            .position(|n| {
+                n.as_element().is_some_and(|c| {
+                    c.is("mc", "Choice")
+                        && c.attr("Requires").is_some_and(|r| {
+                            !r.trim().is_empty()
+                                && r.split_whitespace().all(|ns| {
+                                    matches!(ns, "w" | "m" | "a" | "wps" | "wpg" | "w14" | "wp14")
+                                })
+                        })
+                })
+            })
+            .or_else(|| {
+                self.children
+                    .iter()
+                    .position(|n| n.as_element().is_some_and(|c| c.is("mc", "Fallback")))
+            })
     }
     pub fn local(&self) -> &str {
         split(&self.name).1

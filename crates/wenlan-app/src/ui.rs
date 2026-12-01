@@ -1,6 +1,9 @@
 //! Corporate Clean adapter shared by the workbench and editor widgets.
+pub mod color_picker;
 mod icons;
+pub mod popover;
 mod reorder;
+pub mod ribbon_kit;
 pub use reorder::reorderable;
 pub mod motion;
 use iced::{

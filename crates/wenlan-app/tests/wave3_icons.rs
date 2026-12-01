@@ -15,7 +15,7 @@ fn every_registered_svg_loads_and_paints_visible_artwork() {
     .unwrap();
     let size = Size::new(32, 32);
     let rect = Rectangle::with_size(Size::new(32., 32.));
-    assert_eq!(UiIcon::ALL.len(), 127);
+    assert_eq!(UiIcon::ALL.len(), 143);
     let mut artwork = std::collections::HashSet::new();
     for &icon in UiIcon::ALL {
         assert!(

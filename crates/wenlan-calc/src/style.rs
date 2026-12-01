@@ -91,6 +91,7 @@ pub enum Underline {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Horizontal {
+    Justify,
     Left,
     Center,
     Right,
@@ -110,6 +111,10 @@ pub enum Side {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Border {
+    Dashed,
+    Dotted,
+    DashDot,
+    DashDotDot,
     Thin,
     Medium,
     Double,
@@ -119,6 +124,26 @@ pub enum BorderMode {
     Outline,
     All,
     None,
+}
+/// Color identity used by spreadsheet editors. RGB is the preview under the current workbook theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleColor {
+    Auto,
+    None,
+    Theme {
+        slot: u8,
+        tint_milli: i16,
+        rgb: [u8; 3],
+    },
+    Rgb([u8; 3]),
+}
+impl StyleColor {
+    pub fn preview(self) -> Option<[u8; 3]> {
+        match self {
+            Self::Rgb(rgb) | Self::Theme { rgb, .. } => Some(rgb),
+            Self::Auto | Self::None => None,
+        }
+    }
 }
 /// RGB values below belong to authored workbook content.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -131,6 +156,11 @@ pub struct CellStyle {
     pub size: Option<f64>,
     pub color: Option<[u8; 3]>,
     pub fill: Option<[u8; 3]>,
+    pub wrap_text: Option<bool>,
+    pub shrink_to_fit: Option<bool>,
+    pub indent: Option<u16>,
+    pub rotation: Option<u16>,
+    pub border_colors: Option<BTreeMap<Side, [u8; 3]>>,
     pub horizontal: Option<Horizontal>,
     pub vertical: Option<Vertical>,
     pub number: Option<NumberFormat>,
@@ -140,8 +170,23 @@ impl CellStyle {
     fn overlay(&mut self, patch: &Self) {
         macro_rules! overlay{($($field:ident),+) => {$(if patch.$field.is_some(){self.$field=patch.$field.clone();})+}}
         overlay!(
-            bold, italic, underline, strike, font, size, color, fill, horizontal, vertical, number,
-            borders
+            bold,
+            italic,
+            underline,
+            strike,
+            font,
+            size,
+            color,
+            fill,
+            horizontal,
+            vertical,
+            number,
+            borders,
+            wrap_text,
+            shrink_to_fit,
+            indent,
+            rotation,
+            border_colors
         );
     }
 }

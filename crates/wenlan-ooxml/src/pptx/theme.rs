@@ -97,6 +97,219 @@ impl ThemePalette {
     }
 }
 
+/// Curated WPS-aligned DrawingML shape preset that renders natively across WenLan, PowerPoint, and LibreOffice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapePreset {
+    pub prst: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub default_w: f64,
+    pub default_h: f64,
+}
+
+/// 20 high-frequency WPS Presentation shapes backed natively by `wenlan_doc::display::ppt`.
+pub const WPS_SHAPE_PRESETS: &[ShapePreset] = &[
+    // 基本形状
+    ShapePreset {
+        prst: "rect",
+        label: "矩形",
+        category: "基本形状",
+        default_w: 0.28,
+        default_h: 0.18,
+    },
+    ShapePreset {
+        prst: "roundRect",
+        label: "圆角矩形",
+        category: "基本形状",
+        default_w: 0.28,
+        default_h: 0.18,
+    },
+    ShapePreset {
+        prst: "ellipse",
+        label: "椭圆",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "triangle",
+        label: "等腰三角形",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "diamond",
+        label: "菱形",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "parallelogram",
+        label: "平行四边形",
+        category: "基本形状",
+        default_w: 0.28,
+        default_h: 0.18,
+    },
+    ShapePreset {
+        prst: "pentagon",
+        label: "五边形",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "hexagon",
+        label: "六边形",
+        category: "基本形状",
+        default_w: 0.24,
+        default_h: 0.20,
+    },
+    ShapePreset {
+        prst: "octagon",
+        label: "八边形",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "donut",
+        label: "同心圆环",
+        category: "基本形状",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "plus",
+        label: "十字形",
+        category: "基本形状",
+        default_w: 0.20,
+        default_h: 0.20,
+    },
+    ShapePreset {
+        prst: "cloud",
+        label: "云形",
+        category: "基本形状",
+        default_w: 0.28,
+        default_h: 0.20,
+    },
+    // 箭头与流程
+    ShapePreset {
+        prst: "rightArrow",
+        label: "右箭头",
+        category: "箭头与流程",
+        default_w: 0.26,
+        default_h: 0.14,
+    },
+    ShapePreset {
+        prst: "leftArrow",
+        label: "左箭头",
+        category: "箭头与流程",
+        default_w: 0.26,
+        default_h: 0.14,
+    },
+    ShapePreset {
+        prst: "upArrow",
+        label: "上箭头",
+        category: "箭头与流程",
+        default_w: 0.14,
+        default_h: 0.26,
+    },
+    ShapePreset {
+        prst: "downArrow",
+        label: "下箭头",
+        category: "箭头与流程",
+        default_w: 0.14,
+        default_h: 0.26,
+    },
+    ShapePreset {
+        prst: "chevron",
+        label: "燕尾箭头",
+        category: "箭头与流程",
+        default_w: 0.28,
+        default_h: 0.16,
+    },
+    ShapePreset {
+        prst: "flowChartTerminator",
+        label: "流程起止",
+        category: "箭头与流程",
+        default_w: 0.28,
+        default_h: 0.14,
+    },
+    // 星形与标注
+    ShapePreset {
+        prst: "star5",
+        label: "五角星",
+        category: "星形与标注",
+        default_w: 0.22,
+        default_h: 0.22,
+    },
+    ShapePreset {
+        prst: "wedgeRectCallout",
+        label: "矩形标注",
+        category: "星形与标注",
+        default_w: 0.30,
+        default_h: 0.20,
+    },
+];
+
+/// Semantic PresentationML paint for shape fills, shape outlines, and slide backgrounds.
+/// Preserves `<a:schemeClr>` + `<a:lumMod>`/`<a:lumOff>` links when picking from the 70-color theme matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlidePaint {
+    None,
+    Rgb([u8; 3]),
+    /// DrawingML scheme color slot (e.g. `"lt1"`, `"dk1"`, `"accent1"`) with signed tint in
+    /// thousandths (`-500` = 50% darker shade, `+800` = 80% lighter tint).
+    Scheme {
+        slot: &'static str,
+        tint_milli: i16,
+    },
+}
+
+impl SlidePaint {
+    /// Convert a 0..=9 theme palette column index (`[lt1, dk1, lt2, dk2, accent1..6]`) + tint
+    /// into a semantic `SlidePaint::Scheme`.
+    pub fn from_theme_slot(slot_index: u8, tint_milli: i16) -> Self {
+        const SLOTS: [&str; 10] = [
+            "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5",
+            "accent6",
+        ];
+        let slot = SLOTS[(slot_index as usize).min(9)];
+        Self::Scheme {
+            slot,
+            tint_milli: tint_milli.clamp(-990, 990),
+        }
+    }
+
+    pub(super) fn to_fill_xml(self) -> String {
+        match self {
+            Self::None => "<a:noFill/>".into(),
+            Self::Rgb([r, g, b]) => {
+                format!("<a:solidFill><a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/></a:solidFill>")
+            }
+            Self::Scheme { slot, tint_milli } => {
+                let t = tint_milli.clamp(-990, 990);
+                if t == 0 {
+                    format!("<a:solidFill><a:schemeClr val=\"{slot}\"/></a:solidFill>")
+                } else if t > 0 {
+                    let lum_mod = (1000 - i32::from(t)) * 100;
+                    let lum_off = i32::from(t) * 100;
+                    format!(
+                        "<a:solidFill><a:schemeClr val=\"{slot}\"><a:lumMod val=\"{lum_mod}\"/><a:lumOff val=\"{lum_off}\"/></a:schemeClr></a:solidFill>"
+                    )
+                } else {
+                    let lum_mod = (1000 + i32::from(t)) * 100;
+                    format!(
+                        "<a:solidFill><a:schemeClr val=\"{slot}\"><a:lumMod val=\"{lum_mod}\"/></a:schemeClr></a:solidFill>"
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// One cell inside a PowerPoint `a:tbl` table shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlideTableCell {
@@ -295,16 +508,7 @@ pub(super) fn read_slide_tables(
                 let fill = t
                     .direct(tc, A, "tcPr")
                     .and_then(|pr| t.direct(pr, A, "solidFill"))
-                    .and_then(|sf| {
-                        if let Some(srgb) = t.direct(sf, A, "srgbClr") {
-                            t.nodes[srgb].attr("val").map(|v| v.to_ascii_uppercase())
-                        } else if let Some(sc) = t.direct(sf, A, "schemeClr") {
-                            let slot = t.nodes[sc].attr("val")?;
-                            Some(resolve_color_ref(&format!("scheme:{slot}"), theme))
-                        } else {
-                            None
-                        }
-                    });
+                    .and_then(|sf| graphics::parse_color_hex_from_parent(t, sf, theme));
                 let mut paras = Vec::new();
                 let mut runs = Vec::new();
                 let mut align = None;
@@ -326,13 +530,12 @@ pub(super) fn read_slide_tables(
                                     any_text = true;
                                     let mut style = t
                                         .down(p, &[(A, "pPr"), (A, "defRPr")])
-                                        .map(|id| TextStyle::parse(t, id))
+                                        .map(|id| graphics::parse_rich_text_style(t, id, theme))
                                         .unwrap_or_default();
                                     if let Some(rpr) = t.direct(r, A, "rPr") {
-                                        style.cascade(&TextStyle::parse(t, rpr));
-                                    }
-                                    if let Some(ink) = &mut style.color {
-                                        *ink = resolve_color_ref(ink, theme);
+                                        style.cascade(&graphics::parse_rich_text_style(
+                                            t, rpr, theme,
+                                        ));
                                     }
                                     all_bold &= style.bold.unwrap_or(false);
                                     if line.is_empty() && !paras.is_empty() {
@@ -436,16 +639,24 @@ pub(super) fn read_paragraph_bullets(t: &Tree) -> io::Result<BTreeMap<(ObjectId,
 }
 
 impl<Rd: Read + Seek> Presentation<Rd> {
-    /// Resolve `theme1.xml` colors (`dk1/lt1/dk2/lt2/accent1..6/bg1/tx1/hlink/folHlink`) for `page`.
+    /// Resolve `theme1.xml` colors (`dk1/lt1/dk2/lt2/accent1..6/bg1/tx1/hlink/folHlink`) for `page`,
+    /// including any layout/slide `p:clrMapOvr/a:overrideClrMapping`.
     pub fn theme_colors(&mut self, page: PageId) -> io::Result<BTreeMap<String, String>> {
-        let master = self.slide(page)?.master.clone();
-        read_theme_colors(self, &master)
+        let info = self.slide(page)?.clone();
+        let mut theme = read_theme_colors(self, &info.master)?;
+        if let Ok(layout_tree) = self.tree(&info.layout) {
+            graphics::apply_clr_map_override(&layout_tree, &mut theme);
+        }
+        if let Ok(slide_tree) = self.tree(&info.part) {
+            graphics::apply_clr_map_override(&slide_tree, &mut theme);
+        }
+        Ok(theme)
     }
 
     /// Extract structured tables (`a:tbl`) on `page` with theme colors resolved.
     pub fn slide_tables(&mut self, page: PageId) -> io::Result<Vec<SlideTable>> {
         let info = self.slide(page)?.clone();
-        let theme = read_theme_colors(self, &info.master)?;
+        let theme = self.theme_colors(page)?;
         let t = self.tree(&info.part)?;
         read_slide_tables(&t, &theme)
     }
@@ -912,6 +1123,173 @@ impl<Rd: Read + Seek> Presentation<Rd> {
         self.store(&theme_part, apply(t.xml, vec![(range, scheme_xml)])?)
     }
 
+    /// Return the active slide master's 10 base theme colors in standard WPS/OOXML palette order:
+    /// `[lt1, dk1, lt2, dk2, accent1, accent2, accent3, accent4, accent5, accent6]`.
+    pub fn theme_palette_slots(&mut self, page: PageId) -> io::Result<[[u8; 3]; 10]> {
+        let map = self.theme_colors(page)?;
+        let slots = [
+            ("lt1", [255, 255, 255]),
+            ("dk1", [15, 23, 42]),
+            ("lt2", [241, 245, 249]),
+            ("dk2", [71, 85, 105]),
+            ("accent1", [30, 64, 175]),
+            ("accent2", [30, 97, 70]),
+            ("accent3", [181, 74, 46]),
+            ("accent4", [89, 62, 138]),
+            ("accent5", [73, 83, 94]),
+            ("accent6", [59, 130, 246]),
+        ];
+        let mut out = [[0u8; 3]; 10];
+        for (idx, (key, fallback)) in slots.into_iter().enumerate() {
+            out[idx] = map
+                .get(key)
+                .and_then(|hex| parse_hex6(hex))
+                .unwrap_or(fallback);
+        }
+        Ok(out)
+    }
+
+    /// Update an existing shape's fill and/or outline stroke in place while keeping geometry, text,
+    /// placeholders, and native extensions intact.
+    pub fn set_shape_paint(
+        &mut self,
+        part: &str,
+        object: ObjectId,
+        fill: Option<SlidePaint>,
+        stroke: Option<SlidePaint>,
+    ) -> io::Result<()> {
+        if let Some(fill_paint) = fill {
+            let t = self.tree(part)?;
+            let shape = object_node(&t, object)?;
+            let sp = t
+                .direct(shape, P, "spPr")
+                .ok_or_else(|| invalid("shape properties unavailable"))?;
+            let snippet = t.dialect(fill_paint.to_fill_xml());
+            let existing = t.nodes[sp].children.iter().copied().find(|&c| {
+                t.nodes[c].namespace == A
+                    && matches!(
+                        t.nodes[c].name.as_str(),
+                        "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+                    )
+            });
+            let edit = if let Some(node) = existing {
+                (t.nodes[node].full.clone(), snippet)
+            } else {
+                let insert_at = t.nodes[sp]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| {
+                        t.nodes[c].namespace == A
+                            && matches!(
+                                t.nodes[c].name.as_str(),
+                                "ln" | "effectLst" | "effectDag" | "scene3d" | "sp3d" | "extLst"
+                            )
+                    })
+                    .map(|c| t.nodes[c].full.start)
+                    .unwrap_or(t.nodes[sp].inside.end);
+                (insert_at..insert_at, snippet)
+            };
+            self.store(part, apply(t.xml, vec![edit])?)?;
+        }
+        if let Some(stroke_paint) = stroke {
+            let t = self.tree(part)?;
+            let shape = object_node(&t, object)?;
+            let sp = t
+                .direct(shape, P, "spPr")
+                .ok_or_else(|| invalid("shape properties unavailable"))?;
+            let existing_ln = t.direct(sp, A, "ln");
+            let width_attr = existing_ln
+                .and_then(|ln| t.nodes[ln].attr("w"))
+                .map(|w| format!(" w=\"{}\"", esc(w)))
+                .unwrap_or_else(|| " w=\"19050\"".into());
+            let ln_xml = t.dialect(match stroke_paint {
+                SlidePaint::None => "<a:ln><a:noFill/></a:ln>".into(),
+                other => format!("<a:ln{width_attr}>{}</a:ln>", other.to_fill_xml()),
+            });
+            let edit = if let Some(ln) = existing_ln {
+                (t.nodes[ln].full.clone(), ln_xml)
+            } else {
+                let insert_at = t.nodes[sp]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| {
+                        t.nodes[c].namespace == A
+                            && matches!(
+                                t.nodes[c].name.as_str(),
+                                "effectLst" | "effectDag" | "scene3d" | "sp3d" | "extLst"
+                            )
+                    })
+                    .map(|c| t.nodes[c].full.start)
+                    .unwrap_or(t.nodes[sp].inside.end);
+                (insert_at..insert_at, ln_xml)
+            };
+            self.store(part, apply(t.xml, vec![edit])?)?;
+        }
+        Ok(())
+    }
+
+    /// Change an existing shape's DrawingML preset geometry (`<a:prstGeom prst="..."/>`) in place.
+    pub fn set_shape_preset(
+        &mut self,
+        part: &str,
+        object: ObjectId,
+        preset: &str,
+    ) -> io::Result<()> {
+        if preset.is_empty() || !preset.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(invalid("invalid DrawingML shape preset"));
+        }
+        let t = self.tree(part)?;
+        let shape = object_node(&t, object)?;
+        let sp = t
+            .direct(shape, P, "spPr")
+            .ok_or_else(|| invalid("shape properties unavailable"))?;
+        if let Some(geom) = t.direct(sp, A, "prstGeom") {
+            let edit = t.attr_edit(geom, "prst", preset)?;
+            self.store(part, apply(t.xml, vec![edit])?)
+        } else {
+            let insert_at = t
+                .direct(sp, A, "xfrm")
+                .map(|x| t.nodes[x].full.end)
+                .unwrap_or(t.nodes[sp].inside.start);
+            let snippet = t.dialect(format!(
+                "<a:prstGeom prst=\"{preset}\"><a:avLst/></a:prstGeom>"
+            ));
+            self.store(part, apply(t.xml, vec![(insert_at..insert_at, snippet)])?)
+        }
+    }
+
+    /// Update a slide's `<p:bg>` using semantic `SlidePaint` (supports theme+tint, explicit RGB, or
+    /// `SlidePaint::None` to restore master/layout inheritance).
+    pub fn set_slide_background_paint(&mut self, part: &str, paint: SlidePaint) -> io::Result<()> {
+        let t = self.tree(part)?;
+        let common = t
+            .direct(0, P, "cSld")
+            .ok_or_else(|| invalid("missing common slide data"))?;
+        let existing_bg = t.direct(common, P, "bg");
+        match paint {
+            SlidePaint::None => {
+                if let Some(bg) = existing_bg {
+                    let range = t.nodes[bg].full.clone();
+                    self.store(part, apply(t.xml, vec![(range, String::new())])?)
+                } else {
+                    Ok(())
+                }
+            }
+            other => {
+                let snippet = t.dialect(format!(
+                    "<p:bg xmlns:p=\"{P}\" xmlns:a=\"{A}\"><p:bgPr>{}<a:effectLst/></p:bgPr></p:bg>",
+                    other.to_fill_xml()
+                ));
+                let range = existing_bg
+                    .map(|bg| t.nodes[bg].full.clone())
+                    .unwrap_or(t.nodes[common].inside.start..t.nodes[common].inside.start);
+                self.store(part, apply(t.xml, vec![(range, snippet)])?)
+            }
+        }
+    }
+
     fn alloc_part(&self, stem: &str) -> String {
         for n in 1u64..1_000_000 {
             let p = format!("{stem}{n}.xml");
@@ -1037,6 +1415,108 @@ mod tests {
         assert_eq!(reopened.slides().len(), 2);
         Ok(())
     }
+
+    #[test]
+    fn shape_paint_presets_and_theme_slots_roundtrip_through_visual_pipeline() -> io::Result<()> {
+        let mut buf = Vec::new();
+        DeckBuilder::default().write(&mut buf)?;
+        let mut pres = Presentation::open(Cursor::new(buf), Limits::default())?;
+        let slide = pres.slides()[0].clone();
+
+        // 10-slot palette extraction matches WPS/OOXML order `[lt1, dk1, lt2, dk2, accent1..6]`
+        let slots = pres.theme_palette_slots(slide.id)?;
+        assert_eq!(slots[0], [255, 255, 255]); // lt1
+        assert_eq!(slots[4], [0x1E, 0x40, 0xAF]); // accent1
+
+        // Insert a preset WPS shape and assign semantic theme+tint fill & stroke
+        let id = pres.next_object_id(&slide.part)?;
+        let preset = &WPS_SHAPE_PRESETS[1]; // roundRect
+        let mut shape = Shape::text_box(
+            id,
+            preset.label,
+            "主题色联动",
+            Geometry::fractions(
+                pres.page_size(),
+                0.2,
+                0.25,
+                preset.default_w,
+                preset.default_h,
+            )?,
+        );
+        shape.kind = ObjectKind::Shape(preset.prst.into());
+        pres.add_shape(&slide.part, &shape)?;
+        pres.set_shape_paint(
+            &slide.part,
+            id,
+            Some(SlidePaint::from_theme_slot(4, 600)), // accent1 +60% tint
+            Some(SlidePaint::from_theme_slot(4, -250)), // accent1 -25% shade
+        )?;
+        pres.set_shape_preset(&slide.part, id, "star5")?;
+        pres.set_slide_background_paint(&slide.part, SlidePaint::from_theme_slot(2, -100))?;
+
+        // Reopen and verify full visual pipeline resolves tinted RGBA + star5 geometry
+        let digest = pres.digest();
+        let mut out = Vec::new();
+        pres.write_copy(digest, &mut out)?;
+        let mut reopened = Presentation::open(Cursor::new(out), Limits::default())?;
+        let visual = reopened.resolved_visual_slide(slide.id)?;
+        let found = visual
+            .graphics
+            .iter()
+            .find(|g| g.id == id)
+            .expect("inserted preset shape visible");
+        assert!(matches!(
+            &found.kind,
+            SlideGraphicKind::Shape { preset, .. } if preset == "star5"
+        ));
+        let PaintFill::Solid(before_fill) = found.fill else {
+            panic!("expected solid tinted fill, got {:?}", found.fill);
+        };
+        assert!(found.stroke.is_some());
+
+        // Switching presentation ThemePalette dynamically re-colors theme-linked shape fill!
+        let terracotta = &ThemePalette::presets()[2];
+        reopened.apply_theme_palette(slide.id, terracotta)?;
+        let slots_after = reopened.theme_palette_slots(slide.id)?;
+        assert_eq!(slots_after[4], [0xB5, 0x4A, 0x2E]); // terracotta accent1
+        let visual_after = reopened.resolved_visual_slide(slide.id)?;
+        let found_after = visual_after
+            .graphics
+            .iter()
+            .find(|g| g.id == id)
+            .expect("shape still present");
+        let PaintFill::Solid(after_fill) = found_after.fill else {
+            panic!("expected solid fill after theme switch");
+        };
+        assert_ne!(
+            before_fill, after_fill,
+            "theme-linked shape fill must adapt automatically when deck theme switches"
+        );
+        // Verify PaintFill::None clears fill cleanly
+        reopened.set_shape_paint(
+            &slide.part,
+            id,
+            Some(SlidePaint::None),
+            Some(SlidePaint::None),
+        )?;
+        let cleared = reopened.resolved_visual_slide(slide.id)?;
+        let found_cleared = cleared.graphics.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(found_cleared.fill, PaintFill::None);
+        assert!(found_cleared.stroke.is_none());
+        Ok(())
+    }
+}
+
+fn parse_hex6(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&s[0..2], 16).ok()?,
+        u8::from_str_radix(&s[2..4], 16).ok()?,
+        u8::from_str_radix(&s[4..6], 16).ok()?,
+    ])
 }
 
 #[cfg(test)]

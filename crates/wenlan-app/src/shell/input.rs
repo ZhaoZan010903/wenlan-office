@@ -244,6 +244,15 @@ impl Shell {
             Event::Window(window::Event::Resized(s)) => {
                 self.width = s.width;
                 self.height = s.height;
+                if !self.narrow_review()
+                    && matches!(&self.tab().body,Body::Office(p) if p.ribbon.menu==Some(wenlan_app::office::RibbonMenu::ReviewMore))
+                {
+                    let i = self.index(self.active).context("文档已关闭")?;
+                    if let Body::Office(p) = &mut self.tabs[i].body {
+                        p.ribbon.menu = None;
+                    }
+                    self.focus(matches!(&self.tab().body, Body::Office(p) if p.has_entry()))?;
+                }
                 if !platform::caption_state().maximized && s.width >= 510. && s.height >= 390. {
                     self.desktop.normal_size = Some([s.width, s.height]);
                 }
@@ -347,7 +356,10 @@ impl Shell {
                         iced::widget::operation::focus("wenlan-writing-surface"),
                         self.writing_effect(self.active, effect)?,
                     ]));
-                } else if self.text_focus {
+                } else if self.text_focus
+                    && !self.composing
+                    && status != iced::event::Status::Captured
+                {
                     self.focus(false)?;
                     self.reframe()?
                 }
@@ -415,6 +427,40 @@ impl Shell {
                         self.reframe()?
                     }
                     return Ok(Task::none());
+                }
+                if status != iced::event::Status::Captured
+                    && let Some(action) = self.review_access_key(key)
+                {
+                    return self.dispatch(action);
+                }
+                if let Body::Office(p) = &self.tab().body
+                    && let Some(menu) = p.ribbon.menu
+                {
+                    use wenlan_app::office::{Message as O, RibbonEvent as R, RibbonMenu};
+                    if status == iced::event::Status::Captured {
+                        return Ok(Task::none());
+                    }
+                    let event = match key.as_ref() {
+                        Key::Named(Named::Escape) => Some(R::Close),
+                        Key::Named(Named::ArrowLeft) => Some(R::Move(-1, 0)),
+                        Key::Named(Named::ArrowRight) => Some(R::Move(1, 0)),
+                        Key::Named(Named::ArrowUp) => Some(R::Move(0, -1)),
+                        Key::Named(Named::ArrowDown) => Some(R::Move(0, 1)),
+                        Key::Named(Named::Enter)
+                            if matches!(
+                                menu,
+                                RibbonMenu::Font | RibbonMenu::Fill | RibbonMenu::SlideBackground
+                            ) =>
+                        {
+                            Some(R::ApplyFocused)
+                        }
+                        _ => None,
+                    };
+                    return if let Some(e) = event {
+                        self.office_action(self.active, O::Ribbon(e))
+                    } else {
+                        Ok(Task::none())
+                    };
                 }
                 if key == &Key::Named(Named::F1) && !modifiers.alt() {
                     return self.command(if modifiers.command() {

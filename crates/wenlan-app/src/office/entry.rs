@@ -64,7 +64,7 @@ impl WordText {
     }
 }
 impl Entry {
-    fn inset(&self) -> (f32, f32) {
+    pub(super) fn inset(&self) -> (f32, f32) {
         if self.word.is_some() {
             (1., 0.)
         } else {
@@ -320,10 +320,14 @@ impl canvas::Program<Message> for Field<'_> {
                 if state.held || self.entry.selecting =>
             {
                 let p = cursor.position_from(bounds.position())?;
-                Message::EntryPoint(
-                    Point::new(p.x.clamp(0., bounds.width), p.y.clamp(0., bounds.height)),
-                    true,
-                )
+                // The Word document maps a drag outside the active paragraph to the
+                // next paragraph. Other entry widgets keep their single-field bounds.
+                let p = if self.document {
+                    p
+                } else {
+                    Point::new(p.x.clamp(0., bounds.width), p.y.clamp(0., bounds.height))
+                };
+                Message::EntryPoint(p, true)
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Window(iced::window::Event::Unfocused)

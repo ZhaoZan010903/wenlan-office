@@ -7,13 +7,20 @@ pub enum AxisKind {
     Row,
     Column,
 }
+#[derive(Clone)]
+enum RefOwner {
+    Cell(Cell),
+    Name((Option<SheetId>, String)),
+}
+#[derive(Clone)]
 struct RefEdit {
-    cell: Cell,
+    owner: RefOwner,
     index: usize,
     old: (End, Option<End>),
     new: (End, Option<End>),
 }
 /// Captures only removed cells, changed range endpoints and the axis splice.
+#[derive(Clone)]
 pub struct StructureUndo {
     pub sheet: SheetId,
     pub kind: AxisKind,
@@ -25,6 +32,7 @@ pub struct StructureUndo {
     undone: bool,
 }
 /// Retains the removed worksheet's sparse inputs and original identities for undo.
+#[derive(Clone)]
 pub struct RemovedSheet {
     scope: Arc<()>,
     id: SheetId,
@@ -40,7 +48,11 @@ enum Members {
     Point(Cell),
     Area(Vec<AxisSlice>, Vec<AxisSlice>),
 }
-type Inventory = BTreeMap<Cell, Vec<Members>>;
+#[derive(Default)]
+struct Inventory {
+    references: BTreeMap<Cell, Vec<Members>>,
+    spill_readers: BTreeSet<Cell>,
+}
 impl FormulaBook {
     /// Structural changes may move an A1 rectangle without changing any value
     /// it reads. Compare ordered identities, not rendered addresses. Run slices
@@ -85,7 +97,7 @@ impl FormulaBook {
                 .flat_map(|cols| cols.values().copied())
                 .filter(|k| !self.deps.by_formula.contains_key(k)),
         );
-        let mut out = Inventory::new();
+        let mut out = Inventory::default();
         for key in formulas {
             let Some(Entry::Formula(f)) = self.entries.get(&key) else {
                 continue;
@@ -99,27 +111,68 @@ impl FormulaBook {
                 .map(|(_, r)| self.membership(r))
                 .collect();
             if key.0 == sheet || !refs.is_empty() {
-                out.insert(key, refs);
+                out.references.insert(key, refs);
             }
         }
+        let mut users = VecDeque::new();
+        for (&(_, r, c), _) in self
+            .spills
+            .values
+            .range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+        {
+            if let Some(key) = self.key(sheet, r, c) {
+                self.deps.users(key, r, c, &mut users);
+            }
+        }
+        out.spill_readers.extend(users);
         out
     }
     fn finish_structure(&mut self, sheet: SheetId, before: Inventory) {
         let after = self.inventory(sheet);
-        let mut dirty = VecDeque::new();
-        for key in before.keys().filter(|k| !after.contains_key(k)) {
+        // Children are projected by rank, whereas formulas and their point watches use stable
+        // identities. Invalidate readers on both sides of the splice before projecting again.
+        let mut dirty: VecDeque<_> = before
+            .spill_readers
+            .union(&after.spill_readers)
+            .copied()
+            .collect();
+        let owners: Vec<_> = self
+            .spills
+            .area
+            .keys()
+            .filter(|k| k.0 == sheet)
+            .copied()
+            .collect();
+        if !owners.is_empty() {
+            let spills = Arc::make_mut(&mut self.spills);
+            spills.values.retain(|(s, _, _), _| *s != sheet);
+            spills.area.retain(|k, _| k.0 != sheet);
+            dirty.extend(owners.into_iter().filter(|k| self.entries.contains_key(k)));
+        }
+        for key in before
+            .references
+            .keys()
+            .filter(|k| !after.references.contains_key(k))
+        {
             self.deps.remove(*key);
+            self.volatile.remove(key);
             self.active_refs.remove(key);
             self.cache.remove(key);
             self.dirty.remove(key);
         }
-        for (key, members) in after {
+        for (key, members) in after.references {
+            if self.entries.get(&key).is_some_and(Self::volatile_formula) {
+                self.volatile.insert(key);
+            }
+            if key.0 == sheet && self.cache.get(&key) == Some(&Scalar::Error(FormulaError::Spill)) {
+                dirty.push_back(key);
+            }
             let watches = self.watches(key);
             if self.deps.by_formula.get(&key) != Some(&watches) {
                 self.deps.remove(key);
                 self.deps.register(key, watches);
             }
-            if before.get(&key) != Some(&members) {
+            if before.references.get(&key) != Some(&members) {
                 dirty.push_back(key);
             }
         }
@@ -194,8 +247,19 @@ impl FormulaBook {
             }
             e
         };
-        for (&cell, entry) in &self.entries {
-            let Entry::Formula(f) = entry else { continue };
+        let owners = self
+            .entries
+            .iter()
+            .filter_map(|(&cell, entry)| match entry {
+                Entry::Formula(f) => Some((RefOwner::Cell(cell), f)),
+                _ => None,
+            })
+            .chain(
+                self.definitions
+                    .iter()
+                    .map(|(name, f)| (RefOwner::Name(name.clone()), f)),
+            );
+        for (owner, f) in owners {
             for (index, r) in f.refs.iter().enumerate() {
                 if r.sheet != Some(sheet) {
                     continue;
@@ -224,7 +288,7 @@ impl FormulaBook {
                     last
                 };
                 edits.push(RefEdit {
-                    cell,
+                    owner: owner.clone(),
                     index,
                     old: (r.start, r.end),
                     new: (first, Some(last)),
@@ -235,7 +299,14 @@ impl FormulaBook {
     }
     fn apply_refs(&mut self, refs: &[RefEdit], forward: bool) {
         for d in refs {
-            if let Some(Entry::Formula(f)) = self.entries.get_mut(&d.cell) {
+            let formula = match &d.owner {
+                RefOwner::Cell(cell) => self.entries.get_mut(cell).and_then(|e| match e {
+                    Entry::Formula(f) => Some(f),
+                    _ => None,
+                }),
+                RefOwner::Name(key) => self.definitions.get_mut(key),
+            };
+            if let Some(f) = formula {
                 (f.refs[d.index].start, f.refs[d.index].end) = if forward { d.new } else { d.old };
             }
         }
@@ -450,6 +521,46 @@ impl FormulaBook {
             .set_hidden(start, count, hidden)?;
         self.advance();
         Ok(change)
+    }
+    /// Attach an independently imported sparse sheet without rebuilding existing formula graphs.
+    pub fn append_sheet(&mut self, sheet: Sheet) -> Result<(), CalcError> {
+        let mut one = Self::with_count_criteria(&Workbook::new(sheet), self.excel_count_criteria)?;
+        let id = one.active;
+        let state = one
+            .sheets
+            .remove(&id)
+            .ok_or_else(|| ModelError::new("missing sheet"))?;
+        if self.names.contains_key(&state.name.to_lowercase())
+            || !self.allocated.is_disjoint(&one.allocated)
+        {
+            return Err(ModelError::new("duplicate sheet identity or name"));
+        }
+        self.allocated.extend(one.allocated);
+        self.order.push(id);
+        self.names.insert(state.name.to_lowercase(), id);
+        self.sheets.insert(id, state);
+        let inputs = one
+            .entries
+            .into_iter()
+            .map(|(k, v)| {
+                let input = match v {
+                    Entry::Number(n) => CellInput::Number(n),
+                    Entry::Text(s) => CellInput::Text(s),
+                    Entry::Boolean(b) => CellInput::Boolean(b),
+                    Entry::Formula(f) => CellInput::Formula(f.source),
+                };
+                (k, input)
+            })
+            .collect::<Vec<_>>();
+        for (k, input) in inputs {
+            let (r, c) = self
+                .address_of(id, k.1, k.2)
+                .ok_or_else(|| ModelError::new("invalid sheet cell"))?;
+            let entry = self.compile(id, input);
+            self.replace_entry(k, r, c, Some(entry));
+        }
+        self.advance();
+        Ok(())
     }
     pub fn rename_sheet(
         &mut self,

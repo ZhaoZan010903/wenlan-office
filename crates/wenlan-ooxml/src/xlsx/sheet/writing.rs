@@ -24,15 +24,21 @@ fn emit_cell(w: &mut dyn Write, r: u32, c: u32, v: &Cell) -> io::Result<()> {
         Scalar::Error(_) => "e",
         _ => "n",
     };
-    write!(w, "<c r=\"{id}\" s=\"{}\" t=\"{typ}\">", v.style)?;
-    if let Some(f) = &v.formula {
-        write!(
-            w,
-            "<f>{}</f>",
-            esc(f
-                .strip_prefix('=')
-                .ok_or_else(|| bad("formula requires ="))?)
-        )?
+    let array = v
+        .formula
+        .as_deref()
+        .and_then(super::super::book::dynamic::formula);
+    let meta = if array.is_some() { r#" cm="1""# } else { "" };
+    write!(w, "<c r=\"{id}\" s=\"{}\" t=\"{typ}\"{meta}>", v.style)?;
+    if let Some(f) = array.as_ref().or(v.formula.as_ref()) {
+        let formula = esc(f
+            .strip_prefix('=')
+            .ok_or_else(|| bad("formula requires ="))?);
+        if array.is_some() {
+            write!(w, r#"<f t="array" ref="{id}">{formula}</f>"#)?
+        } else {
+            write!(w, "<f>{formula}</f>")?
+        }
     }
     match &v.value {
         Scalar::Text(s) if v.formula.is_none() => {
@@ -197,6 +203,9 @@ pub(in crate::xlsx) fn write(
             ]),
             u8::from(c.stop_if_true)
         )?;
+        if let Some(scale) = s.color_scales.get(&c.priority) {
+            scales::write(w, scale)?;
+        }
         for f in &c.formulas {
             write!(w, "<formula>{}</formula>", esc(f))?
         }

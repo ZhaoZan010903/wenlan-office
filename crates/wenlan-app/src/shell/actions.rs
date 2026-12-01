@@ -991,7 +991,7 @@ id))
                 };
                 let job = p.update(Message::Find(event))?;
                 let scroll = p.find_scroll().map(move |m| Msg::Office(id, m));
-                let editing = p.has_entry() && !p.finding();
+                let editing = p.has_entry() && !p.finding() && p.ribbon.menu.is_none();
                 self.focus(editing)?;
                 let render = job
                     .map(|j| Task::perform(async move { j.run() }, move |m| Msg::Office(id, m)))
@@ -1044,6 +1044,19 @@ id))
                     })
                 })
             }
+            Message::Ribbon(_) => {
+                let Body::Office(p) = &mut self.tabs[i].body else {
+                    return Ok(Task::none());
+                };
+                let job = p.update(msg)?;
+                let focus = p.has_entry() && !p.finding() && p.ribbon.menu.is_none();
+                if id == self.active && !self.composing {
+                    self.focus(focus)?;
+                }
+                Ok(job
+                    .map(|j| Task::perform(async move { j.run() }, move |m| Msg::Office(id, m)))
+                    .unwrap_or_else(Task::none))
+            }
             Message::SaveAs => self.save_as(id),
             Message::ExportPdf => {
                 let name = Path::new(&self.tabs[i].title).with_extension("pdf");
@@ -1055,6 +1068,7 @@ id))
                         return Ok(Task::none());
                     };
                     let preview = preview.clone();
+                    s.notice = "正在后台生成 PDF…".into();
                     s.export_selected(target, move |stage| {
                         Ok(preview.export_pdf(stage, &AtomicBool::new(false))?)
                     })
@@ -1070,7 +1084,7 @@ id))
                 if let Body::Office(p) = &mut self.tabs[i].body
                     && let Some(job) = p.update(other)?
                 {
-                    let editing = p.has_entry() && !p.finding();
+                    let editing = p.has_entry() && !p.finding() && p.ribbon.menu.is_none();
                     if id == self.active {
                         self.focus(editing)?;
                     }
@@ -1079,8 +1093,7 @@ id))
                     }));
                 }
                 if id == self.active {
-                    let editing =
-                        matches!(&self.tab().body,Body::Office(p) if p.has_entry() && !p.finding());
+                    let editing = matches!(&self.tab().body,Body::Office(p) if p.has_entry() && !p.finding() && p.ribbon.menu.is_none());
                     self.focus(editing)?;
                     if relocate && let Body::Office(p) = &self.tab().body {
                         return Ok(p.find_scroll().map(move |m| Msg::Office(id, m)));

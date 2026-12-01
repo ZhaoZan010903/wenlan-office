@@ -16,6 +16,7 @@ impl Runtime<'_> {
     pub(super) fn raw_scalar(&self, arg: &Arg) -> Res<Scalar> {
         match arg {
             Arg::Scalar(v) => Ok(v.clone()),
+            Arg::Matrix(m) => Ok(m.values[0].clone()),
             Arg::Ref(a, false) => self.read(a.sheet, a.rect.top, a.rect.left),
             Arg::Ref(_, true) => Ok(Scalar::Error(E::Value)),
         }
@@ -97,7 +98,7 @@ impl Runtime<'_> {
             // --- Lookup & Reference ---
             "INDEX" => self.fn_index(args),
             "MATCH" => self.fn_match(args),
-            "XLOOKUP" => self.fn_xlookup(args),
+            "XLOOKUP" => self.lookup_result(args).and_then(|v| self.scalar(&v)),
             "HLOOKUP" => self.fn_hlookup(args),
             "LOOKUP" => self.fn_vector_lookup(args),
             "ROW" => self.fn_row_col(args, true),
@@ -142,7 +143,15 @@ impl Runtime<'_> {
             "TEXT" if args.len() == 2 => {
                 let v = self.scalar(args[0])?;
                 let fmt = self.text_of(args[1])?;
-                Ok(Scalar::Text(format_excel_value(&v, &fmt)))
+                Ok(Scalar::Text(
+                    crate::number_format::format_cell(
+                        &v,
+                        0,
+                        Some(&fmt),
+                        self.book.epoch_offset != 0,
+                    )
+                    .text,
+                ))
             }
             "REPT" if args.len() == 2 => {
                 let s = self.text_of(args[0])?;
@@ -174,14 +183,18 @@ impl Runtime<'_> {
             "FIXED" => self.fn_fixed(args),
 
             // --- Date & Time ---
-            "TODAY" if args.is_empty() => Ok(Scalar::Number(today_serial() as f64)),
-            "NOW" if args.is_empty() => Ok(Scalar::Number(now_serial())),
+            "TODAY" if args.is_empty() => Ok(Scalar::Number(
+                (today_serial() - self.book.epoch_offset) as f64,
+            )),
+            "NOW" if args.is_empty() => {
+                Ok(Scalar::Number(now_serial() - self.book.epoch_offset as f64))
+            }
             "DATE" if args.len() == 3 => {
                 let y = num(self.scalar(args[0])?)?.trunc() as i32;
                 let m = num(self.scalar(args[1])?)?.trunc() as i32;
                 let d = num(self.scalar(args[2])?)?.trunc() as i32;
                 let y = if (0..1900).contains(&y) { y + 1900 } else { y };
-                let s = ymd_to_excel_serial(y, m, d).ok_or(E::Num)?;
+                let s = ymd_to_excel_serial(y, m, d).ok_or(E::Num)? - self.book.epoch_offset;
                 Ok(Scalar::Number(s as f64))
             }
             "TIME" if args.len() == 3 => {
@@ -196,17 +209,20 @@ impl Runtime<'_> {
             }
             "YEAR" if args.len() == 1 => {
                 let s = num(self.scalar(args[0])?)?;
-                let (y, _, _) = excel_serial_to_ymd(s).ok_or(E::Num)?;
+                let (y, _, _) =
+                    excel_serial_to_ymd(s + self.book.epoch_offset as f64).ok_or(E::Num)?;
                 Ok(Scalar::Number(f64::from(y)))
             }
             "MONTH" if args.len() == 1 => {
                 let s = num(self.scalar(args[0])?)?;
-                let (_, m, _) = excel_serial_to_ymd(s).ok_or(E::Num)?;
+                let (_, m, _) =
+                    excel_serial_to_ymd(s + self.book.epoch_offset as f64).ok_or(E::Num)?;
                 Ok(Scalar::Number(f64::from(m)))
             }
             "DAY" if args.len() == 1 => {
                 let s = num(self.scalar(args[0])?)?;
-                let (_, _, d) = excel_serial_to_ymd(s).ok_or(E::Num)?;
+                let (_, _, d) =
+                    excel_serial_to_ymd(s + self.book.epoch_offset as f64).ok_or(E::Num)?;
                 Ok(Scalar::Number(f64::from(d)))
             }
             "HOUR" if args.len() == 1 => {
@@ -492,7 +508,7 @@ impl Runtime<'_> {
         for a in args {
             match a {
                 Arg::Ref(area, _) => {
-                    self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                    self.for_values(area.sheet, area.rect, |r, c, _| {
                         self.check()?;
                         if let Scalar::Number(n) = scalar(self.read(area.sheet, r, c)?)? {
                             out.push(n);
@@ -552,7 +568,7 @@ impl Runtime<'_> {
         for a in args {
             match a {
                 Arg::Ref(area, _) => {
-                    self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                    self.for_values(area.sheet, area.rect, |r, c, _| {
                         self.check()?;
                         push(self.read(area.sheet, r, c)?, true)
                     })?;
@@ -732,7 +748,7 @@ impl Runtime<'_> {
             .ok_or_else(|| E::Na.into())
     }
 
-    fn fn_xlookup(&self, args: &[&Arg]) -> Res<Scalar> {
+    pub(super) fn lookup_result(&self, args: &[&Arg]) -> Res<Arg> {
         if !(3..=6).contains(&args.len()) {
             return Err(E::Value.into());
         }
@@ -749,8 +765,12 @@ impl Runtime<'_> {
         } else {
             1
         };
-        let (l_len, _, occupied) = self.vector_cells(lookup_area)?;
-        let (r_len, r_horiz, _) = self.vector_cells(return_area)?;
+        let (l_len, r_horiz, occupied) = self.vector_cells(lookup_area)?;
+        let r_len = if r_horiz {
+            return_area.rect.right - return_area.rect.left + 1
+        } else {
+            return_area.rect.bottom - return_area.rect.top + 1
+        };
         if l_len != r_len {
             return Err(E::Value.into());
         }
@@ -808,16 +828,23 @@ impl Runtime<'_> {
         let hit = found.or_else(|| best_approx.map(|(i, _)| i));
         match hit {
             Some(idx) => {
-                let v = if r_horiz {
-                    scalar(self.at(return_area, 0, idx)?)?
+                let mut result = return_area;
+                if r_horiz {
+                    result.rect.left += idx;
+                    result.rect.right = result.rect.left;
                 } else {
-                    scalar(self.at(return_area, idx, 0)?)?
-                };
-                Ok(v.zero_if_blank())
+                    result.rect.top += idx;
+                    result.rect.bottom = result.rect.top;
+                }
+                if result.rect.left == result.rect.right && result.rect.top == result.rect.bottom {
+                    Ok(Arg::Scalar(self.at(result, 0, 0)?.zero_if_blank()))
+                } else {
+                    Ok(Arg::Matrix(self.matrix(&Arg::Ref(result, true))?))
+                }
             }
             None => {
                 if args.len() >= 4 && !matches!(self.raw_scalar(args[3])?, Scalar::Blank) {
-                    Ok(self.scalar(args[3])?.zero_if_blank())
+                    Ok(args[3].clone())
                 } else {
                     Err(E::Na.into())
                 }
@@ -1078,7 +1105,7 @@ impl Runtime<'_> {
         for a in args {
             match a {
                 Arg::Ref(area, _) => {
-                    self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                    self.for_values(area.sheet, area.rect, |r, c, _| {
                         self.check()?;
                         let v = scalar(self.read(area.sheet, r, c)?)?;
                         if !matches!(v, Scalar::Blank) {
@@ -1106,7 +1133,7 @@ impl Runtime<'_> {
                     let rows = area.rect.bottom - area.rect.top + 1;
                     let cols = area.rect.right - area.rect.left + 1;
                     if ignore_empty {
-                        self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+                        self.for_values(area.sheet, area.rect, |r, c, _| {
                             self.check()?;
                             let v = scalar(self.read(area.sheet, r, c)?)?;
                             let s = match v {
@@ -1183,7 +1210,7 @@ impl Runtime<'_> {
         if !(1..=2).contains(&args.len()) {
             return Err(E::Value.into());
         }
-        let serial = num(self.scalar(args[0])?)?.floor() as i64;
+        let serial = num(self.scalar(args[0])?)?.floor() as i64 + self.book.epoch_offset;
         if serial < 0 {
             return Err(E::Num.into());
         }
@@ -1212,7 +1239,7 @@ impl Runtime<'_> {
         if !(1..=2).contains(&args.len()) {
             return Err(E::Value.into());
         }
-        let s = num(self.scalar(args[0])?)?;
+        let s = num(self.scalar(args[0])?)? + self.book.epoch_offset as f64;
         let (y, _, _) = excel_serial_to_ymd(s).ok_or(E::Num)?;
         let jan1 = ymd_to_excel_serial(y, 1, 1).ok_or(E::Num)?;
         let return_type = if args.len() == 2 {
@@ -1236,8 +1263,8 @@ impl Runtime<'_> {
         if s1 > s2 {
             return Err(E::Num.into());
         }
-        let (y1, m1, d1) = excel_serial_to_ymd(s1).ok_or(E::Num)?;
-        let (y2, m2, d2) = excel_serial_to_ymd(s2).ok_or(E::Num)?;
+        let (y1, m1, d1) = excel_serial_to_ymd(s1 + self.book.epoch_offset as f64).ok_or(E::Num)?;
+        let (y2, m2, d2) = excel_serial_to_ymd(s2 + self.book.epoch_offset as f64).ok_or(E::Num)?;
         let unit = self.text_of(args[2])?.to_ascii_uppercase();
         let res = match unit.as_str() {
             "D" => (s2 - s1) as i64,
@@ -1283,7 +1310,7 @@ impl Runtime<'_> {
     }
 
     fn fn_edate(&self, args: &[&Arg], eomonth: bool) -> Res<Scalar> {
-        let s = num(self.scalar(args[0])?)?;
+        let s = num(self.scalar(args[0])?)? + self.book.epoch_offset as f64;
         let months = num(self.scalar(args[1])?)?.trunc() as i32;
         let (y, m, d) = excel_serial_to_ymd(s).ok_or(E::Num)?;
         let total = (y * 12 + (m - 1)) + months;
@@ -1292,7 +1319,7 @@ impl Runtime<'_> {
         let max_d = days_in_month(ny, nm);
         let nd = if eomonth { max_d } else { d.min(max_d) };
         let out = ymd_to_excel_serial(ny, nm, nd).ok_or(E::Num)?;
-        Ok(Scalar::Number(out as f64))
+        Ok(Scalar::Number((out - self.book.epoch_offset) as f64))
     }
 
     fn collect_holidays(&self, arg: Option<&Arg>) -> Res<BTreeSet<i64>> {
@@ -1319,7 +1346,7 @@ impl Runtime<'_> {
         }
         let mut count = 0i64;
         for d in lo..=hi {
-            let sun0 = (d.rem_euclid(7) + 6) % 7;
+            let sun0 = ((d + self.book.epoch_offset).rem_euclid(7) + 6) % 7;
             if sun0 != 0 && sun0 != 6 && !holidays.contains(&d) {
                 count += 1;
             }
@@ -1341,7 +1368,7 @@ impl Runtime<'_> {
         let mut rem = delta.abs();
         while rem > 0 {
             cur += step;
-            let sun0 = (cur.rem_euclid(7) + 6) % 7;
+            let sun0 = ((cur + self.book.epoch_offset).rem_euclid(7) + 6) % 7;
             if sun0 != 0 && sun0 != 6 && !holidays.contains(&cur) {
                 rem -= 1;
             }
@@ -1505,7 +1532,7 @@ impl Runtime<'_> {
         }
         let mut offsets = BTreeSet::new();
         for area in std::iter::once(target).chain(criteria.iter().map(|(a, _)| *a)) {
-            self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+            self.for_values(area.sheet, area.rect, |r, c, _| {
                 self.check()?;
                 offsets.insert((r - area.rect.top, c - area.rect.left));
                 Ok::<(), Fault>(())
@@ -1623,7 +1650,7 @@ impl Runtime<'_> {
         let total = u64::from(area.rect.bottom - area.rect.top + 1)
             * u64::from(area.rect.right - area.rect.left + 1);
         let mut nonblank = 0u64;
-        self.book.for_cells(area.sheet, area.rect, |r, c, _| {
+        self.for_values(area.sheet, area.rect, |r, c, _| {
             self.check()?;
             let v = self.read(area.sheet, r, c)?;
             if !matches!(v, Scalar::Blank) && !matches!(&v, Scalar::Text(s) if s.is_empty()) {
@@ -1799,57 +1826,6 @@ fn format_number_fixed(x: f64, decimals: i32, commas: bool) -> String {
     }
 }
 
-fn format_excel_value(val: &Scalar, fmt: &str) -> String {
-    let Scalar::Number(n) = *val else {
-        return val.to_string();
-    };
-    let lower = fmt.to_ascii_lowercase();
-    if lower.contains("yyyy") || lower.contains("yy") || lower.contains("hh") {
-        if let Some((y, m, d)) = excel_serial_to_ymd(n) {
-            let secs = ((n.max(0.).fract() * 86_400.).round() as u32) % 86_400;
-            let hh = secs / 3600;
-            let mm = (secs % 3600) / 60;
-            let ss = secs % 60;
-            return fmt
-                .replace(":MM", &format!(":{mm:02}"))
-                .replace(":mm", &format!(":{mm:02}"))
-                .replace("YYYY", &format!("{y:04}"))
-                .replace("yyyy", &format!("{y:04}"))
-                .replace("YY", &format!("{:02}", y % 100))
-                .replace("yy", &format!("{:02}", y % 100))
-                .replace("HH", &format!("{hh:02}"))
-                .replace("hh", &format!("{hh:02}"))
-                .replace("SS", &format!("{ss:02}"))
-                .replace("ss", &format!("{ss:02}"))
-                .replace("MM", &format!("{m:02}"))
-                .replace("mm", &format!("{m:02}"))
-                .replace("DD", &format!("{d:02}"))
-                .replace("dd", &format!("{d:02}"))
-                .replace('M', &m.to_string())
-                .replace('m', &m.to_string())
-                .replace('D', &d.to_string())
-                .replace('d', &d.to_string());
-        }
-    }
-    let is_pct = fmt.contains('%');
-    let num_val = if is_pct { n * 100. } else { n };
-    let commas = fmt.contains(',');
-    let decimals = fmt
-        .split_once('.')
-        .map(|(_, frac)| frac.chars().take_while(|&c| c == '0' || c == '#').count() as i32)
-        .unwrap_or(0);
-    let prefix: String = fmt
-        .chars()
-        .take_while(|&c| !matches!(c, '0' | '#' | ',' | '.' | '%'))
-        .collect();
-    let formatted = format_number_fixed(num_val, decimals, commas);
-    if is_pct {
-        format!("{prefix}{formatted}%")
-    } else {
-        format!("{prefix}{formatted}")
-    }
-}
-
 fn is_leap(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
 }
@@ -1915,7 +1891,7 @@ fn ymd_to_excel_serial(year: i32, month: i32, day: i32) -> Option<i64> {
     (serial >= 0).then_some(serial)
 }
 
-fn excel_serial_to_ymd(serial: f64) -> Option<(i32, i32, i32)> {
+pub(crate) fn excel_serial_to_ymd(serial: f64) -> Option<(i32, i32, i32)> {
     if !serial.is_finite() || serial < 0. || serial > 2_958_465. {
         return None;
     }

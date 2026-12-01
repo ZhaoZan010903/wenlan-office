@@ -81,8 +81,15 @@ impl Spreadsheet {
             .ok_or_else(|| bad("missing workbook relationship"))?
             .target
             .clone();
+        let styles_part = package
+            .relationships(&main)
+            .iter()
+            .find(|r| !r.external && r.kind.ends_with("/styles"))
+            .map(|r| r.target.clone());
         for path in &b {
-            let original = if path == "xl/workbook.xml" {
+            let original = if path == "xl/styles.xml" {
+                styles_part.as_deref().unwrap_or(path)
+            } else if path == "xl/workbook.xml" {
                 &main
             } else {
                 path
@@ -110,14 +117,54 @@ impl Spreadsheet {
             }
             if self.sheets.iter().any(|s| s.part == *original) {
                 touched_sheet = true;
-                if protected(&raw)? {
-                    return Err(conflict(
-                        "protected/array/metadata worksheet; use the restricted cell editor",
-                    ));
+                let pivot_target = package
+                    .relationships(original)
+                    .iter()
+                    .any(|r| !r.external && r.kind.ends_with("/pivotTable"));
+                if protected(&raw)? || pivot_target {
+                    let before_sheet = src
+                        .sheets
+                        .iter()
+                        .find(|s| s.part == *original)
+                        .ok_or_else(|| conflict("worksheet identity"))?;
+                    let after_sheet = self
+                        .sheets
+                        .iter()
+                        .find(|s| s.part == *original)
+                        .ok_or_else(|| conflict("worksheet identity"))?;
+                    let changes = guarded_constants(before_sheet, after_sheet, &old, &new)?;
+                    let edits = changes
+                        .into_iter()
+                        .map(|(p, value)| crate::preserve::CellEdit {
+                            sheet: before_sheet.name.clone(),
+                            address: p.address(),
+                            value,
+                        })
+                        .collect::<Vec<_>>();
+                    let mut patched = tempfile::tempfile()?;
+                    crate::preserve::patch_constants(
+                        package,
+                        package.digest(),
+                        &edits,
+                        &mut patched,
+                    )?;
+                    patched.rewind()?;
+                    let mut verified = Package::open(patched, package.limits())?;
+                    parts.stream(original, |out| {
+                        io::copy(&mut verified.part(original)?, out).map(|_| ())
+                    })?;
+                    continue;
                 }
             }
-            let merged =
-                merge_document(&raw, &old, &new).map_err(|e| bad(format!("{path}: {e}")))?;
+            let merged = if path == "xl/styles.xml"
+                && self.styles.len() > src.styles.len()
+                && self.styles.starts_with(&src.styles)
+                && self.differential_styles == src.differential_styles
+            {
+                append_styles(&raw, &new, src.styles.len())?
+            } else {
+                merge_document(&raw, &old, &new).map_err(|e| bad(format!("{path}: {e}")))?
+            };
             if *original == main {
                 book_edit = Some((wire, merged))
             } else {
@@ -139,13 +186,61 @@ impl Spreadsheet {
         package.rewrite(parts, out)
     }
 }
+/// Special cells and pivot output are copied from the source by the same validated
+/// constant patcher used for XLSM. Only an ordinary constant may change here.
+fn guarded_constants(
+    before: &Worksheet,
+    after: &Worksheet,
+    old: &[u8],
+    new: &[u8],
+) -> io::Result<BTreeMap<crate::preserve::worksheet::Point, crate::preserve::Constant>> {
+    use crate::preserve::{Constant, worksheet::Point};
+    fn layout(xml: &[u8]) -> io::Result<Vec<&[u8]>> {
+        Ok(fragment(xml)?
+            .children
+            .into_iter()
+            .filter(|c| !matches!(local(&c.name), "sheetData" | "dimension"))
+            .map(|c| &xml[c.span])
+            .collect())
+    }
+    if before.rows != after.rows || layout(old)? != layout(new)? {
+        return Err(conflict("structural edit on a metadata worksheet"));
+    }
+    let mut out = BTreeMap::new();
+    for &p in before.cells.keys().chain(after.cells.keys()) {
+        let (a, b) = (before.cells.get(&p), after.cells.get(&p));
+        if a == b {
+            continue;
+        }
+        if a.map_or(0, |x| x.style) != b.map_or(0, |x| x.style)
+            || a.and_then(|x| x.formula.as_ref()) != b.and_then(|x| x.formula.as_ref())
+        {
+            return Err(conflict("formula or style edit on a metadata worksheet"));
+        }
+        if a.is_some_and(|x| x.formula.is_some()) {
+            continue;
+        }
+        let value = match b.map(|x| &x.value).unwrap_or(&Scalar::Blank) {
+            Scalar::Blank => Constant::Blank,
+            Scalar::Number(v) => Constant::Number(*v),
+            Scalar::Boolean(v) => Constant::Bool(*v),
+            Scalar::Text(v) => Constant::Text(v.clone()),
+            Scalar::Error(_) => return Err(conflict("error constant on a metadata worksheet")),
+        };
+        out.insert(Point(p.0 + 1, p.1 + 1), value);
+    }
+    Ok(out)
+}
 fn protected(xml: &[u8]) -> io::Result<bool> {
     let mut r = Reader::from_reader(xml);
     loop {
         match r.read_event().map_err(bad)? {
             Event::Start(e) | Event::Empty(e) => {
                 let tag = e.local_name();
-                if matches!(tag.as_ref(), "sheetProtection" | "pivotTableParts") {
+                if tag.as_ref() == "sheetProtection" {
+                    return Err(conflict("protected worksheet"));
+                }
+                if tag.as_ref() == "pivotTableParts" {
                     return Ok(true);
                 }
                 for a in e.attributes() {
@@ -405,6 +500,143 @@ fn change_open(bytes: &[u8], f: &Fragment, next: &Attrs) -> io::Result<Vec<u8>> 
     }
     apply(tag, edits)
 }
+/// Excel independently interns fonts, fills, borders and cellXfs. Append resources using the
+/// source table lengths. Existing indices, including producer-private style properties, stay valid.
+fn append_styles(raw: &[u8], canonical: &[u8], old_xfs: usize) -> io::Result<Vec<u8>> {
+    let root = fragment(raw)?;
+    let generated = fragment(canonical)?;
+    let specs = [
+        ("numFmts", "numFmt"),
+        ("fonts", "font"),
+        ("fills", "fill"),
+        ("borders", "border"),
+        ("cellXfs", "xf"),
+    ];
+    let order = [
+        "numFmts",
+        "fonts",
+        "fills",
+        "borders",
+        "cellStyleXfs",
+        "cellXfs",
+        "cellStyles",
+        "dxfs",
+        "tableStyles",
+        "colors",
+        "extLst",
+    ];
+    let mut edits = Vec::new();
+    let mut offsets = [0; 3];
+    for (table, item) in specs {
+        let Some(new_group) = generated.children.iter().find(|c| c.name == table) else {
+            continue;
+        };
+        let new_bytes = &canonical[new_group.span.clone()];
+        let new = fragment(new_bytes)?;
+        let source = root.children.iter().find(|c| local(&c.name) == table);
+        let source_bytes = source.map(|s| &raw[s.span.clone()]);
+        let old = source_bytes.map(fragment).transpose()?;
+        let existing = old.as_ref().map_or(0, |s| {
+            s.children.iter().filter(|n| local(&n.name) == item).count()
+        });
+        if table == "cellXfs" && existing != old_xfs {
+            return Err(conflict("cellXfs index correspondence"));
+        }
+        let offset = usize::from(table == "fills") * 2;
+        let first = if table == "numFmts" {
+            0
+        } else {
+            old_xfs + offset
+        };
+        let mut added = Vec::new();
+        let mut count = 0;
+        for node in new.children.iter().filter(|c| c.name == item).skip(first) {
+            let body = &new_bytes[node.span.clone()];
+            let n = fragment(body)?;
+            let mut attrs = n.attrs.clone();
+            if table == "numFmts" {
+                let mut present = false;
+                if let (Some(old), Some(bytes)) = (&old, source_bytes) {
+                    for old_node in old.children.iter().filter(|c| local(&c.name) == item) {
+                        let fmt = fragment(&bytes[old_node.span.clone()])?;
+                        if fmt.attrs.get("numFmtId") == attrs.get("numFmtId") {
+                            if fmt.attrs.get("formatCode") != attrs.get("formatCode") {
+                                return Err(conflict("custom number format ID collision"));
+                            }
+                            present = true;
+                            break;
+                        }
+                    }
+                }
+                if present {
+                    continue;
+                }
+            }
+            if table == "cellXfs" {
+                for (attr, base) in ["fontId", "fillId", "borderId"].into_iter().zip(offsets) {
+                    attrs.insert(attr.into(), (base + count).to_string());
+                }
+                if !root
+                    .children
+                    .iter()
+                    .any(|c| local(&c.name) == "cellStyleXfs")
+                {
+                    attrs.remove("xfId");
+                }
+            }
+            // Qualify appended subtrees even where the source uses a prefix for SpreadsheetML.
+            attrs.insert("xmlns".into(), MAIN.into());
+            added.extend(change_open(body, &n, &attrs)?);
+            added.extend_from_slice(&body[n.open_end..]);
+            count += 1;
+        }
+        match table {
+            "fonts" => offsets[0] = existing,
+            "fills" => offsets[1] = existing,
+            "borders" => offsets[2] = existing,
+            _ => {}
+        }
+        if count == 0 {
+            continue;
+        }
+        if let (Some(old), Some(source), Some(bytes)) = (old, source, source_bytes) {
+            let mut a = old.attrs.clone();
+            a.insert("count".into(), (existing + count).to_string());
+            let mut open = change_open(bytes, &old, &a)?;
+            if old.empty {
+                open.truncate(open.len() - 2);
+                open.push(b'>');
+                open.extend(added);
+                open.extend(format!("</{}>", old.name).bytes());
+            } else {
+                let end = old
+                    .children
+                    .iter()
+                    .rev()
+                    .find(|c| local(&c.name) == item)
+                    .map_or(old.open_end, |c| c.span.end);
+                edits.push((source.span.start + end..source.span.start + end, added));
+            }
+            edits.push((
+                source.span.start + old.open_start..source.span.start + old.open_end,
+                open,
+            ));
+        } else {
+            let rank = |name: &str| order.iter().position(|s| *s == name).unwrap_or(order.len());
+            let at = root
+                .children
+                .iter()
+                .find(|c| rank(local(&c.name)) > rank(table))
+                .map_or(root.close_start, |c| c.span.start);
+            let mut group = format!("<{table} xmlns=\"{MAIN}\" count=\"{count}\">").into_bytes();
+            group.extend(added);
+            group.extend(format!("</{table}>").bytes());
+            edits.push((at..at, group));
+        }
+    }
+    apply(raw, edits)
+}
+
 fn merge_document(orig: &[u8], old: &[u8], new: &[u8]) -> io::Result<Vec<u8>> {
     if old == new {
         return Ok(orig.to_vec());

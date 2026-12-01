@@ -95,7 +95,7 @@ fn copied_formula_can_be_pasted_as_its_value_and_export_retains_cached_udf() -> 
         (cell.formula.as_ref(), &cell.value),
         (None, &Scalar::Number(6.))
     );
-    b.change(false, |d, i| {
+    b.change_layout(None, |d, i| {
         d.book.sheets[i].set("A1", Cell::formula("=PRIVATE_UDF()", Scalar::Number(42.)))
     })?;
     let mut out = vec![];
@@ -132,7 +132,7 @@ fn differential_style_priority_and_validation_follow_cell_value() -> io::Result<
             ..Default::default()
         },
     ];
-    b.change(false, |d, i| {
+    b.change_layout(None, |d, i| {
         d.book.sheets[i].conditions = vec![rule(0, 1, false), rule(1, 2, true)];
         d.book.sheets[i].validations.push(Validation {
             ranges: vec![range],

@@ -370,3 +370,28 @@ impl Spreadsheet {
         Ok(())
     }
 }
+
+impl Cell {
+    /// Stable formula-engine input, separate from the cached display result.
+    pub fn formula_input(&self) -> Option<CellInput> {
+        self.input()
+    }
+}
+
+impl Clone for Spreadsheet {
+    fn clone(&self) -> Self {
+        Self {
+            date1904: self.date1904,
+            iteration: self.iteration,
+            defined_names: self.defined_names.clone(),
+            sheets: self.sheets.clone(),
+            active: self.active,
+            styles: self.styles.clone(),
+            differential_styles: self.differential_styles.clone(),
+            objects: self.objects.clone(),
+            original: self.original,
+            restricted: self.restricted,
+            binding: self.binding,
+        }
+    }
+}

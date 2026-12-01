@@ -1,6 +1,7 @@
 //! Structural edits use the calculation engine to rebind formulas across all sheets.
 use super::*;
 
+#[derive(Clone, Copy)]
 struct AxisEdit {
     column: bool,
     insert: bool,
@@ -134,6 +135,43 @@ impl AxisEdit {
         Ok(())
     }
 }
+#[derive(Clone)]
+pub(super) struct AxisHistory {
+    pub(super) sheet: usize,
+    edit: AxisEdit,
+    engine: wenlan_calc::formula::StructureUndo,
+    layout: Box<Worksheet>,
+    removed: Vec<(Pos, Cell)>,
+}
+impl AxisHistory {
+    pub(super) fn swap(&mut self, data: &mut Data, redo: bool) -> io::Result<()> {
+        let calc = Arc::make_mut(&mut data.calc);
+        if redo {
+            calc.redo_structure(&mut self.engine)
+        } else {
+            calc.undo_structure(&mut self.engine)
+        }
+        .map_err(invalid)?;
+        let sheet = &mut data.book.sheets[self.sheet];
+        let old = Book::capture_layout(sheet, None);
+        let edit = AxisEdit {
+            insert: if redo {
+                self.edit.insert
+            } else {
+                !self.edit.insert
+            },
+            ..self.edit
+        };
+        // Dropped cells on a deletion are the only cell payload in the command.
+        edit.translate(&mut sheet.cells)?;
+        if !redo && !self.edit.insert {
+            sheet.cells.extend(self.removed.iter().cloned());
+        }
+        Book::restore_layout(sheet, std::mem::replace(&mut self.layout, old), None);
+        Book::sync_structure(data);
+        Ok(())
+    }
+}
 impl Book {
     pub(super) fn edit_axis(&mut self, column: bool, insert: bool) -> io::Result<bool> {
         use wenlan_model::id::AxisRunId;
@@ -163,26 +201,54 @@ impl Book {
             limit: if column { MAX_COLUMNS } else { MAX_ROWS },
         };
         let fresh = AxisRunId::from_bytes(*uuid::Uuid::now_v7().as_bytes()).map_err(invalid)?;
-        self.change(true, |d, i| {
-            let mut calc = d.book.formula_book()?;
-            match (column, insert) {
-                (false, true) => calc.insert_rows(id, edit.at, 1, fresh),
-                (true, true) => calc.insert_cols(id, edit.at, 1, fresh),
-                (false, false) => calc.delete_rows(id, edit.at, 1, fresh),
-                (true, false) => calc.delete_cols(id, edit.at, 1, fresh),
-            }
-            .map_err(invalid)?;
-            edit.layout(&mut d.book.sheets[i])?;
-            for sheet in &mut d.book.sheets {
-                for (&(r, c), cell) in &mut sheet.cells {
-                    if cell.formula.is_some()
-                        && let Some(CellInput::Formula(f)) = calc.cell_input(sheet.id, r, c)
-                    {
-                        cell.formula = Some(f);
+        let i = self.active;
+        let d = Arc::make_mut(&mut self.data);
+        let sheet = &mut d.book.sheets[i];
+        let edge = |&(r, c): &Pos| if column { c } else { r };
+        if insert
+            && (sheet
+                .cells
+                .keys()
+                .chain(sheet.notes.keys())
+                .any(|p| edge(p) == edit.limit - 1)
+                || sheet.merges.iter().any(|r| {
+                    if column {
+                        r.right == edit.limit - 1
+                    } else {
+                        r.bottom == edit.limit - 1
                     }
-                }
-            }
-            Ok(())
-        })
+                }))
+        {
+            return Err(invalid("插入将挤出末行或末列的对象"));
+        }
+        let removed = if insert {
+            vec![]
+        } else {
+            sheet
+                .cells
+                .iter()
+                .filter(|(p, _)| edge(p) == edit.at)
+                .map(|(&p, c)| (p, c.clone()))
+                .collect()
+        };
+        let layout = Self::capture_layout(sheet, None);
+        let calc = Arc::make_mut(&mut d.calc);
+        let engine = match (column, insert) {
+            (false, true) => calc.insert_rows(id, edit.at, 1, fresh),
+            (true, true) => calc.insert_cols(id, edit.at, 1, fresh),
+            (false, false) => calc.delete_rows(id, edit.at, 1, fresh),
+            (true, false) => calc.delete_cols(id, edit.at, 1, fresh),
+        }
+        .map_err(invalid)?;
+        edit.layout(sheet)?;
+        Self::sync_structure(d);
+        self.remember(History::Axis(AxisHistory {
+            sheet: i,
+            edit,
+            engine,
+            layout,
+            removed,
+        }));
+        Ok(true)
     }
 }

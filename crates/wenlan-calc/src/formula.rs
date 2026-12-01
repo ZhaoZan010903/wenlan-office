@@ -1,6 +1,8 @@
 //! Parsed formulas, stable references, sparse rectangle subscriptions and revision-scoped results.
+mod arrays;
 mod eval;
 mod functions;
+pub(crate) use functions::excel_serial_to_ymd;
 mod projection;
 pub use projection::FormulaProjection;
 mod structure;
@@ -36,9 +38,11 @@ pub enum FormulaError {
     Null,
     Cycle,
     Limit,
+    Spill,
+    Calc,
 }
 impl FormulaError {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Ref,
         Self::Div0,
         Self::Value,
@@ -48,6 +52,8 @@ impl FormulaError {
         Self::Null,
         Self::Cycle,
         Self::Limit,
+        Self::Spill,
+        Self::Calc,
     ];
     pub const fn label(self) -> &'static str {
         match self {
@@ -60,6 +66,8 @@ impl FormulaError {
             Self::Null => "#NULL!",
             Self::Cycle => "#CYCLE!",
             Self::Limit => "#LIMIT!",
+            Self::Spill => "#SPILL!",
+            Self::Calc => "#CALC!",
         }
     }
 }
@@ -103,8 +111,9 @@ impl fmt::Display for Scalar {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Cell(SheetId, RowId, ColId);
+#[derive(Clone)]
 struct SheetState {
     name: String,
     rows: AxisIndex,
@@ -123,16 +132,16 @@ enum Watch {
     Point(Cell),
     Area(SheetId, Rect),
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Dependencies {
     by_formula: BTreeMap<Cell, BTreeSet<Watch>>,
     points: BTreeMap<Cell, BTreeSet<Cell>>,
     // Rectangles are stored once per canonical row-tree segment (at most 40).
-    areas: BTreeMap<(SheetId, u32), BTreeSet<(u32, u32, Cell, Rect)>>,
+    areas: BTreeMap<(SheetId, u32), BTreeMap<u32, BTreeSet<(Cell, Rect)>>>,
 }
-fn segments(mut a: u32, mut b: u32, mut visit: impl FnMut(u32)) {
-    a += MAX_ROWS;
-    b += MAX_ROWS + 1;
+fn segments(mut a: u32, mut b: u32, base: u32, mut visit: impl FnMut(u32)) {
+    a += base;
+    b += base + 1;
     while a < b {
         if a % 2 == 1 {
             visit(a);
@@ -159,14 +168,23 @@ impl Dependencies {
                     }
                 }
             }
-            Watch::Area(sheet, r) => segments(r.top, r.bottom, |segment| {
-                let key = (sheet, segment);
-                let value = (r.left, r.right, user, r);
+            Watch::Area(sheet, r) => segments(r.top, r.bottom, MAX_ROWS, |row| {
+                let key = (sheet, row);
                 if add {
-                    self.areas.entry(key).or_default().insert(value);
-                } else if let Some(list) = self.areas.get_mut(&key) {
-                    list.remove(&value);
-                    if list.is_empty() {
+                    let cols = self.areas.entry(key).or_default();
+                    segments(r.left, r.right, MAX_COLUMNS, |col| {
+                        cols.entry(col).or_default().insert((user, r));
+                    });
+                } else if let Some(cols) = self.areas.get_mut(&key) {
+                    segments(r.left, r.right, MAX_COLUMNS, |col| {
+                        if let Some(m) = cols.get_mut(&col) {
+                            m.remove(&(user, r));
+                            if m.is_empty() {
+                                cols.remove(&col);
+                            }
+                        }
+                    });
+                    if cols.is_empty() {
                         self.areas.remove(&key);
                     }
                 }
@@ -193,13 +211,12 @@ impl Dependencies {
         let mut node = MAX_ROWS + row;
         while node > 0 {
             if let Some(records) = self.areas.get(&(key.0, node)) {
-                for (left, right, user, _) in records {
-                    if *left > col {
-                        break;
+                let mut column = MAX_COLUMNS + col;
+                while column > 0 {
+                    if let Some(found) = records.get(&column) {
+                        out.extend(found.iter().map(|(user, _)| *user));
                     }
-                    if col <= *right {
-                        out.push_back(*user)
-                    }
+                    column /= 2;
                 }
             }
             node /= 2;
@@ -218,9 +235,26 @@ pub struct DependencyStats {
     pub range_subscriptions: usize,
     pub range_segments: usize,
 }
+/// A reversible atomic input batch. Revision numbers keep increasing while the
+/// undo cursor returns to its predecessor, including surrounding axis edits.
+#[derive(Clone)]
+pub struct CellDelta {
+    scope: Arc<()>,
+    sheet: SheetId,
+    before: u64,
+    after: u64,
+    values: Vec<(u32, u32, Option<CellInput>)>,
+}
+#[derive(Clone)]
 pub struct FormulaBook {
+    calculation_tip: Arc<()>,
     scope: Arc<()>,
     excel_count_criteria: bool,
+    epoch_offset: i64,
+    definitions: BTreeMap<(Option<SheetId>, String), Formula>,
+    volatile: BTreeSet<Cell>,
+    iteration: Option<(usize, f64)>,
+    spills: Arc<arrays::Spills>,
     active: SheetId,
     order: Vec<SheetId>,
     sheets: BTreeMap<SheetId, SheetState>,
@@ -245,7 +279,13 @@ impl FormulaBook {
             .flatten()
             .filter(|w| matches!(w, Watch::Area(..)))
             .count();
-        let range_segments = self.deps.areas.values().map(BTreeSet::len).sum();
+        let range_segments = self
+            .deps
+            .areas
+            .values()
+            .flat_map(|cols| cols.values())
+            .map(BTreeSet::len)
+            .sum();
         DependencyStats {
             point_edges,
             range_subscriptions,
@@ -267,7 +307,13 @@ impl FormulaBook {
         model.validate()?;
         let mut book = Self {
             scope: Arc::new(()),
+            calculation_tip: Arc::new(()),
             excel_count_criteria,
+            epoch_offset: 0,
+            definitions: BTreeMap::new(),
+            volatile: BTreeSet::new(),
+            iteration: None,
+            spills: Default::default(),
             active: model.active,
             order: vec![],
             sheets: BTreeMap::new(),
@@ -331,6 +377,7 @@ impl FormulaBook {
             .is_some_and(|k| matches!(self.entries.get(&k), Some(Entry::Formula(_))))
     }
     fn advance(&mut self) {
+        self.calculation_tip = Arc::new(());
         self.revision += 1;
         self.state = self.revision;
     }
@@ -364,6 +411,23 @@ impl FormulaBook {
         let (row, col) = self.ids_at(sheet, r, c)?;
         Some(Cell(sheet, row, col))
     }
+    fn bind_reference(&self, r: &mut Reference, local: Option<SheetId>) {
+        r.sheet = match &r.qualifier {
+            Some(name) => self.names.get(&name.to_lowercase()).copied(),
+            None => local,
+        };
+        if let Some(s) = r.sheet.and_then(|id| self.sheets.get(&id)) {
+            r.original_name = Some(s.name.clone());
+            for e in std::iter::once(&mut r.start).chain(r.end.iter_mut()) {
+                if let Some(x) = &mut e.col {
+                    x.id = s.cols.id_at(x.rank);
+                }
+                if let Some(y) = &mut e.row {
+                    y.id = s.rows.id_at(y.rank);
+                }
+            }
+        }
+    }
     fn compile(&self, sheet: SheetId, input: CellInput) -> Entry {
         match input {
             CellInput::Number(n) => Entry::Number(n),
@@ -371,21 +435,47 @@ impl FormulaBook {
             CellInput::Text(s) => Entry::Text(s),
             CellInput::Formula(s) => {
                 let mut f = Formula::parse(s);
-                for r in &mut f.refs {
-                    r.sheet = match &r.qualifier {
-                        Some(name) => self.names.get(&name.to_lowercase()).copied(),
-                        None => Some(sheet),
-                    };
-                    if let Some(s) = r.sheet.and_then(|id| self.sheets.get(&id)) {
-                        r.original_name = Some(s.name.clone());
-                        for e in std::iter::once(&mut r.start).chain(r.end.iter_mut()) {
-                            if let Some(x) = &mut e.col {
-                                x.id = s.cols.id_at(x.rank)
+                for e in &mut f.expr {
+                    if let syntax::Expr::Name(scope, name, span) = e {
+                        let local = match scope {
+                            Some(qualifier) => {
+                                let Some(id) = self.names.get(&qualifier.to_lowercase()) else {
+                                    *e = syntax::Expr::Value(Scalar::Error(FormulaError::Ref));
+                                    continue;
+                                };
+                                Some(*id)
                             }
-                            if let Some(y) = &mut e.row {
-                                y.id = s.rows.id_at(y.rank)
+                            None => Some(sheet),
+                        };
+                        let key = name.to_lowercase();
+                        if let Some(def) = self
+                            .definitions
+                            .get(&(local, key.clone()))
+                            .or_else(|| self.definitions.get(&(None, key)))
+                        {
+                            match &def.expr[def.root] {
+                                syntax::Expr::Ref(i) => {
+                                    let mut r = def.refs[*i].clone();
+                                    if r.sheet.is_none() && r.qualifier.is_none() {
+                                        self.bind_reference(&mut r, Some(sheet));
+                                    }
+                                    r.span = span.clone();
+                                    r.named = true;
+                                    let index = f.refs.len();
+                                    f.refs.push(r);
+                                    *e = syntax::Expr::Ref(index);
+                                }
+                                syntax::Expr::Value(value) => {
+                                    *e = syntax::Expr::Value(value.clone())
+                                }
+                                _ => {}
                             }
                         }
+                    }
+                }
+                for r in &mut f.refs {
+                    if !r.named {
+                        self.bind_reference(r, Some(sheet));
                     }
                 }
                 Entry::Formula(f)
@@ -444,12 +534,81 @@ impl FormulaBook {
             })
             .collect()
     }
+    /// Bind named ranges before recalculating imported formulas. Built-in print
+    /// names and expression-valued names are not cell ranges.
+    pub fn set_defined_names(&mut self, names: &[(Option<SheetId>, String, String)]) {
+        self.definitions.clear();
+        for (scope, name, text) in names {
+            let mut parsed = Formula::parse(format!("={}", text.trim_start_matches('=')));
+            match parsed.expr[parsed.root] {
+                syntax::Expr::Ref(i) => self.bind_reference(&mut parsed.refs[i], *scope),
+                syntax::Expr::Value(Scalar::Error(FormulaError::Ref)) => {}
+                _ => continue,
+            }
+            self.definitions
+                .insert((*scope, name.to_lowercase()), parsed);
+        }
+        let formulas = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| match e {
+                Entry::Formula(f) => Some((*k, f.source.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (key, source) in formulas {
+            let entry = self.compile(key.0, CellInput::Formula(source));
+            self.entries.insert(key, entry);
+        }
+        self.advance();
+        self.rebuild_dependencies();
+    }
+    /// Serialize a bound range after a rename or an axis edit without losing its authored name.
+    pub fn defined_name_expression(&self, scope: Option<SheetId>, name: &str) -> Option<String> {
+        let formula = self.definitions.get(&(scope, name.to_lowercase()))?;
+        Some(
+            self.render(formula, (0, 0))
+                .trim_start_matches('=')
+                .to_owned(),
+        )
+    }
+    /// A calendar-valued result is published in the same date system as the authored cells.
+    pub fn set_date1904(&mut self, enabled: bool) {
+        let offset = if enabled { 1462 } else { 0 };
+        if self.epoch_offset != offset {
+            self.epoch_offset = offset;
+            self.advance();
+            self.rebuild_dependencies();
+        }
+    }
+    pub fn recalculate_volatile(&mut self) -> RecalcStats {
+        self.invalidate(self.volatile.iter().copied().collect());
+        self.recalculate()
+    }
+    /// None preserves strict cycle errors. Invalid limits never modify the configuration.
+    pub fn set_iteration(&mut self, config: Option<(usize, f64)>) -> Result<(), CalcError> {
+        if config.is_some_and(|(n, e)| n == 0 || n > 100_000 || !e.is_finite() || e <= 0.) {
+            return Err(ModelError::new("invalid iteration limits"));
+        }
+        self.iteration = config;
+        self.advance();
+        self.rebuild_dependencies();
+        Ok(())
+    }
+    fn volatile_formula(entry: &Entry) -> bool {
+        matches!(entry,Entry::Formula(f) if f.expr.iter().any(|e|matches!(e,syntax::Expr::Call(n,_) if matches!(n.as_str(),"TODAY"|"NOW"|"RAND"|"RANDBETWEEN"))))
+    }
     fn rebuild_dependencies(&mut self) {
+        self.volatile.clear();
+        self.spills = Default::default();
         self.deps = Dependencies::default();
         self.dirty.clear();
         self.cache.clear();
         self.active_refs.clear();
         for (&key, entry) in &self.entries {
+            if Self::volatile_formula(entry) {
+                self.volatile.insert(key);
+            }
             if matches!(entry, Entry::Formula(_)) {
                 let watches = self.watches(key);
                 self.deps.register(key, watches);
@@ -457,7 +616,30 @@ impl FormulaBook {
             }
         }
     }
+    pub fn spill_extent(&self, sheet: SheetId) -> Option<(u32, u32)> {
+        self.spills
+            .area
+            .iter()
+            .filter(|(k, _)| {
+                k.0 == sheet && !matches!(self.cached(**k), Scalar::Error(FormulaError::Spill))
+            })
+            .map(|(_, r)| (r.bottom, r.right))
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+    }
+    pub fn spill_owner(&self, sheet: SheetId, r: u32, c: u32) -> Option<(u32, u32)> {
+        let (owner, _) = self.spills.values.get(&(sheet, r, c))?;
+        self.address_of(sheet, owner.1, owner.2)
+    }
     fn cached(&self, cell: Cell) -> Scalar {
+        if !self.spills.values.is_empty()
+            && let Some((r, c)) = self.address_of(cell.0, cell.1, cell.2)
+            && let Some((_, v)) = self.spills.values.get(&(cell.0, r, c))
+        {
+            return v.clone();
+        }
+        self.authored_value(cell)
+    }
+    fn authored_value(&self, cell: Cell) -> Scalar {
         match self.entries.get(&cell) {
             Some(Entry::Number(n)) => Scalar::Number(*n),
             Some(Entry::Boolean(b)) => Scalar::Boolean(*b),
@@ -495,7 +677,7 @@ impl FormulaBook {
     fn render(&self, f: &Formula, delta: (i64, i64)) -> String {
         let mut result = String::with_capacity(f.source.len());
         let mut prev = 0;
-        for r in &f.refs {
+        for r in f.refs.iter().filter(|r| !r.named) {
             result.push_str(&f.source[prev..r.span.start]);
             prev = r.span.end;
             let rewrite = || -> Option<String> {
@@ -594,6 +776,42 @@ impl FormulaBook {
     ) -> Result<(), CalcError> {
         self.set_cells_atomic(sheet, vec![(r, c, value)])
     }
+    pub fn edit_cells(
+        &mut self,
+        sheet: SheetId,
+        values: Vec<(u32, u32, Option<CellInput>)>,
+    ) -> Result<CellDelta, CalcError> {
+        let before = self.state;
+        let mut inverse = BTreeMap::new();
+        for (r, c, _) in &values {
+            inverse
+                .entry((*r, *c))
+                .or_insert_with(|| self.cell_input(sheet, *r, *c));
+        }
+        self.set_cells_atomic(sheet, values)?;
+        Ok(CellDelta {
+            scope: self.scope.clone(),
+            sheet,
+            before,
+            after: self.state,
+            values: inverse.into_iter().map(|((r, c), v)| (r, c, v)).collect(),
+        })
+    }
+    pub fn swap_cells(&mut self, delta: &mut CellDelta) -> Result<(), CalcError> {
+        if !Arc::ptr_eq(&self.scope, &delta.scope) || self.state != delta.after {
+            return Err(ModelError::new("stale cell undo"));
+        }
+        let inverse = delta
+            .values
+            .iter()
+            .map(|(r, c, _)| (*r, *c, self.cell_input(delta.sheet, *r, *c)))
+            .collect();
+        self.set_cells_atomic(delta.sheet, delta.values.clone())?;
+        delta.values = inverse;
+        self.state = delta.before;
+        std::mem::swap(&mut delta.before, &mut delta.after);
+        Ok(())
+    }
     pub fn set_cells_atomic(
         &mut self,
         sheet: SheetId,
@@ -604,6 +822,9 @@ impl FormulaBook {
             let k = self
                 .key(sheet, r, c)
                 .ok_or_else(|| ModelError::new("cell outside worksheet"))?;
+            if self.spills.values.contains_key(&(sheet, r, c)) {
+                return Err(ModelError::new("cannot edit a spill child"));
+            }
             if let Some(v) = &value {
                 v.validate()?
             }
@@ -613,6 +834,16 @@ impl FormulaBook {
         for (k, (r, c, input)) in edits {
             if input == self.cell_input(sheet, r, c) {
                 continue;
+            }
+            if self.spills.values.contains_key(&(sheet, r, c)) {
+                return Err(ModelError::new("cannot edit a spill child"));
+            }
+            if self.spills.area.contains_key(&k) {
+                let mut next = self.spills.clone();
+                let mut changed = BTreeSet::new();
+                Arc::make_mut(&mut next).update(self, k, None, &mut changed);
+                self.spills = next;
+                queue.extend(changed);
             }
             self.replace_entry(k, r, c, input.map(|value| self.compile(sheet, value)));
             queue.push_back(k);
@@ -628,7 +859,11 @@ impl FormulaBook {
         self.active_refs.remove(&k);
         self.dirty.remove(&k);
         self.cache.remove(&k);
+        self.volatile.remove(&k);
         if let Some(e) = entry {
+            if Self::volatile_formula(&e) {
+                self.volatile.insert(k);
+            }
             let formula = matches!(e, Entry::Formula(_));
             self.entries.insert(k, e);
             sheet.positions.entry(r).or_default().insert(c, k);
@@ -685,6 +920,60 @@ impl FormulaBook {
         revision: u64,
         cancel: &AtomicBool,
     ) -> Result<PendingCalculation, CalcError> {
+        let mut dirty = self.dirty.clone();
+        let mut spills = self.spills.clone();
+        let mut rounds = 0usize;
+        loop {
+            let mut pass = self.calculate_pass(revision, cancel, &dirty, spills)?;
+            if pass.spill_changes.is_empty() {
+                return Ok(pass);
+            }
+            rounds += 1;
+            // A spill footprint can itself feed its owner. Never spin on an
+            // oscillating footprint. The next input edit can repair the cycle.
+            if rounds > dirty.len().saturating_add(8).min(2048) {
+                for &k in &dirty {
+                    if pass.spills.area.contains_key(&k) {
+                        Arc::make_mut(&mut pass.spills).update(self, k, None, &mut BTreeSet::new());
+                    }
+                    pass.staged.insert(k, Scalar::Error(FormulaError::Cycle));
+                }
+                return Ok(pass);
+            }
+            let mut queue = VecDeque::from_iter(pass.spill_changes.iter().copied());
+            let mut affected = BTreeSet::new();
+            while let Some(k) = queue.pop_front() {
+                if affected.insert(k)
+                    && let Some((r, c)) = self.address_of(k.0, k.1, k.2)
+                {
+                    self.deps.users(k, r, c, &mut queue);
+                }
+            }
+            if !affected
+                .iter()
+                .any(|k| matches!(self.entries.get(k), Some(Entry::Formula(_))))
+            {
+                return Ok(pass);
+            }
+            dirty.extend(
+                affected
+                    .into_iter()
+                    .filter(|k| matches!(self.entries.get(k), Some(Entry::Formula(_)))),
+            );
+            spills = pass.spills;
+            if cancel.load(Ordering::Acquire) {
+                return Err(ModelError::new("formula calculation cancelled"));
+            }
+        }
+    }
+    fn calculate_pass(
+        &self,
+        revision: u64,
+        cancel: &AtomicBool,
+        dirty: &BTreeSet<Cell>,
+        mut spills: Arc<arrays::Spills>,
+    ) -> Result<PendingCalculation, CalcError> {
+        let mut spill_changes = BTreeSet::new();
         if revision != self.revision {
             return Err(ModelError::new("stale calculation revision"));
         }
@@ -698,7 +987,7 @@ impl FormulaBook {
         check()?;
         let mut seen = BTreeSet::new();
         let mut order = Vec::new();
-        for &root in &self.dirty {
+        for &root in dirty {
             let mut stack = vec![(root, false)];
             while let Some((cell, finish)) = stack.pop() {
                 check()?;
@@ -713,11 +1002,11 @@ impl FormulaBook {
                 if let Some(watches) = self.deps.by_formula.get(&cell) {
                     for w in watches {
                         match w {
-                            Watch::Point(k) if self.dirty.contains(k) => stack.push((*k, false)),
+                            Watch::Point(k) if dirty.contains(k) => stack.push((*k, false)),
                             Watch::Area(sheet, rect) => {
                                 self.for_cells(*sheet, *rect, |_, _, k| {
                                     check()?;
-                                    if self.dirty.contains(&k) {
+                                    if dirty.contains(&k) {
                                         stack.push((k, false))
                                     }
                                     Ok::<_, CalcError>(())
@@ -750,6 +1039,9 @@ impl FormulaBook {
                 let active = RefCell::new(BTreeSet::new());
                 match (Runtime {
                     book: self,
+                    rng: eval::rand_state(cell, revision),
+                    dirty,
+                    spills: &spills,
                     staged: &staged,
                     visiting: &visiting,
                     cancel,
@@ -765,10 +1057,28 @@ impl FormulaBook {
                         return Err(ModelError::new("formula calculation cancelled"));
                     }
                     Err(Fault::Error(e)) => {
+                        if spills.area.contains_key(&cell) {
+                            Arc::make_mut(&mut spills).update(self, cell, None, &mut spill_changes);
+                        }
                         staged.insert(cell, Scalar::Error(e));
                     }
-                    Ok(value) => {
+                    Ok(eval::Arg::Matrix(m)) => {
+                        let value = Arc::make_mut(&mut spills).update(
+                            self,
+                            cell,
+                            Some(&m),
+                            &mut spill_changes,
+                        );
                         staged.insert(cell, value);
+                    }
+                    Ok(eval::Arg::Scalar(value)) => {
+                        if spills.area.contains_key(&cell) {
+                            Arc::make_mut(&mut spills).update(self, cell, None, &mut spill_changes);
+                        }
+                        staged.insert(cell, value);
+                    }
+                    Ok(eval::Arg::Ref(..)) => {
+                        return Err(ModelError::new("unresolved result reference"));
                     }
                 }
                 watches.insert(cell, active.into_inner());
@@ -778,10 +1088,68 @@ impl FormulaBook {
                 stats.evaluated_cells.push((cell.0, cell.1, cell.2));
             }
         }
+        if let Some((limit, epsilon)) = self.iteration {
+            let cyclic: Vec<_> = staged
+                .iter()
+                .filter(|(_, v)| **v == Scalar::Error(FormulaError::Cycle))
+                .map(|(&k, _)| k)
+                .collect();
+            if !cyclic.is_empty() {
+                for k in &cyclic {
+                    let start = match self.cache.get(k) {
+                        Some(Scalar::Number(n)) => *n,
+                        _ => 0.,
+                    };
+                    staged.insert(*k, Scalar::Number(start));
+                }
+                for _ in 0..limit {
+                    let mut next = Vec::with_capacity(cyclic.len());
+                    let mut converged = true;
+                    for &k in &cyclic {
+                        check()?;
+                        let Some(Entry::Formula(f)) = self.entries.get(&k) else {
+                            continue;
+                        };
+                        let active = RefCell::new(BTreeSet::new());
+                        let rt = Runtime {
+                            rng: eval::rand_state(k, revision),
+                            dirty,
+                            spills: &spills,
+                            book: self,
+                            staged: &staged,
+                            visiting: &visiting,
+                            cancel,
+                            active: &active,
+                        };
+                        let value = match rt.evaluate(f) {
+                            Ok(arg) => match rt.scalar(&arg) {
+                                Ok(v) => v,
+                                Err(Fault::Error(e)) => Scalar::Error(e),
+                                _ => return Err(ModelError::new("iteration interrupted")),
+                            },
+                            Err(Fault::Error(e)) => Scalar::Error(e),
+                            _ => return Err(ModelError::new("iteration interrupted")),
+                        };
+                        converged &= match (&staged[&k], &value) {
+                            (Scalar::Number(a), Scalar::Number(b)) => (a - b).abs() <= epsilon,
+                            (a, b) => a == b,
+                        };
+                        next.push((k, value));
+                        watches.insert(k, active.into_inner());
+                    }
+                    staged.extend(next);
+                    if converged {
+                        break;
+                    }
+                }
+            }
+        }
         check()?;
         Ok(PendingCalculation {
-            scope: self.scope.clone(),
+            scope: self.calculation_tip.clone(),
             stats,
+            spills,
+            spill_changes,
             staged,
             watches,
         })
@@ -791,18 +1159,24 @@ impl FormulaBook {
         pending: PendingCalculation,
         cancel: &AtomicBool,
     ) -> Result<RecalcStats, CalcError> {
-        if !Arc::ptr_eq(&self.scope, &pending.scope) || pending.stats.revision != self.revision {
+        if !Arc::ptr_eq(&self.calculation_tip, &pending.scope)
+            || pending.stats.revision != self.revision
+        {
             return Err(ModelError::new("stale calculation result"));
         }
         if cancel.load(Ordering::Acquire) {
             return Err(ModelError::new("formula calculation cancelled"));
         }
+        self.spills = pending.spills;
         for (key, value) in pending.staged {
             self.cache.insert(key, value);
         }
         for (key, indices) in pending.watches {
             self.active_refs.insert(key, indices);
-            let active = self.watches(key);
+            let mut active = self.watches(key);
+            if let Some(r) = self.spills.area.get(&key) {
+                active.insert(Watch::Area(key.0, *r));
+            }
             if self.deps.by_formula.get(&key) != Some(&active) {
                 self.deps.remove(key);
                 self.deps.register(key, active);
@@ -836,6 +1210,8 @@ impl FormulaBook {
     }
 }
 pub struct PendingCalculation {
+    spills: Arc<arrays::Spills>,
+    spill_changes: BTreeSet<Cell>,
     scope: Arc<()>,
     stats: RecalcStats,
     staged: BTreeMap<Cell, Scalar>,
@@ -851,9 +1227,9 @@ impl GridRead for FormulaBook {
             .unwrap_or(Scalar::Error(FormulaError::Ref))
     }
     fn visit(&self, sheet: SheetId, area: Rect, visitor: &mut dyn FnMut(u32, u32, Scalar)) {
-        let _: Result<(), ()> = self.for_cells(sheet, area, |r, c, k| {
-            visitor(r, c, self.cached(k));
-            Ok(())
+        self.visit_while(sheet, area, &mut |r, c, v| {
+            visitor(r, c, v);
+            true
         });
     }
     fn visit_while(
@@ -862,8 +1238,33 @@ impl GridRead for FormulaBook {
         area: Rect,
         visitor: &mut dyn FnMut(u32, u32, Scalar) -> bool,
     ) {
-        let _: Result<(), ()> = self.for_cells(sheet, area, |r, c, key| {
-            visitor(r, c, self.cached(key)).then_some(()).ok_or(())
+        if area.top > area.bottom || area.left > area.right {
+            return;
+        }
+        let mut virtuals = self
+            .spills
+            .values
+            .range((sheet, area.top, area.left)..=(sheet, area.bottom, area.right))
+            .filter(|((_, _, c), _)| *c >= area.left && *c <= area.right)
+            .peekable();
+        let result = self.for_cells(sheet, area, |r, c, k| {
+            while virtuals
+                .peek()
+                .is_some_and(|((_, a, b), _)| (*a, *b) < (r, c))
+            {
+                let ((_, rr, cc), (_, v)) = virtuals.next().expect("peeked spill cell");
+                if !visitor(*rr, *cc, v.clone()) {
+                    return Err(());
+                }
+            }
+            visitor(r, c, self.cached(k)).then_some(()).ok_or(())
         });
+        if result.is_ok() {
+            for ((_, r, c), (_, v)) in virtuals {
+                if !visitor(*r, *c, v.clone()) {
+                    break;
+                }
+            }
+        }
     }
 }

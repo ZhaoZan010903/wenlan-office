@@ -6,6 +6,7 @@ use std::ops::Range;
 pub(super) const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 pub(super) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub(super) const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(super) const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const STRICT: &str = "http://purl.oclc.org/ooxml/";
 pub(super) fn esc(s: &str) -> String {
     quick_xml::escape::escape(s).into_owned()
@@ -21,6 +22,7 @@ pub(super) fn ns(ns: &str) -> &str {
         Some("presentationml/main") => P,
         Some("drawingml/main") => A,
         Some("officeDocument/relationships") => R,
+        Some("drawingml/chart") => C,
         _ => ns,
     }
 }

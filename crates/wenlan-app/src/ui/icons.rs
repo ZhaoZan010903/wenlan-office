@@ -153,6 +153,22 @@ ui_icons! {
     ThemeDark => "theme-dark",
     ThemeWarm => "theme-warm",
     Shortcuts => "shortcuts",
+    FormatPainter => "format-painter",
+    FontIncrease => "font-increase",
+    FontDecrease => "font-decrease",
+    BorderAll => "border-all",
+    AlignTop => "align-top",
+    AlignMiddle => "align-middle",
+    AlignBottom => "align-bottom",
+    IndentIncrease => "indent-increase",
+    IndentDecrease => "indent-decrease",
+    ThousandsSep => "thousands-sep",
+    Spotlight => "spotlight",
+    ChevronDown => "chevron-down",
+    OverflowMore => "overflow-more",
+    AcceptNext => "accept-next",
+    CellStyles => "cell-styles",
+    EyeCare => "eye-care",
 }
 
 impl UiIcon {

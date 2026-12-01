@@ -1,5 +1,6 @@
 //! PresentationML slides, layouts, masters, animation timelines and original-part edits.
 mod author;
+mod graphics;
 mod notes;
 mod shape;
 mod theme;
@@ -8,6 +9,11 @@ mod xml;
 use crate::opc::{Limits, Package, Parts, invalid};
 use crate::preserve::wire::decoded;
 pub use author::{DeckBuilder, Image, LayoutKind, SlideDraft, WIDE};
+pub use graphics::{
+    CustomGeometry, CustomPathCmd, DashStyle, PaintFill, ResolvedVisualSlide, SlideChart,
+    SlideChartKind, SlideChartSeries, SlideGraphic, SlideGraphicKind, StrokeStyle, TextAnchorV,
+    TextInsets,
+};
 use sha2::{Digest, Sha256};
 use shape::*;
 pub use shape::{Geometry, Layer, ObjectKind, Paragraph, Run, Shape, TextStyle};
@@ -16,7 +22,9 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
 };
-pub use theme::{SlideTable, SlideTableCell, ThemePalette};
+pub use theme::{
+    ShapePreset, SlidePaint, SlideTable, SlideTableCell, ThemePalette, WPS_SHAPE_PRESETS,
+};
 pub use timing::{Effect, EffectKind, MotionSegment, Transition, TransitionKind, Trigger};
 use wenlan_model::id::{FileId, SlideId, SlideObjectId};
 use xml::*;

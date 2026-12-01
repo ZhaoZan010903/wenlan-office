@@ -9,6 +9,7 @@ use wenlan_model::{
 pub(super) enum Expr {
     Value(Scalar),
     Ref(usize),
+    Name(Option<String>, String, Range<usize>),
     Unary(char, usize),
     Binary(String, usize, usize),
     Call(String, Vec<usize>),
@@ -30,6 +31,7 @@ pub(super) struct Reference {
     pub qualifier: Option<String>,
     pub sheet: Option<SheetId>,
     pub original_name: Option<String>,
+    pub named: bool,
     pub start: End,
     pub end: Option<End>,
 }
@@ -288,6 +290,7 @@ impl Parser<'_> {
             qualifier,
             sheet: None,
             original_name: None,
+            named: false,
             start: first,
             end,
         });
@@ -326,16 +329,29 @@ impl Parser<'_> {
                 let quoted = matches!(&token.kind, Kind::Sheet(_));
                 if self.eat(&Kind::Bang) {
                     let tok = self.t.get(self.at).ok_or(E::Ref)?;
-                    let first = parse_end(&self.src[tok.span.clone()])?;
+                    let text = self.src[tok.span.clone()].to_owned();
+                    let end = tok.span.end;
                     self.at += 1;
-                    self.reference(span.start, Some(word), first)?
+                    match parse_end(&text) {
+                        Ok(first)
+                            if first.row.is_some() && first.col.is_some()
+                                || self.peek() == Some(&Kind::Colon) =>
+                        {
+                            self.reference(span.start, Some(word), first)?
+                        }
+                        _ => self.node(Expr::Name(Some(word), text, span.start..end)),
+                    }
                 } else if quoted {
                     return Err(E::Value);
                 } else if self.eat(&Kind::L) {
                     let mut args = Vec::new();
                     if !self.eat(&Kind::R) {
                         loop {
-                            args.push(self.parse(0, depth + 1)?);
+                            args.push(if matches!(self.peek(), Some(Kind::Comma | Kind::R)) {
+                                self.node(Expr::Value(Scalar::Blank))
+                            } else {
+                                self.parse(0, depth + 1)?
+                            });
                             if self.eat(&Kind::R) {
                                 break;
                             }
@@ -344,14 +360,26 @@ impl Parser<'_> {
                             }
                         }
                     }
-                    self.node(Expr::Call(word.to_ascii_uppercase(), args))
+                    self.node(Expr::Call(
+                        word.trim_start_matches("_xlfn.")
+                            .trim_start_matches("_xlws.")
+                            .to_ascii_uppercase(),
+                        args,
+                    ))
                 } else if word.eq_ignore_ascii_case("TRUE") || word.eq_ignore_ascii_case("FALSE") {
                     self.node(Expr::Value(Scalar::Boolean(
                         word.eq_ignore_ascii_case("TRUE"),
                     )))
                 } else {
-                    let end = parse_end(&word)?;
-                    self.reference(span.start, None, end)?
+                    match parse_end(&word) {
+                        Ok(end)
+                            if end.row.is_some() && end.col.is_some()
+                                || self.peek() == Some(&Kind::Colon) =>
+                        {
+                            self.reference(span.start, None, end)?
+                        }
+                        _ => self.node(Expr::Name(None, word, span)),
+                    }
                 }
             }
             _ => return Err(E::Value),

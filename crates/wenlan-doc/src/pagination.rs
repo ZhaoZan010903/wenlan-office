@@ -94,9 +94,17 @@ pub enum ParagraphAlignment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Span {
     Text(String),
-    Styled { text: String, style: RunStyle },
+    Styled {
+        text: String,
+        style: RunStyle,
+    },
     Inserted(String),
     Deleted(String),
+    Revised {
+        text: String,
+        style: RunStyle,
+        deleted: bool,
+    },
     Field(Field),
     Note(BlockId),
 }
@@ -250,8 +258,15 @@ pub struct FloatingBox {
 pub enum Leading {
     Auto,
     Exact(i64),
+    AtLeast(i64),
     Multiple(u16),
 } // thousandths of line height
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum TabAlignment {
+    Center,
+    Right,
+    Decimal,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paragraph {
     pub id: BlockId,
@@ -260,6 +275,7 @@ pub struct Paragraph {
     pub size_half_points: u16,
     pub leading: Leading,
     pub tab_stops: Vec<i64>,
+    pub tab_alignment: BTreeMap<i64, TabAlignment>,
     pub default_tab: i64,
     pub line_grid: Option<i64>,
     pub before: i64,
@@ -273,6 +289,9 @@ pub struct Paragraph {
     pub alignment: ParagraphAlignment,
     pub list_marker: Option<String>,
     pub indent_left: i64,
+    pub indent_right: i64,
+    pub shading: Option<Paint>,
+    pub edges: [Option<(Paint, i64)>; 4],
     pub first_line_indent: i64,
 }
 impl Paragraph {
@@ -284,6 +303,7 @@ impl Paragraph {
             size_half_points: 21,
             leading: Leading::Auto,
             tab_stops: vec![],
+            tab_alignment: BTreeMap::new(),
             default_tab: pt(36),
             line_grid: None,
             before: 0,
@@ -297,6 +317,9 @@ impl Paragraph {
             alignment: ParagraphAlignment::Left,
             list_marker: None,
             indent_left: 0,
+            indent_right: 0,
+            shading: None,
+            edges: [None; 4],
             first_line_indent: 0,
         }
     }
@@ -307,6 +330,13 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
     pub header_rows: usize,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CellVertical {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
 /// One logical cell in a `RichTable`, supporting `col_span`, `row_span`, shading, and borders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RichCell {
@@ -314,6 +344,8 @@ pub struct RichCell {
     pub col_span: usize,
     pub row_span: usize,
     pub covered: bool,
+    pub edges: [Option<(Paint, i64)>; 4],
+    pub vertical: CellVertical,
     pub fill: Option<Paint>,
     pub border: Option<(Paint, i64)>,
     pub bold: bool,
@@ -326,6 +358,8 @@ impl Default for RichCell {
             col_span: 1,
             row_span: 1,
             covered: false,
+            edges: [None; 4],
+            vertical: CellVertical::Top,
             fill: None,
             border: None,
             bold: false,

@@ -1,6 +1,7 @@
 //! Exercise the production message handlers and poll the actual file/SQLite worker
 //! tasks. Only OS picker choices are substituted; all files and profiles are real.
 use super::*;
+mod gate;
 mod office;
 mod wave3;
 use iced::futures::StreamExt;

@@ -29,6 +29,7 @@ pub enum WordCmd {
     Strike,
     Color(OfficeColor),
     Highlight(OfficeColor),
+    Swatch { highlight: bool, color: SwatchColor },
     Font(String),
     Size(u16),
     Align(&'static str),
@@ -45,9 +46,11 @@ pub enum WordCmd {
     Zoom(bool),
     Paragraph,
     Review,
+    Markup,
     Comment(Option<i64>),
     SaveComment(Option<i64>, String),
     DeleteComment(i64),
+    AcceptNext,
     ResolveOne(i64, docx::Decision),
     HeaderFooter,
     SetBands(String, String),
@@ -63,7 +66,13 @@ impl WordCmd {
             Self::Italic => "i",
             Self::Underline => "u",
             Self::Strike => "strike",
-            Self::Color(_) => "color",
+            Self::Color(_)
+            | Self::Swatch {
+                highlight: false, ..
+            } => "color",
+            Self::Swatch {
+                highlight: true, ..
+            } => "highlight",
             Self::Highlight(_) => "highlight",
             Self::Font(_) => "rFonts",
             Self::Size(_) => "sz",
@@ -74,6 +83,19 @@ impl WordCmd {
 #[derive(Clone, Debug)]
 pub enum WordEvent {
     Choose(Target),
+    CommentAnchor(i64),
+    Travel {
+        right: bool,
+        extend: bool,
+    },
+    TravelLine {
+        down: bool,
+        extend: bool,
+        x: f32,
+        within: Option<usize>,
+        bounds: Rectangle,
+    },
+    JoinPrevious,
     Place(Target, Point, Rectangle),
     Point(Point),
     Cmd(WordCmd),
@@ -82,13 +104,32 @@ pub enum WordEvent {
 #[derive(Clone)]
 pub struct Word {
     doc: Arc<docx::Document>,
-    past: VecDeque<Arc<docx::Document>>,
-    future: Vec<Arc<docx::Document>>,
+    past: VecDeque<WordDelta>,
+    future: Vec<WordDelta>,
+    session: Arc<std::sync::Mutex<super::word::Session>>,
+    serial: Arc<std::sync::atomic::AtomicU64>,
+    generation: u64,
+    changed: Option<(u64, usize)>,
     pub target: Target,
     pub outline: bool,
     pub review: bool,
+    markup: bool,
+    next_revision: Option<i64>,
+    pub(super) flow: Option<((usize, usize), (usize, usize))>,
+    pub(super) drag_anchor: Option<(usize, usize)>,
     pub zoom: f32,
+    pub(super) fit_scale: f32,
     typing: Option<TypingFormat>,
+}
+#[derive(Clone)]
+enum WordDelta {
+    Block(usize, Arc<Element>),
+    Range {
+        start: usize,
+        replace: usize,
+        previous: Arc<Vec<Content>>,
+    },
+    Document(Arc<docx::Document>),
 }
 #[derive(Clone)]
 struct TypingFormat {
@@ -97,10 +138,7 @@ struct TypingFormat {
     properties: BTreeMap<&'static str, (WordCmd, bool)>,
 }
 fn paragraph_text(e: &Element) -> String {
-    e.descendants("w", "t")
-        .into_iter()
-        .map(Element::text)
-        .collect()
+    docx::Document::paragraph_text(e)
 }
 fn cells(tbl: &Element) -> impl Iterator<Item = (usize, usize, &Element)> {
     tbl.children_named("w", "tr")
@@ -217,50 +255,6 @@ fn cell_text(cell: &Element) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn write_cell(cell: &mut Element, value: &str) {
-    let old: Vec<_> = cell.children_named("w", "p").map(paragraph_text).collect();
-    let lines: Vec<_> = value.split('\n').collect();
-    let prefix = old.iter().zip(&lines).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(lines[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let positions: Vec<_> = cell
-        .children
-        .iter()
-        .enumerate()
-        .filter_map(|(i, node)| {
-            node.as_element()
-                .is_some_and(|e| e.is("w", "p"))
-                .then_some(i)
-        })
-        .collect();
-    let old_mid = &positions[prefix..positions.len() - suffix];
-    let new_mid = &lines[prefix..lines.len() - suffix];
-    for (&i, text) in old_mid.iter().zip(new_mid) {
-        if let Some(p) = cell.children[i].as_element_mut() {
-            replace_text(p, text);
-        }
-    }
-    if new_mid.len() > old_mid.len() {
-        let at = positions
-            .get(positions.len() - suffix)
-            .copied()
-            .unwrap_or(cell.children.len());
-        cell.children.splice(
-            at..at,
-            new_mid[old_mid.len()..]
-                .iter()
-                .map(|line| Content::Element(docx::paragraph(line))),
-        );
-    } else {
-        for &i in old_mid[new_mid.len()..].iter().rev() {
-            cell.children.remove(i);
-        }
-    }
-}
 pub(super) fn changed_text(old: &str, text: &str) -> (Range<usize>, Range<usize>) {
     let prefix = old
         .chars()
@@ -277,102 +271,6 @@ pub(super) fn changed_text(old: &str, text: &str) -> (Range<usize>, Range<usize>
         .sum::<usize>();
     (prefix..old.len() - suffix, prefix..text.len() - suffix)
 }
-fn replace_text(p: &mut Element, text: &str) {
-    let old = paragraph_text(p);
-    if old == text {
-        return;
-    }
-    let (range, inserted_range) = changed_text(&old, text);
-    splice_text(p, range, &text[inserted_range]);
-}
-fn splice_text(p: &mut Element, range: Range<usize>, replacement: &str) {
-    fn visit(
-        e: &mut Element,
-        at: &mut usize,
-        range: &Range<usize>,
-        replacement: &str,
-        inserted: &mut bool,
-    ) {
-        if e.is("w", "t") {
-            let original = e.text();
-            let start = *at;
-            *at += original.len();
-            if (range.is_empty() && start <= range.start && range.start <= *at)
-                || (start < range.end && *at > range.start)
-            {
-                let a = range.start.saturating_sub(start).min(original.len());
-                let b = range.end.saturating_sub(start).min(original.len());
-                let insert = if !*inserted {
-                    *inserted = true;
-                    replacement
-                } else {
-                    ""
-                };
-                let result = format!("{}{insert}{}", &original[..a], &original[b..]);
-                if result != original {
-                    e.set_text(result);
-                    e.set_attr("xml:space", "preserve");
-                }
-            }
-        } else {
-            for c in e.elements_mut() {
-                visit(c, at, range, replacement, inserted);
-            }
-        }
-    }
-    let mut inserted = false;
-    visit(p, &mut 0, &range, replacement, &mut inserted);
-    if !inserted {
-        p.push(docx::run(replacement));
-    }
-}
-fn divide_paragraph(before: &mut Element, after: &mut Element, cut: Range<usize>) {
-    fn divide(e: &mut Element, tail: &mut Element, at: &mut usize, cut: &Range<usize>) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for item in std::mem::take(&mut e.children) {
-            match item {
-                Content::Element(mut el) if el.is("w", "t") => {
-                    let original = el.text();
-                    let a = cut.start.saturating_sub(*at).min(original.len());
-                    let b = cut.end.saturating_sub(*at).min(original.len());
-                    *at += original.len();
-                    if a != 0 {
-                        let mut first = el.clone();
-                        first.set_text(&original[..a]);
-                        first.set_attr("xml:space", "preserve");
-                        left.push(Content::Element(first));
-                    }
-                    if b < original.len() {
-                        el.set_text(&original[b..]);
-                        el.set_attr("xml:space", "preserve");
-                        right.push(Content::Element(el));
-                    }
-                }
-                Content::Element(el) if el.is("w", "pPr") || el.is("w", "rPr") => {
-                    left.push(Content::Element(el.clone()));
-                    right.push(Content::Element(el));
-                }
-                Content::Element(mut el) if !el.descendants("w", "t").is_empty() => {
-                    let mut rest = el.clone();
-                    divide(&mut el, &mut rest, at, cut);
-                    if el.elements().any(|c| !c.is("w", "rPr")) {
-                        left.push(Content::Element(el));
-                    }
-                    if rest.elements().any(|c| !c.is("w", "rPr")) {
-                        right.push(Content::Element(rest));
-                    }
-                }
-                other if *at < cut.start => left.push(other),
-                other => right.push(other),
-            }
-        }
-        e.children = left;
-        tail.children = right;
-    }
-    divide(before, after, &mut 0, &cut);
-}
-
 fn set_style(r: &mut Element, cmd: &WordCmd, enabled: bool) -> io::Result<()> {
     let pr = prop(r, "rPr")?;
     let (key, val) = match cmd {
@@ -380,6 +278,55 @@ fn set_style(r: &mut Element, cmd: &WordCmd, enabled: bool) -> io::Result<()> {
         WordCmd::Italic => ("i", None),
         WordCmd::Underline => ("u", Some("single".to_string())),
         WordCmd::Strike => ("strike", None),
+        WordCmd::Swatch { highlight, color } => {
+            let rgb = color
+                .preview_rgb()
+                .map(|[r, g, b]| format!("{r:02X}{g:02X}{b:02X}"));
+            if *highlight {
+                pr.children.retain(|child| {
+                    !child
+                        .as_element()
+                        .is_some_and(|e| e.is("w", "highlight") || e.is("w", "shd"))
+                });
+                if let Some(v) = rgb {
+                    let shading = prop(pr, "shd")?;
+                    shading.set_attr("w:val", "clear");
+                    shading.set_attr("w:fill", &v);
+                } else {
+                    prop(pr, "highlight")?.set_attr("w:val", "none");
+                }
+            } else {
+                let ink = prop(pr, "color")?;
+                for attr in ["w:themeColor", "w:themeTint", "w:themeShade"] {
+                    ink.remove_attr(attr);
+                }
+                ink.set_attr("w:val", rgb.as_deref().unwrap_or("auto"));
+                if let SwatchColor::Theme {
+                    slot, tint_milli, ..
+                } = *color
+                    && let Some(slot) = [
+                        "light1", "dark1", "light2", "dark2", "accent1", "accent2", "accent3",
+                        "accent4", "accent5", "accent6",
+                    ]
+                    .get(slot as usize)
+                {
+                    ink.set_attr("w:themeColor", *slot);
+                    if tint_milli != 0 {
+                        let val = ((1. - f64::from(tint_milli.unsigned_abs()) / 1000.) * 255.)
+                            .round() as u8;
+                        ink.set_attr(
+                            if tint_milli > 0 {
+                                "w:themeTint"
+                            } else {
+                                "w:themeShade"
+                            },
+                            &format!("{val:02X}"),
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
         WordCmd::Color(color) => ("color", Some(color.word_ink())),
         WordCmd::Highlight(color) => ("highlight", Some(color.word_highlight().into())),
         WordCmd::Size(n) => ("sz", Some((u32::from(*n) * 2).to_string())),
@@ -404,71 +351,7 @@ fn set_style(r: &mut Element, cmd: &WordCmd, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 fn style_range(p: &mut Element, sel: Range<usize>, cmd: &WordCmd, enabled: bool) -> io::Result<()> {
-    let mut at = 0;
-    let mut applied = false;
-    fn visit(
-        p: &mut Element,
-        at: &mut usize,
-        sel: &Range<usize>,
-        cmd: &WordCmd,
-        enabled: bool,
-        applied: &mut bool,
-    ) -> io::Result<()> {
-        let mut out = Vec::new();
-        for mut item in std::mem::take(&mut p.children) {
-            if let Some(r) = item.as_element_mut() {
-                if r.is("w", "r") {
-                    let text = paragraph_text(r);
-                    let start = *at;
-                    *at += text.len();
-                    let relevant = if sel.is_empty() {
-                        start <= sel.start && sel.start <= *at && !*applied
-                    } else {
-                        start < sel.end && *at > sel.start
-                    };
-                    if relevant {
-                        *applied = true;
-                        let a = sel.start.saturating_sub(start).min(text.len());
-                        let b = sel.end.saturating_sub(start).min(text.len());
-                        if !sel.is_empty()
-                            && (a > 0 || b < text.len())
-                            && r.elements().all(|e| e.is("w", "t") || e.is("w", "rPr"))
-                        {
-                            for (part, style) in [
-                                (&text[..a], false),
-                                (&text[a..b], true),
-                                (&text[b..], false),
-                            ] {
-                                if part.is_empty() {
-                                    continue;
-                                }
-                                let mut piece = r.clone();
-                                replace_text(&mut piece, part);
-                                if style {
-                                    set_style(&mut piece, cmd, enabled)?;
-                                }
-                                out.push(Content::Element(piece));
-                            }
-                            continue;
-                        }
-                        set_style(r, cmd, enabled)?;
-                    }
-                } else if !r.is("w", "pPr") {
-                    visit(r, at, sel, cmd, enabled, applied)?;
-                }
-            }
-            out.push(item);
-        }
-        p.children = out;
-        Ok(())
-    }
-    visit(p, &mut at, &sel, cmd, enabled, &mut applied)?;
-    if !applied {
-        let mut r = docx::run("");
-        set_style(&mut r, cmd, enabled)?;
-        p.push(r);
-    }
-    Ok(())
+    docx::Document::style_range(p, sel, &mut |r| set_style(r, cmd, enabled))
 }
 fn style_target(
     doc: &mut docx::Document,
@@ -502,17 +385,27 @@ fn style_target(
 impl Word {
     pub fn read(bytes: &[u8]) -> io::Result<Self> {
         let mut pkg = Package::open(Cursor::new(bytes), Default::default())?;
-        let doc = docx::Document::read(&mut pkg)?;
+        let mut doc = docx::Document::read(&mut pkg)?;
+        doc.load_theme_fonts(&mut pkg)?;
         doc.check_editable()?;
         let target = first_target(&doc);
         Ok(Self {
             doc: Arc::new(doc),
+            session: Default::default(),
+            serial: Default::default(),
+            generation: 0,
+            changed: None,
             past: VecDeque::new(),
             future: vec![],
             target,
             outline: true,
             review: false,
+            markup: false,
+            next_revision: None,
+            flow: None,
+            drag_anchor: None,
             zoom: 1.,
+            fit_scale: 96. / 72.,
             typing: None,
         })
     }
@@ -526,7 +419,8 @@ impl Word {
         let mut d = (*self.doc).clone();
         d.ensure_word_prefix()?;
         f(&mut d)?;
-        self.past.push_back(self.doc.clone());
+        self.past.push_back(WordDelta::Document(self.doc.clone()));
+        self.mark_changed(None);
         if self.past.len() > 40 {
             self.past.pop_front();
         }
@@ -534,28 +428,369 @@ impl Word {
         self.doc = Arc::new(d);
         Ok(())
     }
-    pub fn undo(&mut self, redo: bool) -> bool {
-        let next = if redo {
-            self.future
-                .pop()
-                .inspect(|_| self.past.push_back(self.doc.clone()))
-        } else {
-            self.past
-                .pop_back()
-                .inspect(|_| self.future.push(self.doc.clone()))
-        };
-        if let Some(s) = next {
-            self.doc = s;
-            self.typing = None;
-            if target_content(&self.doc, self.target).is_err() {
-                self.target = first_target(&self.doc);
+    fn mark_changed(&mut self, block: Option<usize>) {
+        let parent = self.generation;
+        self.generation = self
+            .serial
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.changed = block.map(|b| (parent, b));
+    }
+    fn edit_block(
+        &mut self,
+        block: usize,
+        f: impl FnOnce(&mut docx::Document) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let t = Target { block, cell: None };
+        let doc = Arc::make_mut(&mut self.doc);
+        doc.ensure_word_prefix()?;
+        let old = doc
+            .body()
+            .elements()
+            .nth(block)
+            .cloned()
+            .ok_or_else(|| invalid("段落不存在"))?;
+        if let Err(e) = f(doc) {
+            if let Some(p) = doc.body_mut().elements_mut().nth(block) {
+                *p = old;
             }
-            true
-        } else {
-            false
+            return Err(e);
         }
+        self.mark_changed(Some(t.block));
+        self.past.push_back(WordDelta::Block(block, Arc::new(old)));
+        if self.past.len() > 40 {
+            self.past.pop_front();
+        }
+        self.future.clear();
+        Ok(())
+    }
+    fn body_slice(doc: &docx::Document, start: usize, count: usize) -> io::Result<Range<usize>> {
+        let positions = doc
+            .body()
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.as_element().is_some())
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let from = *positions
+            .get(start)
+            .ok_or_else(|| invalid("文稿范围已失效"))?;
+        let to = positions
+            .get(
+                start
+                    .checked_add(count)
+                    .ok_or_else(|| invalid("文稿范围过大"))?,
+            )
+            .copied()
+            .unwrap_or(doc.body().children.len());
+        Ok(from..to)
+    }
+    fn edit_blocks(
+        &mut self,
+        start: usize,
+        count: usize,
+        f: impl FnOnce(&mut docx::Document) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let doc = Arc::make_mut(&mut self.doc);
+        doc.ensure_word_prefix()?;
+        let old_count = doc.body_block_count();
+        let range = Self::body_slice(doc, start, count)?;
+        let previous = doc.body().children[range].to_vec();
+        let result = f(doc);
+        let replaced = (count + doc.body_block_count()).saturating_sub(old_count);
+        if let Err(error) = result {
+            let range = Self::body_slice(doc, start, replaced)?;
+            doc.body_mut().children.splice(range, previous);
+            return Err(error);
+        }
+        self.mark_changed(None);
+        self.past.push_back(WordDelta::Range {
+            start,
+            replace: replaced,
+            previous: Arc::new(previous),
+        });
+        if self.past.len() > 40 {
+            self.past.pop_front();
+        }
+        self.future.clear();
+        Ok(())
+    }
+    pub fn undo(&mut self, redo: bool) -> bool {
+        let delta = if redo {
+            self.future.pop()
+        } else {
+            self.past.pop_back()
+        };
+        let Some(delta) = delta else { return false };
+        let inverse = match delta {
+            WordDelta::Document(doc) => {
+                let prior = std::mem::replace(&mut self.doc, doc);
+                self.mark_changed(None);
+                WordDelta::Document(prior)
+            }
+            WordDelta::Range {
+                start,
+                replace,
+                previous,
+            } => {
+                let doc = Arc::make_mut(&mut self.doc);
+                let Ok(range) = Self::body_slice(doc, start, replace) else {
+                    return false;
+                };
+                let count = previous.iter().filter(|n| n.as_element().is_some()).count();
+                let prior = doc
+                    .body_mut()
+                    .children
+                    .splice(range, Arc::unwrap_or_clone(previous))
+                    .collect();
+                self.mark_changed(None);
+                WordDelta::Range {
+                    start,
+                    replace: count,
+                    previous: Arc::new(prior),
+                }
+            }
+            WordDelta::Block(i, old) => {
+                let Some(p) = Arc::make_mut(&mut self.doc)
+                    .body_mut()
+                    .elements_mut()
+                    .nth(i)
+                else {
+                    return false;
+                };
+                let prior = std::mem::replace(p, Arc::unwrap_or_clone(old));
+                self.mark_changed(Some(i));
+                WordDelta::Block(i, Arc::new(prior))
+            }
+        };
+        if redo {
+            self.past.push_back(inverse)
+        } else {
+            self.future.push(inverse)
+        }
+        self.typing = None;
+        if target_content(&self.doc, self.target).is_err() {
+            self.target = first_target(&self.doc);
+        }
+        true
+    }
+    pub(super) fn layout(&self, bytes: Arc<[u8]>) -> io::Result<super::Document> {
+        self.session
+            .lock()
+            .map_err(|_| invalid("分页会话已关闭"))?
+            .render(&self.doc, bytes, self.generation, self.changed, self.markup)
+    }
+    /// Reflow the current desktop edit into the same page cache used by the viewport.
+    pub fn paginate(&self, original: Arc<[u8]>) -> io::Result<(usize, usize)> {
+        self.layout(original)?;
+        Ok(self.layout_stats())
+    }
+    pub fn layout_stats(&self) -> (usize, usize) {
+        self.session
+            .lock()
+            .map_or((0, 0), |s| (s.stats.pages_composed, s.stats.pages_reused))
+    }
+    fn body_value(&self, i: usize) -> Option<String> {
+        let p = self.doc.body().elements().nth(i)?;
+        p.is("w", "p").then(|| paragraph_text(p))
+    }
+    pub(super) fn flow_text(&self) -> Option<String> {
+        let (a, b) = self.flow?;
+        let (start, end) = (a.min(b), a.max(b));
+        let mut text = Vec::new();
+        for i in start.0..=end.0 {
+            let v = self.body_value(i)?;
+            let first = if i == start.0 { start.1 } else { 0 };
+            let last = if i == end.0 { end.1 } else { v.len() };
+            text.push(v.get(first..last)?.to_owned());
+        }
+        Some(text.join("\n"))
+    }
+    pub(super) fn travel(&mut self, byte: usize, right: bool, extend: bool) -> io::Result<usize> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let current = (self.target.block, byte);
+        let text = self.value()?;
+        if !text.is_char_boundary(byte) {
+            return Err(invalid("无效光标位置"));
+        }
+        let dest = if right && byte == text.len() && self.body_value(current.0 + 1).is_some() {
+            (current.0 + 1, 0)
+        } else if !right
+            && byte == 0
+            && current.0 > 0
+            && let Some(prev) = self.body_value(current.0 - 1)
+        {
+            (current.0 - 1, prev.len())
+        } else if right {
+            (
+                current.0,
+                byte + text[byte..].graphemes(true).next().map_or(0, str::len),
+            )
+        } else {
+            (
+                current.0,
+                text[..byte]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |v| v.0),
+            )
+        };
+        let anchor = self.flow.map_or(current, |v| v.0);
+        self.flow = (extend && anchor != dest).then_some((anchor, dest));
+        self.target = Target {
+            block: dest.0,
+            cell: None,
+        };
+        Ok(dest.1)
+    }
+    pub(super) fn replace_flow(&mut self, text: &str) -> io::Result<Option<usize>> {
+        let Some((a, b)) = self.flow else {
+            return Ok(None);
+        };
+        let (start, end) = (a.min(b), a.max(b));
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        self.edit_blocks(start.0, end.0 - start.0 + 1, |doc| {
+            if doc.is_tracking() {
+                let index = |block| {
+                    doc.body()
+                        .elements()
+                        .take(block)
+                        .filter(|e| e.is("w", "p"))
+                        .count()
+                };
+                let pos = |p: (usize, usize)| -> io::Result<docx::Position> {
+                    let v = doc
+                        .body()
+                        .elements()
+                        .nth(p.0)
+                        .map(paragraph_text)
+                        .ok_or_else(|| invalid("段落已移除"))?;
+                    Ok(docx::Position {
+                        paragraph: index(p.0),
+                        character: v
+                            .get(..p.1)
+                            .ok_or_else(|| invalid("选区已改变"))?
+                            .chars()
+                            .count(),
+                    })
+                };
+                let (a, b) = (pos(start)?, pos(end)?);
+                let id = doc.next_revision_id()?;
+                return docx::track_in_container(
+                    doc.body_mut(),
+                    a,
+                    b,
+                    &normalized,
+                    docx::Reviewer {
+                        author: "文澜",
+                        date: "",
+                    },
+                    id,
+                );
+            }
+            for i in (start.0..=end.0).rev() {
+                let p = target_mut(
+                    doc,
+                    Target {
+                        block: i,
+                        cell: None,
+                    },
+                )?;
+                let v = paragraph_text(p);
+                let from = if i == start.0 { start.1 } else { 0 };
+                let to = if i == end.0 { end.1 } else { v.len() };
+                docx::Document::splice_text(p, from..to, if i == start.0 { lines[0] } else { "" })?;
+            }
+            for _ in start.0..end.0 {
+                doc.merge_paragraphs(start.0)?;
+            }
+            if lines.len() > 1 {
+                let paragraph = target_mut(
+                    doc,
+                    Target {
+                        block: start.0,
+                        cell: None,
+                    },
+                )?;
+                let cursor = start.1 + lines[0].len();
+                let mut remaining = lines.clone();
+                remaining[0] = "";
+                let tails =
+                    docx::Document::splice_paragraph_lines(paragraph, cursor..cursor, &remaining)?;
+                for (i, p) in tails.into_iter().enumerate() {
+                    doc.insert_block_at(start.0 + i + 1, p)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.target = Target {
+            block: start.0 + lines.len() - 1,
+            cell: None,
+        };
+        self.flow = None;
+        Ok(Some(if lines.len() == 1 {
+            start.1 + lines[0].len()
+        } else {
+            lines.last().unwrap().len()
+        }))
+    }
+    pub(super) fn join_previous(&mut self) -> io::Result<Option<usize>> {
+        let i = self.target.block;
+        if self.target.cell.is_some() || i == 0 {
+            return Ok(None);
+        }
+        let Some(prev) = self.body_value(i - 1) else {
+            return Ok(None);
+        };
+        self.flow = Some(((i - 1, prev.len()), (i, 0)));
+        self.replace_flow("")
+    }
+    pub(super) fn selection_swatch(&self, fill: bool, byte: usize) -> SwatchColor {
+        let default = if fill {
+            SwatchColor::None
+        } else {
+            SwatchColor::Auto
+        };
+        if let Some(f) = self
+            .typing
+            .as_ref()
+            .filter(|f| f.target == self.target && f.byte == byte)
+            && let Some((WordCmd::Swatch { color, .. }, _)) =
+                f.properties.get(if fill { "highlight" } else { "color" })
+        {
+            return *color;
+        }
+        let Ok(p) = target(&self.doc, self.target) else {
+            return default;
+        };
+        let Ok(runs) = self.doc.resolved_runs(p) else {
+            return default;
+        };
+        let mut end = 0;
+        let color = runs
+            .iter()
+            .find(|r| {
+                end += r.text.len();
+                byte < end
+            })
+            .or_else(|| runs.last())
+            .and_then(|r| {
+                if fill {
+                    &r.style.highlight
+                } else {
+                    &r.style.color
+                }
+                .as_deref()
+            })
+            .and_then(word::word_color);
+        color.map_or(default, |v| SwatchColor::Rgb([v.r, v.g, v.b]))
     }
     pub(super) fn active(&self, cmd: &WordCmd, byte: usize) -> bool {
+        if matches!(cmd, WordCmd::Markup) {
+            return self.markup;
+        }
         if matches!(cmd, WordCmd::Review) {
             return self.review;
         }
@@ -632,37 +867,12 @@ impl Word {
             }
         }
     }
-    // The bulk kernel rebuilds each matching paragraph as one run. Rich or tracked stories
-    // need the range-based edit below to preserve run formatting, anchors and revision IDs.
     pub(super) fn plain_replace_all(
         &mut self,
         query: &str,
         replacement: &str,
         case: bool,
     ) -> io::Result<bool> {
-        if self.doc.is_tracking()
-            || !self
-                .doc
-                .body()
-                .elements()
-                .filter(|e| !e.is("w", "sectPr"))
-                .all(|p| {
-                    p.is("w", "p")
-                        && p.elements().all(|e| e.is("w", "pPr") || e.is("w", "r"))
-                        && p.children_named("w", "r").count() <= 1
-                        && p.children_named("w", "r").all(|r| {
-                            r.elements().all(|e| e.is("w", "t") || e.is("w", "rPr"))
-                                && r.children_named("w", "t").count() <= 1
-                        })
-                        && (case
-                            || paragraph_text(p)
-                                .chars()
-                                .all(|c| c.to_lowercase().count() == 1))
-                })
-            || (!case && !query.chars().all(|c| c.to_lowercase().count() == 1))
-        {
-            return Ok(false);
-        }
         self.edit(|doc| {
             doc.replace_text_in_body(query, replacement, case, true)
                 .map(|_| ())
@@ -703,22 +913,9 @@ impl Word {
         if !Self::tracking(doc) {
             let e = target_content_mut(doc, t)?;
             if t.cell.is_none() {
-                splice_text(e, removed, replacement);
-            } else if !old[removed.clone()].contains('\n') && !replacement.contains('\n') {
-                let prefix = &old[..removed.start];
-                let local = prefix.rsplit('\n').next().map_or(0, str::len);
-                let index = prefix.bytes().filter(|b| *b == b'\n').count();
-                if let Some(p) = e.elements_mut().filter(|p| p.is("w", "p")).nth(index) {
-                    splice_text(p, local..local + removed.len(), replacement);
-                } else if index == 0 && old.is_empty() {
-                    e.push(docx::paragraph(replacement));
-                } else {
-                    return Err(invalid("单元格段落已改变"));
-                }
+                docx::Document::splice_text(e, removed, replacement)?;
             } else {
-                let mut value = old.to_string();
-                value.replace_range(removed, replacement);
-                write_cell(e, &value);
+                docx::Document::splice_cell_text(e, removed, replacement)?;
             }
             return Ok(());
         }
@@ -732,18 +929,21 @@ impl Word {
                 .filter(|e| e.is("w", "p"))
                 .count()
         };
-        let position = |byte| {
-            let prefix = &old[..byte];
-            docx::Position {
-                paragraph: base + prefix.bytes().filter(|b| *b == b'\n').count(),
-                character: prefix
-                    .rsplit('\n')
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .count(),
+        let position = |byte| -> io::Result<docx::Position> {
+            if t.cell.is_some() {
+                docx::Document::story_position(target_content(doc, t)?, byte)
+            } else {
+                let prefix = old
+                    .get(..byte)
+                    .ok_or_else(|| invalid("invalid Word edit boundary"))?;
+                Ok(docx::Position {
+                    paragraph: base,
+                    character: prefix.chars().count(),
+                })
             }
         };
+        let from = position(removed.start)?;
+        let to = position(removed.end)?;
         let next = doc.next_revision_id()?;
         let container = if t.cell.is_some() {
             target_content_mut(doc, t)?
@@ -752,8 +952,8 @@ impl Word {
         };
         docx::track_in_container(
             container,
-            position(removed.start),
-            position(removed.end),
+            from,
+            to,
             replacement,
             docx::Reviewer {
                 author: "文澜",
@@ -781,9 +981,24 @@ impl Word {
             paragraph_text(e)
         })
     }
+    pub(super) fn entry_at(&self, byte: usize) -> io::Result<entry::Entry> {
+        let mut e = self.entry()?;
+        let u = e
+            .editor
+            .committed()
+            .get(..byte)
+            .ok_or_else(|| invalid("无效光标位置"))?
+            .encode_utf16()
+            .count();
+        e.editor.select_acp(u..u);
+        Ok(e)
+    }
     pub(super) fn entry(&self) -> io::Result<entry::Entry> {
-        let content = target_content(&self.doc, self.target)?;
-        let paragraphs = if self.target.cell.is_some() {
+        self.entry_for(self.target)
+    }
+    pub(super) fn entry_for(&self, target: Target) -> io::Result<entry::Entry> {
+        let content = target_content(&self.doc, target)?;
+        let paragraphs = if target.cell.is_some() {
             content.children_named("w", "p").collect::<Vec<_>>()
         } else {
             vec![content]
@@ -791,7 +1006,7 @@ impl Word {
         let mut styles = Vec::new();
         let mut offset = 0;
         for p in paragraphs {
-            for run in p.descendants("w", "r") {
+            for run in docx::Document::visible_runs(p) {
                 let end = offset + paragraph_text(run).len();
                 if end > offset {
                     styles.push((
@@ -806,7 +1021,7 @@ impl Word {
         let typing = self
             .typing
             .as_ref()
-            .filter(|f| f.target == self.target)
+            .filter(|f| f.target == target)
             .map(|format| {
                 let mut style = styles
                     .iter()
@@ -820,6 +1035,17 @@ impl Word {
                         WordCmd::Italic => style.italic = *on,
                         WordCmd::Underline => style.underline = *on,
                         WordCmd::Strike => style.strike = *on,
+                        WordCmd::Swatch { highlight, color } => {
+                            let value =
+                                color
+                                    .preview_rgb()
+                                    .map(|[r, g, b]| Rgba { r, g, b, a: 255 });
+                            if *highlight {
+                                style.highlight = value;
+                            } else {
+                                style.color = value;
+                            }
+                        }
                         WordCmd::Color(c) => style.color = word::word_color(&c.word_ink()),
                         WordCmd::Highlight(c) => {
                             style.highlight = word::word_color(c.word_highlight())
@@ -831,8 +1057,12 @@ impl Word {
                 }
                 (format.byte, style)
             });
-        let source = self.value()?;
-        let mut entry = entry::Entry::new(source.clone(), self.zoom * (11. * 4. / 3.));
+        let source = if target.cell.is_some() {
+            cell_text(content)
+        } else {
+            paragraph_text(content)
+        };
+        let mut entry = entry::Entry::new(source.clone(), 11. * self.fit_scale * self.zoom);
         entry.word = Some(entry::WordText {
             source,
             styles,
@@ -851,7 +1081,7 @@ impl Word {
             .typing
             .clone()
             .filter(|f| f.target == t && f.byte == removed.start);
-        self.edit(|doc| {
+        self.edit_block(t.block, |doc| {
             Self::splice_target(doc, t, &old, removed.clone(), &text[added.clone()])?;
             if let Some(format) = &typing
                 && !added.is_empty()
@@ -875,6 +1105,29 @@ impl Word {
         let t = self.target;
         let at = t.block + 1;
         if let Some(key) = cmd.character_property() {
+            if let Some((a, b)) = self.flow {
+                let (start, end) = (a.min(b), a.max(b));
+                let enabled = !self.active(&cmd, selection.start);
+                self.edit_blocks(start.0, end.0 - start.0 + 1, |doc| {
+                    for i in start.0..=end.0 {
+                        let t = Target {
+                            block: i,
+                            cell: None,
+                        };
+                        let n = paragraph_text(target(doc, t)?).len();
+                        let r = (if i == start.0 { start.1 } else { 0 })..(if i == end.0 {
+                            end.1
+                        } else {
+                            n
+                        });
+                        if !r.is_empty() {
+                            style_target(doc, t, r, &cmd, enabled)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                return Ok(true);
+            }
             let toggle = matches!(
                 cmd,
                 WordCmd::Bold | WordCmd::Italic | WordCmd::Underline | WordCmd::Strike
@@ -897,11 +1150,17 @@ impl Word {
                 }
                 return Ok(false);
             }
-            self.edit(|doc| style_target(doc, t, selection, &cmd, enabled))?;
+            self.edit_block(t.block, |doc| {
+                style_target(doc, t, selection, &cmd, enabled)
+            })?;
             self.typing = None;
             return Ok(true);
         }
         match cmd {
+            WordCmd::Markup => {
+                self.markup = !self.markup;
+                return Ok(false);
+            }
             WordCmd::Review => {
                 self.review = !self.review;
                 return Ok(false);
@@ -939,14 +1198,14 @@ impl Word {
                     text.replace_range(selection, "\n");
                     return self.write(&text);
                 }
-                self.edit(|doc| {
+                self.edit_blocks(t.block, 1, |doc| {
                     if Self::tracking(doc) {
                         return Self::splice_target(doc, t, &value, selection, "\n");
                     }
                     let p = target_mut(doc, t)?;
                     let mut after = p.clone();
                     // Retain paragraph/run properties. Nontext objects are moved exactly once.
-                    divide_paragraph(p, &mut after, selection);
+                    docx::Document::divide_paragraph(p, &mut after, selection)?;
                     doc.insert_block_at(at, after)
                 })?;
                 self.target = Target {
@@ -1106,6 +1365,7 @@ impl Word {
                             .on_right_press(Message::Context(ContextTarget::Word(t))),
                     )
                     .style(move |_| ui.panel(T::Paper, Some(T::FileWord), 0., false))
+                    .clip(true)
                     .width(w)
                     .height((b.height * scale).max(14.))
                     .into()
@@ -1116,6 +1376,48 @@ impl Word {
                         .into()
                 };
                 layers = layers.push(widget::pin(element).position(Point::new(x, y)));
+                if t.cell.is_none()
+                    && let Some((a, b)) = self.flow
+                {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    if (lo.0..=hi.0).contains(&t.block)
+                        && let Ok(mut mark) = self.entry_for(t)
+                    {
+                        mark.bounds = Rectangle::new(
+                            Point::ORIGIN,
+                            iced::Size::new(w, (hit.rect.height * scale).max(14.)),
+                        );
+                        mark.font = 11. * scale;
+                        let value = mark.editor.committed();
+                        let from = if t.block == lo.0 { lo.1 } else { 0 };
+                        let to = if t.block == hi.0 { hi.1 } else { value.len() };
+                        if let (Some(from), Some(to)) = (value.get(..from), value.get(..to)) {
+                            mark.editor
+                                .select_acp(from.encode_utf16().count()..to.encode_utf16().count());
+                            let inset = mark.inset();
+                            let rects = mark
+                                .scene()
+                                .selection
+                                .into_iter()
+                                .map(|r| Rectangle {
+                                    x: r.x + inset.0,
+                                    y: r.y + inset.1,
+                                    width: r.width,
+                                    height: r.height,
+                                })
+                                .collect();
+                            let tint = ui.color(T::Focus).scale_alpha(0.27);
+                            layers = layers.push(
+                                widget::pin(
+                                    widget::canvas(SelectionMarks(rects, tint))
+                                        .width(w)
+                                        .height(mark.bounds.height),
+                                )
+                                .position(Point::new(x, y)),
+                            );
+                        }
+                    }
+                }
             }
             let ruler = widget::canvas(Ruler {
                 ui,
@@ -1153,7 +1455,8 @@ impl Word {
         }
         body = body.push(surface);
         if self.review {
-            body = body.push(self.review_drawer(ui));
+            body =
+                body.push(self.review_drawer(ui, p.entry.as_ref().map(|e| e.editor.selection())));
         }
         body.into()
     }
@@ -1344,6 +1647,26 @@ fn ensure_list(doc: &mut docx::Document, numbered: bool) -> io::Result<String> {
             .with(val("abstractNumId", &abstract_id.to_string())),
     );
     Ok(id.to_string())
+}
+struct SelectionMarks(Vec<Rectangle>, iced::Color);
+impl widget::canvas::Program<Message> for SelectionMarks {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        b: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<widget::canvas::Geometry> {
+        let mut frame = widget::canvas::Frame::new(renderer, b.size());
+        for r in &self.0 {
+            if let Some(rect) = r.intersection(&Rectangle::with_size(b.size())) {
+                frame.fill_rectangle(rect.position(), rect.size(), self.1);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
 }
 struct TextHit(Target);
 impl widget::canvas::Program<Message> for TextHit {

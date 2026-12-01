@@ -370,7 +370,9 @@ impl Shell {
                     base
                 }
             }
-            Body::Office(preview) => preview.view(&self.ui).map(move |m| Msg::Office(id, m)),
+            Body::Office(preview) => {
+                self.with_gate_probe(preview.view(&self.ui).map(move |m| Msg::Office(id, m)))
+            }
         };
         let Some(menu) = self.editor_menu else {
             return body;

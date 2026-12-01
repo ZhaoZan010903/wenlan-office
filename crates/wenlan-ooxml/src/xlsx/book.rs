@@ -1,4 +1,6 @@
 use super::*;
+#[path = "dynamic.rs"]
+pub(super) mod dynamic;
 const BOOK: &str = "xl/workbook.xml";
 const STYLES: &str = "xl/styles.xml";
 fn relationship<R: Read + Seek>(pkg: &Package<R>, source: &str, kind: &str) -> Option<String> {
@@ -75,8 +77,27 @@ pub(super) fn read<R: Read + Seek>(
     let book = relationship(pkg, "", "officeDocument")
         .ok_or_else(|| bad("package has no workbook relationship"))?;
     let root = doc(pkg.xml_part(&book)?, "workbook")?;
+    let date1904 = root
+        .child("workbookPr")
+        .is_some_and(|n| yes(n.a("date1904")));
+    let iteration = match root.child("calcPr").filter(|pr| yes(pr.a("iterate"))) {
+        Some(pr) => {
+            let passes = val(pr.a("iterateCount").unwrap_or("100"))?;
+            let delta = val::<f64>(pr.a("iterateDelta").unwrap_or("0.001"))?;
+            if !(1..=100_000).contains(&passes) || !delta.is_finite() || delta <= 0. {
+                return Err(bad("iteration limits outside calculation budget"));
+            }
+            Some((passes, delta))
+        }
+        None => None,
+    };
+    let mut defined_names = Vec::new();
+    let mut palette = styles::Palette::default();
+    if let Some(part) = relationship(pkg, &book, "theme") {
+        palette.load(pkg.xml_part(&part)?)?;
+    }
     let (style_set, differential_styles) = if let Some(p) = relationship(pkg, &book, "styles") {
-        styles::read(pkg.xml_part(&p)?)?
+        styles::read(pkg.xml_part(&p)?, &mut palette)?
     } else {
         (vec![Xf::default()], vec![])
     };
@@ -153,6 +174,7 @@ pub(super) fn read<R: Read + Seek>(
             &mut s,
             &mut strings,
             style_set.len(),
+            &palette,
         )?);
         if let Some(p) = relationship(pkg, &part, "comments") {
             comments::read(pkg.xml_part(&p)?, &mut s)?
@@ -163,7 +185,23 @@ pub(super) fn read<R: Read + Seek>(
         return Err(bad("workbook has no worksheets"));
     }
     if let Some(d) = root.child("definedNames") {
-        names(d, &mut ss)?
+        names(d, &mut ss)?;
+        for item in d.all("definedName") {
+            let name = item.req("name")?;
+            if !name.starts_with("_xlnm.") {
+                let scope = item
+                    .a("localSheetId")
+                    .map(|v| {
+                        val::<usize>(v).and_then(|i| {
+                            ss.get(i)
+                                .map(|s| s.id)
+                                .ok_or_else(|| bad("invalid named range scope"))
+                        })
+                    })
+                    .transpose()?;
+                defined_names.push((scope, name.to_string(), item.text.clone()));
+            }
+        }
     }
     let active = val(root
         .child("bookViews")
@@ -174,6 +212,9 @@ pub(super) fn read<R: Read + Seek>(
         return Err(bad("active tab out of bounds"));
     }
     let mut result = Spreadsheet {
+        date1904,
+        iteration,
+        defined_names,
         sheets: ss,
         active,
         styles: style_set,
@@ -262,6 +303,14 @@ pub(super) fn write(b: &Spreadsheet, out: impl Write) -> io::Result<()> {
         return Err(bad("invalid active worksheet"));
     }
     let mut p = Parts::default();
+    if b.sheets.iter().any(|s| {
+        s.cells
+            .values()
+            .filter_map(|c| c.formula.as_deref())
+            .any(|f| dynamic::formula(f).is_some())
+    }) {
+        dynamic::add_metadata(&mut p)?;
+    }
     p.rel("", "rIdMain", &format!("{REL}/officeDocument"), BOOK)?;
     p.content_type(
         BOOK,
@@ -277,8 +326,13 @@ pub(super) fn write(b: &Spreadsheet, out: impl Write) -> io::Result<()> {
     let mut names = BTreeSet::new();
     let mut paths = BTreeSet::new();
     let markup = b.objects.write(&mut p, BOOK, &b.sheets)?;
+    let properties = if b.date1904 {
+        r#"<workbookPr date1904="1"/>"#
+    } else {
+        ""
+    };
     let mut x = format!(
-        "{HEADER}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wl=\"{WL}\" mc:Ignorable=\"wl\"><bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
+        "{HEADER}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wl=\"{WL}\" mc:Ignorable=\"wl\">{properties}<bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
         b.active
     );
     let mut reserved: BTreeSet<u32> = b.sheets.iter().filter_map(|s| s.source_number).collect();
@@ -351,11 +405,49 @@ pub(super) fn write(b: &Spreadsheet, out: impl Write) -> io::Result<()> {
         })?
     }
     x += "</sheets>";
-    let d = defined(&b.sheets)? + &markup.defined_names;
+    let mut d = defined(&b.sheets)? + &markup.defined_names;
+    let mut seen = BTreeSet::new();
+    for (scope, name, text) in &b.defined_names {
+        if name.is_empty() || !seen.insert((*scope, name.to_lowercase())) {
+            return Err(bad("empty or duplicate defined name"));
+        }
+        // Slicer cache aliases are emitted alongside the native slicer parts.
+        let escaped = esc(name);
+        if scope.is_none()
+            && text == "#N/A"
+            && markup
+                .defined_names
+                .contains(&format!(r#"name="{escaped}""#))
+        {
+            continue;
+        }
+        let local = match scope {
+            Some(id) => {
+                let Some(i) = b.sheets.iter().position(|s| s.id == *id) else {
+                    continue;
+                };
+                format!(r#" localSheetId="{i}""#)
+            }
+            None => String::new(),
+        };
+        d += &format!(
+            r#"<definedName name="{escaped}"{local}>{}</definedName>"#,
+            esc(text)
+        );
+    }
     if !d.is_empty() {
         x += &format!("<definedNames>{d}</definedNames>")
     }
-    x += "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>";
+    if let Some((count, delta)) = b.iteration {
+        if !(1..=100_000).contains(&count) || !delta.is_finite() || delta <= 0. {
+            return Err(bad("invalid iteration settings"));
+        }
+        x += &format!(
+            r#"<calcPr calcId="191029" fullCalcOnLoad="1" iterate="1" iterateCount="{count}" iterateDelta="{delta}"/>"#
+        );
+    } else {
+        x += r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#;
+    }
     x += &markup.workbook;
     x += "</workbook>";
     p.put(BOOK, x.into_bytes())?;

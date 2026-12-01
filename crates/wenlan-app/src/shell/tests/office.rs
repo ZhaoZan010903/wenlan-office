@@ -3,6 +3,66 @@ use wenlan_app::office::{Message as O, SlideEvent};
 use wenlan_ooxml::{docx::Document, opc::Package, pptx::Presentation, xlsx::Spreadsheet};
 
 #[test]
+fn review_overflow_alt_applies_one_revision_and_returns_directed_selection() -> Result<()> {
+    use iced::keyboard::{Key, key::Named};
+    use wenlan_app::office::{RibbonMenu, WordEvent};
+    use wenlan_ooxml::docx::{Position, Reviewer, RunSpec};
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("审阅.docx");
+    let mut doc = Document::new();
+    doc.replace_paragraph_runs(0, &[RunSpec::plain("保留选区与中文结尾")], None)?;
+    doc.set_tracking(true)?;
+    let at = |character| Position {
+        paragraph: 0,
+        character,
+    };
+    doc.track_replace(
+        at(6),
+        at(8),
+        "交付",
+        Reviewer {
+            author: "审阅人",
+            date: "2026-11-30T00:00:00Z",
+        },
+    )?;
+    doc.write_new(fs::File::create(&path)?)?;
+    let mut s = start(&tmp.path().join("profile"));
+    let id = open_text(&mut s, &path)?;
+    send(&mut s, Msg::Act(Act::EditorTab(4)))?;
+    send(
+        &mut s,
+        Msg::Office(id, O::Word(WordEvent::Choose(Default::default()))),
+    )?;
+    let active = s.index(id).context("文稿")?;
+    let Body::Office(p) = &mut s.tabs[active].body else {
+        anyhow::bail!("缺少文稿")
+    };
+    p.ime(platform::ImeEvent::Selection {
+        range: 0..4,
+        active_at_start: true,
+    });
+    let alt = Key::Named(Named::Alt);
+    s.width = 960.;
+    assert!(s.review_access_key(&alt).is_none());
+    s.width = 959.;
+    let open = s.review_access_key(&alt).context("Alt 打开溢出菜单")?;
+    send(&mut s, open)?;
+    assert!(matches!(&s.tab().body,Body::Office(p) if p.ribbon.menu==Some(RibbonMenu::ReviewMore)));
+    let accept = s
+        .review_access_key(&Key::Named(Named::Enter))
+        .context("Enter 执行")?;
+    send(&mut s, accept)?;
+    let Body::Office(p) = &s.tab().body else {
+        anyhow::bail!("缺少文稿")
+    };
+    assert!(p.ribbon.menu.is_none() && p.has_entry() && s.text_focus);
+    assert_eq!(p.copy_text()?, "保留选区");
+    assert!(p.snapshot(1.25).context("选择")?.active_at_start);
+    let mut pkg = Package::open(std::io::Cursor::new(p.bytes()?), Default::default())?;
+    assert_eq!(Document::read(&mut pkg)?.list_revisions().len(), 1);
+    Ok(())
+}
+#[test]
 fn theme_switch_persists_migrates_preferences_and_rebuilds_both_frame_paths() -> Result<()> {
     use desktop::{AppTheme, Preference, Preferences};
     let temp = TempDir::new()?;

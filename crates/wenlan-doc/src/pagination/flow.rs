@@ -155,7 +155,7 @@ fn expand(
         let from = x.text.len();
         let (length, object) = match span {
             Span::Text(s) | Span::Inserted(s) | Span::Deleted(s) => (s.len(), false),
-            Span::Styled { text, .. } => (text.len(), false),
+            Span::Styled { text, .. } | Span::Revised { text, .. } => (text.len(), false),
             Span::Field(_) | Span::Note(_) => ('\u{fffc}'.len_utf8(), true),
         };
         match span {
@@ -164,6 +164,19 @@ fn expand(
                 x.text.push_str(text);
                 if !text.is_empty() {
                     x.styled.push((from..x.text.len(), style.clone()));
+                }
+            }
+            Span::Revised {
+                text,
+                style,
+                deleted,
+            } => {
+                if !*deleted || doc.view == View::Markup {
+                    x.text.push_str(text);
+                    x.styled.push((from..x.text.len(), style.clone()));
+                    if doc.view == View::Markup {
+                        x.marks.push((from..x.text.len(), *deleted));
+                    }
                 }
             }
             Span::Deleted(s) | Span::Inserted(s) => {
@@ -198,6 +211,7 @@ fn leading(p: &Paragraph, h: i64) -> i64 {
     let h = match p.leading {
         Leading::Auto => h,
         Leading::Exact(h) => h,
+        Leading::AtLeast(min) => h.max(min),
         Leading::Multiple(m) => h * i64::from(m) / 1000,
     }
     .max(1);
@@ -515,7 +529,7 @@ impl Frame<'_, '_> {
             left_indent.min((width - pt(12)).max(0))
         };
         let eff_left = left + line_indent;
-        let w = (width - line_indent).max(1);
+        let w = (width - line_indent - p.indent_right).max(1);
         if self.c.shape_width != w {
             self.c.shape_base = self.c.byte;
             self.c.shape_width = w
@@ -618,6 +632,41 @@ impl Frame<'_, '_> {
                 Role::LineNumber,
                 16,
             )?;
+        }
+        let band = BoxEmu {
+            x: eff_left,
+            y: self.y,
+            width: w,
+            height,
+        };
+        if let Some(bg) = p.shading {
+            rect(&mut self.page, band, Some(bg), None);
+        }
+        for (side, edge) in p.edges.iter().enumerate() {
+            if let Some((paint, weight)) = *edge {
+                let strip = match side {
+                    0 if start == 0 => BoxEmu {
+                        height: weight,
+                        ..band
+                    },
+                    1 => BoxEmu {
+                        x: eff_left + w - weight,
+                        width: weight,
+                        ..band
+                    },
+                    2 if next_byte == x.text.len() => BoxEmu {
+                        y: self.y + height - weight,
+                        height: weight,
+                        ..band
+                    },
+                    3 => BoxEmu {
+                        width: weight,
+                        ..band
+                    },
+                    _ => continue,
+                };
+                rect(&mut self.page, strip, Some(paint), None);
+            }
         }
         let draw_x = match p.alignment {
             ParagraphAlignment::Left | ParagraphAlignment::Justify => eff_left,
@@ -947,45 +996,56 @@ impl Frame<'_, '_> {
                 .border
                 .unwrap_or((Paint::Theme(ColorToken::StrongBorder), twip(8)));
             // Draw individual edges so vertically merged cells omit internal horizontal seams.
-            let draw_edge = |page: &mut LaidPage, ax: i64, ay: i64, bx: i64, by: i64| {
-                use wenlan_model::drawing::{
-                    DrawCommand, DrawItem, FillRule, PaintedPath, Path, PathElement, Point, Stroke,
-                };
-                page.display.items.push(DrawItem {
-                    anchor: None,
-                    command: DrawCommand::Path(PaintedPath {
-                        path: Path {
-                            rule: FillRule::NonZero,
-                            elements: vec![
-                                PathElement::Move(Point {
-                                    x: points(ax),
-                                    y: points(ay),
-                                }),
-                                PathElement::Line(Point {
-                                    x: points(bx),
-                                    y: points(by),
-                                }),
-                            ],
-                        },
-                        fill: None,
-                        stroke: Some(Stroke {
-                            paint: b_paint,
-                            width: points(b_width),
+            let draw_edge =
+                |side: usize, page: &mut LaidPage, ax: i64, ay: i64, bx: i64, by: i64| {
+                    use wenlan_model::drawing::{
+                        DrawCommand, DrawItem, FillRule, PaintedPath, Path, PathElement, Point,
+                        Stroke,
+                    };
+                    let (b_paint, b_width) = cell.edges[side].unwrap_or((b_paint, b_width));
+                    page.display.items.push(DrawItem {
+                        anchor: None,
+                        command: DrawCommand::Path(PaintedPath {
+                            path: Path {
+                                rule: FillRule::NonZero,
+                                elements: vec![
+                                    PathElement::Move(Point {
+                                        x: points(ax),
+                                        y: points(ay),
+                                    }),
+                                    PathElement::Line(Point {
+                                        x: points(bx),
+                                        y: points(by),
+                                    }),
+                                ],
+                            },
+                            fill: None,
+                            stroke: Some(Stroke {
+                                paint: b_paint,
+                                width: points(b_width),
+                            }),
                         }),
-                    }),
-                });
-            };
+                    });
+                };
             if !cell.covered {
-                draw_edge(&mut self.page, x, y0, x + w, y0);
+                draw_edge(0, &mut self.page, x, y0, x + w, y0);
             }
             if !next_row_covered(lcol) {
-                draw_edge(&mut self.page, x, y1, x + w, y1);
+                draw_edge(2, &mut self.page, x, y1, x + w, y1);
             }
-            draw_edge(&mut self.page, x, y0, x, y1);
-            draw_edge(&mut self.page, x + w, y0, x + w, y1);
+            draw_edge(3, &mut self.page, x, y0, x, y1);
+            draw_edge(1, &mut self.page, x + w, y0, x + w, y1);
 
             if !cell.covered {
-                let mut cy = y0 + twip(15);
+                let room =
+                    (row_h - all[idx].iter().map(|l| l.height).sum::<i64>() - twip(30)).max(0);
+                let mut cy = y0
+                    + twip(15)
+                    + match cell.vertical {
+                        CellVertical::Top => 0,
+                        CellVertical::Center => room / 2,
+                        CellVertical::Bottom => room,
+                    };
                 for l in all[idx].iter() {
                     let inner_w = (w - pt(6)).max(1);
                     let tx = match cell.alignment {

@@ -8,7 +8,9 @@ use iced::{
     },
 };
 use std::{collections::VecDeque, time::Instant};
-use wenlan_ooxml::pptx::{Geometry, ObjectId, Presentation, Shape};
+use wenlan_ooxml::pptx::{
+    Geometry, ObjectId, ObjectKind, Presentation, Shape, ShapePreset, SlidePaint,
+};
 #[path = "deck_edit.rs"]
 mod deck_edit;
 pub use deck_edit::{Animation, SLIDE_BACKGROUNDS, ShowEvent};
@@ -21,6 +23,12 @@ pub enum SlideCmd {
     Delete,
     TextBox,
     Shape,
+    InsertPreset(&'static ShapePreset),
+    ShapeFill(SlidePaint),
+    ShapeStroke(SlidePaint),
+    SlideBackground(SlidePaint),
+    ChangeShapePreset(&'static str),
+    ToggleGuides,
     Table,
     Palette(&'static wenlan_ooxml::pptx::ThemePalette),
     RemoveShape,
@@ -52,6 +60,7 @@ struct Meta {
     tables: Vec<wenlan_ooxml::pptx::SlideTable>,
     notes: String,
     after_ms: Option<u32>,
+    palette_slots: [[u8; 3]; 10],
 }
 #[derive(Clone)]
 struct DeckState {
@@ -81,6 +90,9 @@ impl DeckState {
                     .ok()
                     .flatten()
                     .and_then(|t| t.after_ms),
+                palette_slots: p
+                    .theme_palette_slots(info.id)
+                    .unwrap_or_else(|_| crate::ui::color_picker::ThemeColorPalette::default().base),
             });
         }
         if pages.is_empty() {
@@ -100,6 +112,7 @@ pub struct Slides {
     pub editing_notes: bool,
     editing_cell: Option<(usize, usize)>,
     pub show: bool,
+    pub show_guides: bool,
     playback: deck_edit::Playback,
 }
 impl Slides {
@@ -114,11 +127,20 @@ impl Slides {
             editing_notes: false,
             editing_cell: None,
             show: false,
+            show_guides: false,
             playback: Default::default(),
         })
     }
     fn meta(&self) -> &Meta {
         &self.data.pages[self.page]
+    }
+    /// Active slide master's 10 base theme colors in WPS/OOXML `[lt1, dk1, lt2, dk2, accent1..6]` order.
+    pub fn theme_palette_slots(&self) -> [[u8; 3]; 10] {
+        self.meta().palette_slots
+    }
+    /// Ready-to-render 70-color WPS theme palette for `crate::ui::color_picker::view`.
+    pub fn theme_palette(&self) -> crate::ui::color_picker::ThemeColorPalette {
+        crate::ui::color_picker::ThemeColorPalette::from_slots(self.meta().palette_slots)
     }
     pub fn bytes(&self) -> Arc<[u8]> {
         self.data.bytes.clone()
@@ -269,6 +291,7 @@ impl Slides {
                 self.page = self.page.saturating_add_signed(n as isize).min(count - 1)
             }
             SlideEvent::Cmd(SlideCmd::Notes) => self.notes = !self.notes,
+            SlideEvent::Cmd(SlideCmd::ToggleGuides) => self.show_guides = !self.show_guides,
             other => {
                 self.mutate(|p, i| {
                     let s = p.slides()[i].clone();
@@ -367,6 +390,47 @@ impl Slides {
                         }
                         SlideEvent::Cmd(SlideCmd::Theme(color)) => {
                             p.set_background(&s.part, color)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::SlideBackground(paint)) => {
+                            p.set_slide_background_paint(&s.part, paint)?
+                        }
+                        SlideEvent::Cmd(SlideCmd::ShapeFill(paint)) => {
+                            let id = selected.ok_or_else(|| invalid("请选择需要设置填充的形状"))?;
+                            p.set_shape_paint(&s.part, id, Some(paint), None)?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::ShapeStroke(paint)) => {
+                            let id = selected.ok_or_else(|| invalid("请选择需要设置轮廓的形状"))?;
+                            p.set_shape_paint(&s.part, id, None, Some(paint))?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::ChangeShapePreset(prst)) => {
+                            let id = selected.ok_or_else(|| invalid("请选择需要更改类型的形状"))?;
+                            p.set_shape_preset(&s.part, id, prst)?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::InsertPreset(preset)) => {
+                            let id = p.next_object_id(&s.part)?;
+                            let x = ((1.0 - preset.default_w) * 0.5).clamp(0.06, 0.72);
+                            let y = ((1.0 - preset.default_h) * 0.5).clamp(0.08, 0.72);
+                            let mut obj = Shape::text_box(
+                                id,
+                                preset.label,
+                                "",
+                                Geometry::fractions(
+                                    p.page_size(),
+                                    x,
+                                    y,
+                                    preset.default_w,
+                                    preset.default_h,
+                                )?,
+                            );
+                            obj.kind = ObjectKind::Shape(preset.prst.into());
+                            p.add_shape(&s.part, &obj)?;
+                            p.set_shape_paint(
+                                &s.part,
+                                id,
+                                Some(SlidePaint::from_theme_slot(4, 600)),
+                                Some(SlidePaint::from_theme_slot(4, 0)),
+                            )?;
+                            object = Some(id);
                         }
                         SlideEvent::Cmd(SlideCmd::RemoveShape) => {
                             let id = selected.ok_or_else(|| invalid("请选择对象"))?;
@@ -618,6 +682,62 @@ mod tests {
         assert!(!d.show);
         Ok(())
     }
+
+    #[test]
+    fn wps_shape_presets_semantic_paints_and_guides_work_with_undo() -> io::Result<()> {
+        let mut bytes = vec![];
+        wenlan_ooxml::pptx::DeckBuilder::default().write(&mut bytes)?;
+        let mut d = Slides::read(bytes.into())?;
+
+        // Guides toggle is transient and does not mutate OOXML package
+        assert!(!d.show_guides);
+        assert!(!d.event(SlideEvent::Cmd(SlideCmd::ToggleGuides))?);
+        assert!(d.show_guides);
+
+        // Theme palette feeds 70-color picker directly
+        let before_slots = d.theme_palette_slots();
+        assert_eq!(d.theme_palette().base, before_slots);
+
+        // Insert WPS preset shape, morph geometry, apply semantic theme+tint fill/stroke & bg
+        let chevron = wenlan_ooxml::pptx::WPS_SHAPE_PRESETS
+            .iter()
+            .find(|p| p.prst == "chevron")
+            .expect("chevron preset registered");
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::InsertPreset(chevron)))?);
+        let obj = d.selected.expect("inserted preset selected");
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::ShapeFill(
+            SlidePaint::from_theme_slot(5, 400)
+        )))?);
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::ShapeStroke(
+            SlidePaint::from_theme_slot(5, -250)
+        )))?);
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::ChangeShapePreset("star5")))?);
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::SlideBackground(
+            SlidePaint::from_theme_slot(2, -100)
+        )))?);
+
+        // Switch deck palette and confirm palette slots update immediately
+        let emerald = &wenlan_ooxml::pptx::ThemePalette::presets()[1];
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::Palette(emerald)))?);
+        assert_ne!(d.theme_palette_slots(), before_slots);
+
+        // Verify persisted OOXML opens cleanly and visual pipeline resolves morphed star5 shape
+        let mut pres = Presentation::open(Cursor::new(d.bytes()), Default::default())?;
+        let slide_id = pres.slides()[0].id;
+        let visual = pres.resolved_visual_slide(slide_id)?;
+        assert!(visual.graphics.iter().any(|g| {
+            g.id == obj
+                && matches!(
+                    &g.kind,
+                    wenlan_ooxml::pptx::SlideGraphicKind::Shape { preset, .. } if preset == "star5"
+                )
+        }));
+
+        // Undo reverts theme switch cleanly
+        assert!(d.undo(false));
+        assert_eq!(d.theme_palette_slots(), before_slots);
+        Ok(())
+    }
 }
 fn handles(b: Rectangle) -> [Point; 8] {
     let (x, y, w, h) = (b.x, b.y, b.width, b.height);
@@ -776,6 +896,23 @@ impl Program<Message> for Stage<'_> {
     ) -> Vec<CanvasGeometry> {
         let mut f = Frame::new(r, b.size());
         let deck = self.slides;
+        if deck.show_guides {
+            let mut guide_color = self.ui.color(T::FilePpt);
+            guide_color.a = 0.28;
+            let guide = Stroke::default().with_color(guide_color).with_width(1.0);
+            for frac in [1.0 / 3.0, 0.5, 2.0 / 3.0] {
+                let gx = b.width * frac;
+                let gy = b.height * frac;
+                f.stroke(
+                    &CanvasPath::line(Point::new(gx, 0.0), Point::new(gx, b.height)),
+                    guide,
+                );
+                f.stroke(
+                    &CanvasPath::line(Point::new(0.0, gy), Point::new(b.width, gy)),
+                    guide,
+                );
+            }
+        }
         let g = state
             .drag
             .map(|(_, g, h, a, z)| moved(g, h, a, z, b.size(), deck.data.size))

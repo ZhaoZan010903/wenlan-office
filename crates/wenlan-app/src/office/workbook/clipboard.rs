@@ -88,7 +88,19 @@ impl Book {
             .map(|r| {
                 (a.left..=a.right)
                     .map(|c| {
-                        let cell = self.sheet().cells.get(&(r, c));
+                        let sheet = self.sheet();
+                        if self.data.calc.spill_owner(sheet.id, r, c).is_some() {
+                            return quote(
+                                wenlan_calc::GridRead::cell(
+                                    self.data.calc.as_ref(),
+                                    sheet.id,
+                                    r,
+                                    c,
+                                )
+                                .to_string(),
+                            );
+                        }
+                        let cell = sheet.cells.get(&(r, c));
                         quote(if values {
                             cell.map(|v| v.value.to_string()).unwrap_or_default()
                         } else {
@@ -116,13 +128,12 @@ impl Book {
         if keys.is_empty() {
             return Ok(false);
         }
-        let restricted = self.restricted;
-        self.change(true, |d, i| {
-            for p in keys {
-                Self::set_cell(d, i, p, "", restricted)?;
-            }
-            Ok(())
-        })
+        let mut changes = vec![];
+        for pos in keys {
+            let (c, k) = Self::prepare_cell(self.sheet(), pos, "", self.restricted)?;
+            changes.push((pos, c, k));
+        }
+        self.record_cells(changes)
     }
 
     pub fn paste(&mut self, text: &str) -> io::Result<bool> {
@@ -143,26 +154,21 @@ impl Book {
             return Err(invalid("粘贴范围超出工作表边界"));
         }
         let restricted = self.restricted;
-        self.change(true, |d, i| {
-            for (r, row) in rows.iter().enumerate() {
-                for (c, text) in row.iter().enumerate() {
-                    let literal;
-                    let text = if values && text.starts_with(['=', '\'']) {
-                        literal = format!("'{text}");
-                        &literal
-                    } else {
-                        text
-                    };
-                    Self::set_cell(
-                        d,
-                        i,
-                        (area.top + r as u32, area.left + c as u32),
-                        text,
-                        restricted,
-                    )?;
-                }
+        let mut changes = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, text) in row.iter().enumerate() {
+                let literal;
+                let text = if values && text.starts_with(['=', '\'']) {
+                    literal = format!("'{text}");
+                    &literal
+                } else {
+                    text
+                };
+                let pos = (area.top + r as u32, area.left + c as u32);
+                let (cell, k) = Self::prepare_cell(self.sheet(), pos, text, restricted)?;
+                changes.push((pos, cell, k));
             }
-            Ok(())
-        })
+        }
+        self.record_cells(changes)
     }
 }

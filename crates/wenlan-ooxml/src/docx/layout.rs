@@ -366,6 +366,55 @@ impl Document {
         }
         Ok(fields)
     }
+    pub fn added_binary(&self, path: &str) -> Option<&[u8]> {
+        self.additions
+            .iter()
+            .find(|p| !p.external && p.name == path)?
+            .binary
+            .as_deref()
+    }
+    pub fn load_theme_fonts<R: Read + Seek>(&mut self, pkg: &mut Package<R>) -> io::Result<()> {
+        if let Some(name) = self
+            .known_relationships
+            .iter()
+            .find(|r| !r.external && r.kind.ends_with("/theme"))
+            .map(|r| r.target.clone())
+            && !self.parts.contains_key(&name)
+        {
+            let (root, source) = read_xml(pkg, &name, &mut 1_000_000)?;
+            self.parts.insert(name.clone(), root);
+            self.sources.insert(name, source);
+        }
+        Ok(())
+    }
+    fn font_alias(&self, name: &str) -> Option<String> {
+        let (group, face) = match name {
+            "+mj-ea" => ("majorFont", "ea"),
+            "+mn-ea" => ("minorFont", "ea"),
+            "+mj-lt" => ("majorFont", "latin"),
+            "+mn-lt" => ("minorFont", "latin"),
+            _ => return None,
+        };
+        let theme = self.parts.values().find(|p| p.is("a", "theme"));
+        let family = theme.and_then(|t| t.descendants("a", group).first().copied());
+        let key = family
+            .and_then(|f| f.child("a", face))
+            .and_then(|n| n.attr("typeface"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if face != "ea" {
+                    return None;
+                }
+                family?
+                    .children_named("a", "font")
+                    .find(|n| n.attr("script") == Some("Hans"))
+                    .and_then(|n| n.attr("typeface"))
+            });
+        Some(
+            key.unwrap_or(if face == "ea" { "SimSun" } else { "Cambria" })
+                .into(),
+        )
+    }
     /// Resolve style defaults, basedOn chains, character styles and direct formatting.
     pub fn resolved_style(&self, p: &Element, r: &Element) -> io::Result<ResolvedStyle> {
         let styles = self.parts.values().find(|e| e.is("w", "styles"));
@@ -428,6 +477,11 @@ impl Document {
         for n in pp.into_iter().chain(rp) {
             out.merge(n, false)?
         }
+        for slot in [&mut out.ascii, &mut out.east_asia, &mut out.high_ansi] {
+            if let Some(font) = slot.as_deref().and_then(|name| self.font_alias(name)) {
+                *slot = Some(font);
+            }
+        }
         Ok(out)
     }
 }
@@ -445,19 +499,91 @@ pub struct ResolvedStyle {
     pub color: Option<String>,
     pub highlight: Option<String>,
     pub indent_left: Option<Twips>,
+    pub indent_right: Option<Twips>,
+    pub line: Option<i64>,
+    pub line_rule: Option<String>,
+    pub tabs: Vec<i64>,
+    pub tab_alignment: BTreeMap<i64, String>,
+    pub shading: Option<String>,
+    pub edges: [Option<(String, i64)>; 4],
     pub first_line_indent: Option<Twips>,
     pub list_num_id: Option<i64>,
     pub list_ilvl: Option<u8>,
 }
 impl ResolvedStyle {
     fn merge(&mut self, pr: &Element, style: bool) -> io::Result<()> {
+        if let Some(sp) = pr.child("w", "spacing") {
+            if let Some(v) = sp.attr("w:line") {
+                self.line = Some(v.parse().map_err(invalid)?);
+            }
+            if let Some(v) = sp.attr("w:lineRule") {
+                self.line_rule = Some(v.into());
+            }
+        }
+        if let Some(ind) = pr
+            .child("w", "ind")
+            .and_then(|n| n.attr("w:end").or_else(|| n.attr("w:right")))
+        {
+            self.indent_right = Some(Twips(ind.parse().map_err(invalid)?));
+        }
+        if let Some(tabs) = pr.child("w", "tabs") {
+            for t in tabs.children_named("w", "tab") {
+                if let Some(pos) = t.attr("w:pos").and_then(|n| n.parse().ok()) {
+                    self.tabs.retain(|x| *x != pos);
+                    self.tab_alignment.remove(&pos);
+                    if t.attr("w:val") != Some("clear") {
+                        self.tabs.push(pos);
+                        if let Some(kind @ ("right" | "end" | "center" | "decimal")) =
+                            t.attr("w:val")
+                        {
+                            self.tab_alignment.insert(pos, kind.to_owned());
+                        }
+                    }
+                }
+            }
+            self.tabs.sort_unstable();
+        }
+        if let Some(shd) = pr.child("w", "shd") {
+            self.shading = shd
+                .attr("w:fill")
+                .filter(|s| *s != "auto")
+                .map(str::to_string);
+        }
+        if let Some(border) = pr.child("w", "pBdr") {
+            for (i, k) in ["top", "right", "bottom", "left"].iter().enumerate() {
+                if let Some(n) = border.child("w", k) {
+                    self.edges[i] =
+                        (!matches!(n.attr("w:val"), None | Some("nil" | "none"))).then(|| {
+                            (
+                                n.attr("w:color").unwrap_or("auto").to_owned(),
+                                n.attr("w:sz").and_then(|v| v.parse().ok()).unwrap_or(4),
+                            )
+                        });
+                }
+            }
+        }
         if let Some(f) = pr.child("w", "rFonts") {
             for (slot, k) in [
                 (&mut self.east_asia, "w:eastAsia"),
                 (&mut self.ascii, "w:ascii"),
                 (&mut self.high_ansi, "w:hAnsi"),
             ] {
-                if let Some(v) = f.attr(k) {
+                if let Some(v) = f.attr(match k {
+                    "w:eastAsia" => "w:eastAsiaTheme",
+                    "w:ascii" => "w:asciiTheme",
+                    _ => "w:hAnsiTheme",
+                }) {
+                    *slot = Some(
+                        match v {
+                            "minorEastAsia" => "+mn-ea",
+                            "majorEastAsia" => "+mj-ea",
+                            "minorAscii" | "minorHAnsi" => "+mn-lt",
+                            "majorAscii" | "majorHAnsi" => "+mj-lt",
+                            x => x,
+                        }
+                        .into(),
+                    );
+                } else if let Some(v) = f.attr(k) {
                     *slot = Some(v.into())
                 }
             }
@@ -546,6 +672,8 @@ pub enum VerticalMerge {
 /// Resolved cell border presence / color.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CellBorders {
+    /// Top, right, bottom and left widths, in OOXML eighths of a point.
+    pub widths: [i64; 4],
     pub top: Option<String>,
     pub right: Option<String>,
     pub bottom: Option<String>,
@@ -560,6 +688,7 @@ pub struct ParsedCell {
     pub col_span: usize,
     pub row_span: usize,
     pub v_merge: VerticalMerge,
+    pub vertical: Option<String>,
     pub width: Option<Twips>,
     pub fill: Option<String>,
     pub borders: CellBorders,
@@ -792,6 +921,10 @@ impl Document {
                     col_span,
                     row_span: 1,
                     v_merge,
+                    vertical: tc_pr
+                        .and_then(|p| p.child("w", "vAlign"))
+                        .and_then(|v| v.attr("w:val"))
+                        .map(str::to_owned),
                     width,
                     fill,
                     borders,
@@ -852,7 +985,21 @@ fn parse_cell_borders(node: Option<&Element>) -> CellBorders {
                     .to_owned()
             })
     };
+    let size = |name, alias| {
+        b.child("w", name)
+            .or_else(|| b.child("w", alias))
+            .and_then(|el| el.attr("w:sz"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(4)
+            .clamp(1, 96)
+    };
     CellBorders {
+        widths: [
+            size("top", "top"),
+            size("right", "end"),
+            size("bottom", "bottom"),
+            size("left", "start"),
+        ],
         top: read_side("top"),
         right: read_side("right").or_else(|| read_side("end")),
         bottom: read_side("bottom"),

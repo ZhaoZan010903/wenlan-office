@@ -6,9 +6,9 @@
 
 | 文件 | 桌面端可用操作 |
 | --- | --- |
-| Word（DOCX） | 分页编辑文字、字符样式和表格，管理批注及跟踪修订，接受或拒绝修改，编辑页眉页脚，导出 PDF 并调用 Windows 打印。 |
-| Excel（XLSX / XLSM / CSV） | 编辑百万行稀疏网格、跨表公式和工作表结构，使用筛选、验证、条件格式、图表和透视表。函数目录达到 202 项目标，当前收录 **209 个不同函数名（含别名）**。XLSM 的原包写回受保护区约束，VBA 仅供查看。 |
-| PowerPoint（PPTX） | 在舞台编辑对象和文字、添加或编辑原生表格，切换五套演示配色，调整页序、备注、切换和动画，以 F5 / Shift+F5 放映。 |
+| Word（DOCX） | 分页编辑文字、字符样式和表格，跨段落选区复制/剪切/粘贴与 200 页增量分页复用，管理批注及跟踪修订，接受或拒绝修改，编辑页眉页脚，导出 PDF 并调用 Windows 打印。 |
+| Excel（XLSX / XLSM / CSV） | 百万行稀疏网格微秒级局部编辑（P95 0.149 ms）、二维行列区间依赖、动态数组溢出（`FILTER`/`UNIQUE`/`SORT`/`SORTBY`/`SEQUENCE`/`XLOOKUP`/`TEXTSPLIT`）、完整 OOXML 主题+tint 颜色/数字格式/1904 纪元与 209 个函数名（含别名），支持筛选、验证、条件格式、色阶、图表和透视表。XLSM 原包写回受保护区约束，VBA 仅供查看。 |
+| PowerPoint（PPTX） | 完整 DrawingML 图形渲染管线（颜色变换/`clrMapOvr`/线性渐变/`blipFill` 图片填充/递归 `grpSp` 组合/虚线箭头连接线/`custGeom` 贝塞尔路径/30+ 预设几何/内嵌柱条折面饼图），WPS 20 种形状库浮层、70 色语义主题填充/轮廓/背景、舞台参考线与原生表格编辑、五套主题配色、页序备注动画及 F5 放映。 |
 | PDF | 阅读、选取与检索文字，添加高亮、便签、下划线和删除线，旋转、重排、提取、合并页面，添加斜向水印或输出 AES-128 加密副本。签名文件按副本工作流处理。 |
 | Markdown | 切换所见即所得与源码视图，编辑代码围栏、数学公式和 Mermaid 支持子集，导出 Word / PDF。 |
 | TXT | 使用 Piece Table 编辑大文本、搜索替换、管理书签，保留支持的原始编码、BOM 和混合换行。 |
@@ -24,13 +24,13 @@ cargo build --release --locked --offline -p wenlan-app
 .\packaging\windows\build-portable.ps1 -Version 0.1.0 -SkipBuild
 ```
 
-压缩包及 SHA-256 清单位于 `target/dist/`。仓库另附按用户安装的 [Inno Setup 脚本](packaging/windows/wenlan-office.iss)。当前 Release 的性能、真窗截图索引和实测包摘要见 [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md)。
+压缩包及 SHA-256 清单位于 `target/dist/`。仓库另附按用户安装的 [Inno Setup 脚本](packaging/windows/wenlan-office.iss)。最新 Wave 5 阶段一 WPS 级工作区与双后端门禁验收见 [Wave 5 阶段一门禁报告](docs/architecture/STEP-10-WAVE5-GATE1.md)，Wave 4 性能与 LibreOffice 三端视觉对照见 [Step 8C · Wave 4 验收](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md)（历史 Wave 3 真窗截图见 [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md)）。
 
 ---
 
 ## 视觉体系与设计规范（v3.2）
 
-文澜桌面端提供明亮、墨夜、宣纸三套全局主题，127 枚 UI SVG 图标共用同一语义色映射。默认明亮主题采用 **StyleKit Corporate Clean** 语义色令牌（直接映射至 [`crates/wenlan-model/src/drawing.rs`](crates/wenlan-model/src/drawing.rs)）与 **「展卷清澜 · 宣纸墨韵」** 品牌及 10 枚国色折卷矢量图标体系：
+文澜桌面端提供明亮、墨夜、宣纸三套全局主题，143 枚 UI SVG 图标共用同一语义色映射。默认明亮主题采用 **StyleKit Corporate Clean** 语义色令牌（直接映射至 [`crates/wenlan-model/src/drawing.rs`](crates/wenlan-model/src/drawing.rs)）与 **「展卷清澜 · 宣纸墨韵」** 品牌及 10 枚国色折卷矢量图标体系：
 
 - **最新完整桌面设计规范（v3.2）**：[`docs/design/UI-DESIGN.md`](docs/design/UI-DESIGN.md)（含 Win11 原生圆角/阴影/八向缩放光标、高对比度层级令牌、WPS 级带图标多层级 Ribbon 排版与右键菜单规范）
 - **品牌主 Logo 与全家族 SVG 矢量源文件**：[`docs/design/icons/`](docs/design/icons/)
@@ -73,7 +73,7 @@ wenlan-office/
 │   └── wenlan-app/             # iced 0.14 + wgpu 27 + vello_hybrid/vello_cpu 桌面壳、Windows TSF 微软拼音与打印
 └── docs/
     ├── architecture/           # 架构冻结方案、数据协议、基线矩阵与各阶段独立验收报告
-    └── design/                 # v3.2 桌面设计规范、11 枚品牌 / 文件原稿、127 枚 UI 图标与概念图
+    └── design/                 # v3.2 桌面设计规范、11 枚品牌 / 文件原稿、143 枚 UI 图标与概念图
 ```
 
 ### 核心原生技术栈
@@ -103,7 +103,9 @@ wenlan-office/
 | **Step 6** | `wenlan-app` 桌面首发（主壳、文件中心、宣纸墨韵 Logo + SVG 图标、Markdown / TXT / PDF 编辑器与 TSF 真窗验收） | 已完成并推送 | [STEP-6-ACCEPTANCE.md](docs/architecture/STEP-6-ACCEPTANCE.md) |
 | **Step 7 & 7.6** | 原生 Ribbon、文件交互、Win11 窗口与旧格式入口 | 已合入 | [桌面规范](docs/design/UI-DESIGN.md) |
 | **Step 8A** | 六类新建入口、可编辑 Word / Excel / PPT、演示放映、PDF 缩略图和密码解锁 | Wave 2 已交付 | [Step 8A 验收](docs/architecture/STEP-8A-ACCEPTANCE.md) |
-| **Step 8B** | 三主题、右键菜单、审阅与分析工具、真实窗口取证、性能与 Windows 分发 | Wave 3 本地验收 | [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md) |
+| **Step 8B** | 三主题、右键菜单、审阅与分析工具、真实窗口取证、性能与 Windows 分发 | Wave 3 已验收 | [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md) |
+| **Step 8C** | 真实文档深水区：Excel 主题+tint/动态数组/二维索引、Word 跨段流式编辑/200 页增量分页、PPT DrawingML 全栈图形管线与 LibreOffice 三端视觉对照 | Wave 4 已验收 | [Wave 4 验收](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) |
+| **Wave 5 · 阶段一** | 对标 WPS 桌面工作区：跨画布 `Popover` + 70 色语义主题调色板、Excel「开始」聚光灯/格式刷/边框、Word「审阅」重构与窄窗溢出、PPT 20 种形状库与 70 色样式、GPU/软件双后端门禁实测 | 阶段一已验收（纯 Rust iced 路线确认） | [Wave 5 阶段一门禁](docs/architecture/STEP-10-WAVE5-GATE1.md) · [Wave 5 计划](docs/architecture/WAVE5-WPS-WORKSPACE-PLAN.md) |
 | **Step 9** | 独立频道「澜阁」（块式电子文档、多维表格三视图与 ProcessOn 级文澜画板 UI，复用既有内核） | 延后规划 | — |
 
 ---
@@ -139,4 +141,4 @@ cargo build --release --locked --offline -p wenlan-app
 - **本地存储、事务与迁移协议**：[`docs/architecture/LOCAL-DATA.md`](docs/architecture/LOCAL-DATA.md)
 - **功能基线与夹具矩阵**：[`docs/architecture/BASELINE-MATRIX.md`](docs/architecture/BASELINE-MATRIX.md)
 - **v3.2 桌面设计规范与矢量图标**：[`docs/design/UI-DESIGN.md`](docs/design/UI-DESIGN.md) · [`docs/design/icons/`](docs/design/icons/)
-- **阶段验收记录**：[Step 3](docs/architecture/STEP-3-ACCEPTANCE.md) · [Step 3.5](docs/architecture/STEP-3.5-ACCEPTANCE.md) · [Step 4A](docs/architecture/STEP-4A-ACCEPTANCE.md) · [Step 4B](docs/architecture/STEP-4B-ACCEPTANCE.md) · [Step 5A](docs/architecture/STEP-5A-ACCEPTANCE.md) · [Step 5B](docs/architecture/STEP-5B-ACCEPTANCE.md) · [Step 5C](docs/architecture/STEP-5C-ACCEPTANCE.md) · [Step 6](docs/architecture/STEP-6-ACCEPTANCE.md) · [Step 8A](docs/architecture/STEP-8A-ACCEPTANCE.md) · [Step 8B](docs/architecture/STEP-8B-ACCEPTANCE.md)
+- **阶段验收记录**：[Step 3](docs/architecture/STEP-3-ACCEPTANCE.md) · [Step 3.5](docs/architecture/STEP-3.5-ACCEPTANCE.md) · [Step 4A](docs/architecture/STEP-4A-ACCEPTANCE.md) · [Step 4B](docs/architecture/STEP-4B-ACCEPTANCE.md) · [Step 5A](docs/architecture/STEP-5A-ACCEPTANCE.md) · [Step 5B](docs/architecture/STEP-5B-ACCEPTANCE.md) · [Step 5C](docs/architecture/STEP-5C-ACCEPTANCE.md) · [Step 6](docs/architecture/STEP-6-ACCEPTANCE.md) · [Step 8A](docs/architecture/STEP-8A-ACCEPTANCE.md) · [Step 8B](docs/architecture/STEP-8B-ACCEPTANCE.md) · [Wave 4](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md)

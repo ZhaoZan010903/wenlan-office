@@ -59,7 +59,12 @@ impl Book {
         if formulas {
             raw(Some(cell))
         } else {
-            super::super::sheets::cell_value(cell, data.book.styles.get(cell.style))
+            super::super::sheets::formatted(
+                cell,
+                data.book.styles.get(cell.style),
+                data.book.date1904,
+            )
+            .text
         }
     }
     pub(in crate::office) fn find_matches(&self, find: &Find, hits: &mut Vec<Match>) {
@@ -78,30 +83,32 @@ impl Book {
         formulas: bool,
     ) -> io::Result<()> {
         let restricted = self.restricted;
-        self.change(true, |d, i| {
-            for group in hits.chunk_by(|a, b| a.location == b.location) {
-                let Location::Sheet(pos) = group[0].location else {
-                    return Err(invalid("工作表已改变"));
-                };
-                let cell = d.book.sheets[i]
-                    .cells
-                    .get(&pos)
-                    .ok_or_else(|| invalid("单元格已改变"))?;
-                let mut value = Self::search_value(d, cell, formulas);
-                for m in group.iter().rev() {
-                    if value.get(m.bytes.clone()).is_none() {
-                        return Err(invalid("匹配内容已改变"));
-                    }
-                    value.replace_range(m.bytes.clone(), replacement);
+        let d = &self.data;
+        let i = self.active;
+        let mut changes = Vec::new();
+        for group in hits.chunk_by(|a, b| a.location == b.location) {
+            let Location::Sheet(pos) = group[0].location else {
+                return Err(invalid("工作表已改变"));
+            };
+            let cell = d.book.sheets[i]
+                .cells
+                .get(&pos)
+                .ok_or_else(|| invalid("单元格已改变"))?;
+            let mut value = Self::search_value(d, cell, formulas);
+            for m in group.iter().rev() {
+                if value.get(m.bytes.clone()).is_none() {
+                    return Err(invalid("匹配内容已改变"));
                 }
-                // Text cells, including leading = and zeroes, retain their type.
-                if matches!(cell.value, Scalar::Text(_)) && cell.formula.is_none() {
-                    value.insert(0, '\'');
-                }
-                Self::set_cell(d, i, pos, &value, restricted)?;
+                value.replace_range(m.bytes.clone(), replacement);
             }
-            Ok(())
-        })?;
+            // Text cells, including leading = and zeroes, retain their type.
+            if matches!(cell.value, Scalar::Text(_)) && cell.formula.is_none() {
+                value.insert(0, '\'');
+            }
+            let (v, k) = Self::prepare_cell(&d.book.sheets[i], pos, &value, restricted)?;
+            changes.push((pos, v, k));
+        }
+        self.record_cells(changes)?;
         Ok(())
     }
     pub(in crate::office) fn import_csv(&mut self, input: impl Read) -> io::Result<()> {
@@ -135,10 +142,7 @@ impl Book {
                 Ok(())
             },
         )?;
-        self.change(false, |d, _| {
-            d.book.sheets.push(sheet);
-            Ok(())
-        })?;
+        self.append_sheet(sheet)?;
         self.event(SheetEvent::Tab(self.data.book.sheets.len() - 1))?;
         Ok(())
     }

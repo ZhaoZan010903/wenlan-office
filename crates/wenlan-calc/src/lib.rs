@@ -8,10 +8,12 @@ use wenlan_model::{
 pub mod axis;
 pub mod base;
 pub mod chart;
+pub mod color_scale;
 pub mod delimited;
 pub mod edit;
 pub mod formula;
 mod json;
+pub mod number_format;
 pub mod pivot;
 pub mod print;
 pub mod rules;

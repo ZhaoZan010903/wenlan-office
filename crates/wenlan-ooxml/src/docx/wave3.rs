@@ -2,6 +2,9 @@
 //! Comments CRUD, per-revision listing & resolution, headers/footers,
 //! table row/column mutations, and body find & replace.
 use super::*;
+#[path = "text_edit.rs"]
+mod text_edit;
+pub(super) use text_edit::control;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommentEntry {
@@ -512,15 +515,23 @@ impl Document {
             return Ok(0);
         }
         self.ensure_word_prefix()?;
-        let mut count = 0usize;
-        replace_in_container(
-            self.body_mut(),
+        let mut count = 0;
+        let tracking = self.is_tracking();
+        let mut next = self.next_revision_id()?;
+        let mut body = self.body().clone();
+        replace_paragraphs(
+            &mut body,
             needle,
             replacement,
             case_sensitive,
             replace_all,
+            tracking,
+            &mut next,
             &mut count,
-        );
+        )?;
+        if count > 0 {
+            *self.body_mut() = body;
+        }
         Ok(count)
     }
 }
@@ -700,123 +711,105 @@ fn make_table_cell(width_twips: i64, text: &str) -> Element {
         .with(build_paragraph(&[RunSpec::plain(text)], None, None))
 }
 
-fn replace_in_container(
+fn match_bytes(text: &str, needle: &str, case: bool) -> Vec<std::ops::Range<usize>> {
+    if case {
+        return text
+            .match_indices(needle)
+            .map(|(at, s)| at..at + s.len())
+            .collect();
+    }
+    let mut folded = String::new();
+    let mut boundaries = BTreeMap::new();
+    for (i, ch) in text.char_indices() {
+        boundaries.insert(folded.len(), i);
+        folded.extend(ch.to_lowercase());
+    }
+    boundaries.insert(folded.len(), text.len());
+    folded
+        .match_indices(&needle.to_lowercase())
+        .filter_map(|(i, s)| Some(*boundaries.get(&i)?..*boundaries.get(&(i + s.len()))?))
+        .collect()
+}
+fn replace_paragraphs(
     el: &mut Element,
     needle: &str,
     replacement: &str,
-    case_sensitive: bool,
-    replace_all: bool,
+    case: bool,
+    all: bool,
+    tracking: bool,
+    next: &mut i64,
     count: &mut usize,
-) {
-    if !replace_all && *count > 0 {
-        return;
-    }
-    if el.is("w", "p") {
-        let plain: String = el
-            .descendants("w", "t")
-            .into_iter()
-            .map(Element::text)
-            .collect();
-        let (updated, hits) =
-            replace_string(&plain, needle, replacement, case_sensitive, replace_all);
-        if hits > 0 {
-            let ppr = el.child("w", "pPr").cloned();
-            let first_rpr = el
-                .child("w", "r")
-                .and_then(|r| r.child("w", "rPr"))
-                .cloned();
-            el.children.clear();
-            if let Some(p) = ppr {
-                el.push(p);
-            }
-            let mut r = Element::word("r");
-            if let Some(rp) = first_rpr {
-                r.push(rp);
-            }
-            r.push(
-                Element::word("t")
-                    .with_attr("xml:space", "preserve")
-                    .with_text(&updated),
-            );
-            el.push(r);
-            *count += hits;
+) -> io::Result<()> {
+    let canonical = replacement.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<_> = canonical.split('\n').collect();
+    let mut result = Vec::with_capacity(el.children.len());
+    for item in std::mem::take(&mut el.children) {
+        let Content::Element(mut child) = item else {
+            result.push(item);
+            continue;
+        };
+        if !all && *count > 0 {
+            result.push(Content::Element(child));
+            continue;
         }
-        return;
-    }
-    for child in el.elements_mut() {
-        replace_in_container(
-            child,
-            needle,
-            replacement,
-            case_sensitive,
-            replace_all,
-            count,
-        );
-        if !replace_all && *count > 0 {
-            break;
+        if !child.is("w", "p") {
+            replace_paragraphs(
+                &mut child, needle, &canonical, case, all, tracking, next, count,
+            )?;
+            result.push(Content::Element(child));
+            continue;
         }
-    }
-}
-
-fn replace_string(
-    haystack: &str,
-    needle: &str,
-    replacement: &str,
-    case_sensitive: bool,
-    replace_all: bool,
-) -> (String, usize) {
-    if case_sensitive {
-        if !haystack.contains(needle) {
-            return (haystack.to_owned(), 0);
+        let text = Document::paragraph_text(&child);
+        let mut ranges = match_bytes(&text, needle, case);
+        if !all {
+            ranges.truncate(1);
         }
-        if replace_all {
-            let hits = haystack.matches(needle).count();
-            (haystack.replace(needle, replacement), hits)
-        } else {
-            (haystack.replacen(needle, replacement, 1), 1)
-        }
-    } else {
-        let hay_chars: Vec<char> = haystack.chars().collect();
-        let hay_low: Vec<char> = haystack.to_lowercase().chars().collect();
-        let needle_low: Vec<char> = needle.to_lowercase().chars().collect();
-        if needle_low.is_empty()
-            || needle_low.len() > hay_low.len()
-            || hay_low.len() != hay_chars.len()
-        {
-            // Fallback for rare Unicode case-folding length changes
-            let hl = haystack.to_lowercase();
-            let nl = needle.to_lowercase();
-            if !hl.contains(&nl) {
-                return (haystack.to_owned(), 0);
-            }
-            let hits = if replace_all {
-                hl.matches(&nl).count()
+        let mut tails = Vec::new();
+        for range in ranges.into_iter().rev() {
+            let new_tail = if tracking {
+                let mut container = Element::word("body").with(child);
+                let pos = |i| Position {
+                    paragraph: 0,
+                    character: text[..i].chars().count(),
+                };
+                track_in_container(
+                    &mut container,
+                    pos(range.start),
+                    pos(range.end),
+                    &canonical,
+                    Reviewer {
+                        author: "文澜",
+                        date: "",
+                    },
+                    *next,
+                )?;
+                *next = container
+                    .descendants("w", "ins")
+                    .into_iter()
+                    .chain(container.descendants("w", "del"))
+                    .filter_map(|el| el.attr("w:id")?.parse::<i64>().ok())
+                    .max()
+                    .unwrap_or(*next)
+                    .max(*next)
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("revision ID overflow"))?;
+                let mut parts = container.children.into_iter().filter_map(|n| match n {
+                    Content::Element(el) if el.is("w", "p") => Some(el),
+                    _ => None,
+                });
+                child = parts
+                    .next()
+                    .ok_or_else(|| invalid("missing tracked paragraph"))?;
+                parts.collect::<Vec<_>>()
             } else {
-                1
+                Document::splice_paragraph_lines(&mut child, range, &lines)?
             };
-            let out = if replace_all {
-                hl.replace(&nl, replacement)
-            } else {
-                hl.replacen(&nl, replacement, 1)
-            };
-            return (out, hits);
+            tails.extend(new_tail.into_iter().rev());
+            *count += 1;
         }
-        let mut out = String::with_capacity(haystack.len());
-        let mut i = 0usize;
-        let mut hits = 0usize;
-        while i < hay_chars.len() {
-            if (replace_all || hits == 0)
-                && i + needle_low.len() <= hay_low.len()
-                && hay_low[i..i + needle_low.len()] == needle_low[..]
-            {
-                out.push_str(replacement);
-                i += needle_low.len();
-                hits += 1;
-            } else {
-                out.push(hay_chars[i]);
-                i += 1;
-            }
-        }
-        (out, hits)
+        result.push(Content::Element(child));
+        result.extend(tails.into_iter().rev().map(Content::Element));
     }
+    el.children = result;
+    Ok(())
 }

@@ -145,12 +145,78 @@ impl Paginator {
     /// A failed or cyclic revision leaves the previous complete layout untouched.
     pub fn paginate(&mut self, doc: Arc<WordDocument>) -> io::Result<Paginated> {
         doc.validate()?;
-        let mut changes = self
+        let changes = self
             .previous
             .as_ref()
             .map_or(Changes::All, |old| Changes::between(old, &doc));
+        let fields = self.initial_fields(&doc);
+        self.paginate_changes(doc, changes, fields)
+    }
+    pub fn cached_layout(&self) -> Option<Paginated> {
+        Some(Paginated {
+            revision: self.previous.as_ref()?.revision,
+            pages: self.cache.iter().map(|e| e.page.clone()).collect(),
+            stats: LayoutStats {
+                pages_reused: self.cache.len(),
+                ..Default::default()
+            },
+        })
+    }
+    pub fn current(&self) -> Option<&WordDocument> {
+        self.previous.as_deref()
+    }
+    /// Update an already imported block. Preview pages remain valid until the new
+    /// revision has settled; failed field/layout validation restores the old block.
+    pub fn update_block(
+        &mut self,
+        section: usize,
+        index: usize,
+        new: Block,
+        revision: u64,
+    ) -> io::Result<Paginated> {
+        let before = self
+            .previous
+            .as_ref()
+            .ok_or_else(|| bad("no previous layout"))?;
+        if before
+            .sections
+            .get(section)
+            .and_then(|s| s.blocks.get(index))
+            .is_none()
+        {
+            return Err(bad("unknown changed block"));
+        }
+        let mut doc = self
+            .previous
+            .take()
+            .ok_or_else(|| bad("no previous layout"))?;
+        let d = Arc::make_mut(&mut doc);
+        let old = std::mem::replace(&mut d.sections[section].blocks[index], new);
+        let prev = std::mem::replace(&mut d.revision, revision);
+        let span = Some(((section, index), (section, index)));
+        let result = self.paginate_changes(
+            doc.clone(),
+            Changes::Edited {
+                span,
+                notes: BTreeSet::new(),
+            },
+            self.fields.clone(),
+        );
+        if result.is_err() {
+            let d = Arc::make_mut(&mut doc);
+            d.sections[section].blocks[index] = old;
+            d.revision = prev;
+            self.previous = Some(doc);
+        }
+        result
+    }
+    fn paginate_changes(
+        &mut self,
+        doc: Arc<WordDocument>,
+        mut changes: Changes,
+        mut fields: Fields,
+    ) -> io::Result<Paginated> {
         let mut baseline = std::borrow::Cow::Borrowed(self.cache.as_slice());
-        let mut fields = self.initial_fields(&doc);
         let mut seen = BTreeSet::new();
         let mut stats = LayoutStats::default();
         let mut types = Typesetter::new(&mut self.shaper);

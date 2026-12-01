@@ -1,3 +1,5 @@
+#[path = "scales.rs"]
+mod scales;
 use super::strings::Strings;
 use super::*;
 mod writing;
@@ -24,6 +26,7 @@ pub(super) fn read(
     s: &mut Worksheet,
     strings: &mut Strings,
     xf_count: usize,
+    palette: &styles::Palette,
 ) -> io::Result<SharedCopies> {
     let mut copies = vec![];
     let mut cur = Cursor::new(read);
@@ -98,6 +101,12 @@ pub(super) fn read(
                     let n = cur.node(n)?;
                     let areas = ranges(n.req("sqref")?)?;
                     for rule in n.all("cfRule") {
+                        if let Some(scale) = rule
+                            .child("colorScale")
+                            .and_then(|n| scales::parse(n, palette))
+                        {
+                            s.color_scales.insert(val(rule.req("priority")?)?, scale);
+                        }
                         s.conditions.push(Conditional {
                             ranges: areas.clone(),
                             kind: rule.req("type")?.into(),
@@ -219,6 +228,7 @@ fn data<R: Read>(
     copies: &mut SharedCopies,
 ) -> io::Result<()> {
     let mut next_row = 0;
+    let mut dynamic_ranges = Vec::new();
     let mut shared: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut followers = Vec::new();
     loop {
@@ -262,6 +272,17 @@ fn data<R: Read>(
                             }
                             let mut formula = None;
                             if let Some(f) = n.child("f") {
+                                if f.a("t") == Some("array")
+                                    && n.a("cm").is_some()
+                                    && let Some(range) = f.a("ref")
+                                    && super::book::dynamic::formula(&f.text).is_some()
+                                {
+                                    let a = rect(range)?;
+                                    if (a.top, a.left) != (r, c) {
+                                        return Err(bad("dynamic array master outside origin"));
+                                    }
+                                    dynamic_ranges.push(a);
+                                }
                                 if f.a("t") == Some("shared") {
                                     let i = val::<u32>(f.req("si")?)?;
                                     if f.text.is_empty() {
@@ -338,6 +359,9 @@ fn data<R: Read>(
             }
             Token::Start(_) => cur.skip()?,
             Token::End(_) => {
+                if !dynamic_ranges.is_empty() {
+                    super::book::dynamic::remove_cached_inputs(s, &dynamic_ranges)?;
+                }
                 for (id, target) in followers {
                     copies.push((
                         *shared

@@ -395,10 +395,7 @@ struct Split {
     ppr: Option<Element>,
 }
 fn length(n: &Element) -> usize {
-    n.descendants("w", "t")
-        .into_iter()
-        .map(|t| t.text().chars().count())
-        .sum()
+    Document::paragraph_text(n).chars().count()
 }
 pub(super) fn slice_run(r: &Element, start: usize, end: usize) -> io::Result<Element> {
     let mut out = r.clone();
@@ -407,6 +404,11 @@ pub(super) fn slice_run(r: &Element, start: usize, end: usize) -> io::Result<Ele
         let Some(n) = c.as_element_mut() else {
             return true;
         };
+        if super::wave3::control(n).is_some() {
+            let position = offset;
+            offset += 1;
+            return (start..end).contains(&position);
+        }
         if !n.is("w", "t") {
             return true;
         }
@@ -463,11 +465,30 @@ fn split_p(p: &Element, from: usize, to: usize, author: &str) -> io::Result<Spli
         if n.is("w", "pPr") {
             continue;
         }
+        let start_marker = n.is("w", "commentRangeStart") || n.is("w", "bookmarkStart");
+        let end_marker = n.is("w", "commentRangeEnd") || n.is("w", "bookmarkEnd");
+        let reference = n.is("w", "r")
+            && n.child("w", "commentReference").is_some()
+            && n.elements()
+                .all(|v| v.is("w", "rPr") || v.is("w", "commentReference"));
+        if start_marker || end_marker || reference {
+            // Zero-width anchors keep their identities across acceptance and rejection.
+            if offset < from || (offset <= to && start_marker) {
+                s.prefix.push(c.clone());
+            } else {
+                s.suffix.push(c.clone());
+            }
+            continue;
+        }
         if (!n.is("w", "r") && !n.is("w", "ins") && !n.is("w", "del"))
             || !n.descendants("w", "fldChar").is_empty()
             || n.descendants("w", "r").iter().any(|r| {
-                r.elements()
-                    .any(|c| !c.is("w", "rPr") && !c.is("w", "t") && !c.is("w", "delText"))
+                r.elements().any(|c| {
+                    !c.is("w", "rPr")
+                        && !c.is("w", "t")
+                        && !c.is("w", "delText")
+                        && super::wave3::control(c).is_none()
+                })
             })
         {
             return Err(invalid(

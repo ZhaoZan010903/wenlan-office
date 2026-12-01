@@ -82,19 +82,6 @@ pub(super) fn update_formula_values(sheets: &mut [Worksheet], grid: &FormulaBook
     }
 }
 
-pub(super) fn calculate(book: &mut Spreadsheet) -> io::Result<FormulaBook> {
-    if !book
-        .sheets
-        .iter()
-        .any(|s| s.cells.values().any(|c| c.formula.is_some()))
-    {
-        return book.preview_axes();
-    }
-    let grid = book.formula_book()?;
-    update_formula_values(&mut book.sheets, &grid);
-    Ok(grid)
-}
-
 /// Fixed-decimal formats authored by the desktop controls, including their unit.
 pub(super) fn decimal_format(xf: &Xf, value: &Scalar) -> Option<(NumberFormat, usize)> {
     use NumberFormat::*;
@@ -107,8 +94,15 @@ pub(super) fn decimal_format(xf: &Xf, value: &Scalar) -> Option<(NumberFormat, u
             (Number, code.as_str())
         };
         let (integer, decimals) = pattern.split_once('.').unwrap_or((pattern, ""));
-        return (integer == "0" && decimals.bytes().all(|b| b == b'0'))
-            .then_some((fmt, decimals.len().min(15)));
+        return (matches!(integer, "0" | "#,##0") && decimals.bytes().all(|b| b == b'0'))
+            .then_some((
+                if integer == "#,##0" && fmt == Number {
+                    GroupedDecimal
+                } else {
+                    fmt
+                },
+                decimals.len().min(15),
+            ));
     }
     Some(match xf.style.number.unwrap_or(General) {
         Currency => (
@@ -122,6 +116,7 @@ pub(super) fn decimal_format(xf: &Xf, value: &Scalar) -> Option<(NumberFormat, u
         Percent => (Percent, 2),
         PercentWhole => (Percent, 0),
         Number => (Number, if xf.num_fmt == 1 { 0 } else { 2 }),
+        GroupedDecimal => (GroupedDecimal, if xf.num_fmt == 3 { 0 } else { 2 }),
         General => (
             Number,
             value
@@ -133,26 +128,30 @@ pub(super) fn decimal_format(xf: &Xf, value: &Scalar) -> Option<(NumberFormat, u
     })
 }
 
+pub(super) fn formatted(
+    cell: &Cell,
+    xf: Option<&Xf>,
+    epoch: bool,
+) -> wenlan_calc::number_format::Formatted {
+    let mut value = wenlan_calc::number_format::format_cell(
+        &cell.value,
+        xf.map_or(0, |x| x.num_fmt),
+        xf.and_then(|x| x.format_code.as_deref()),
+        epoch,
+    );
+    if matches!(cell.value, Scalar::Blank) {
+        value.text = cell.formula.clone().unwrap_or_default()
+    }
+    value
+}
+#[cfg(test)]
 pub(super) fn cell_value(cell: &Cell, xf: Option<&Xf>) -> String {
-    if let (Scalar::Number(n), Some(xf)) = (&cell.value, xf)
-        && (xf.format_code.is_some() || xf.style.number.is_some())
-        && let Some((unit, digits)) = decimal_format(xf, &cell.value)
-    {
-        return match unit {
-            NumberFormat::Currency => format!("¥{n:.digits$}"),
-            NumberFormat::Percent => format!("{:.digits$}%", n * 100.),
-            _ => format!("{n:.digits$}"),
-        };
-    }
-    match (&cell.value, xf.and_then(|x| x.style.number)) {
-        (Scalar::Number(n), Some(fmt)) => fmt.format(*n),
-        (Scalar::Blank, _) => cell.formula.clone().unwrap_or_default(),
-        (v, _) => v.to_string(),
-    }
+    formatted(cell, xf, false).text
 }
 fn sheet_page(
     sh: &mut Shaper,
     book: &Spreadsheet,
+    epoch: bool,
     grid: &FormulaBook,
     sheet: &Worksheet,
     p: print::Page,
@@ -238,7 +237,15 @@ fn sheet_page(
                     .map(|r| r.extent)
                     .sum();
             }
-            let Some(cell) = sheet.cells.get(&(row.rank, col.rank)) else {
+            let child = grid.spill_owner(sheet.id, row.rank, col.rank).map(|owner| {
+                let mut c = Cell::new(grid.cell(sheet.id, row.rank, col.rank));
+                c.style = sheet.cells.get(&owner).map_or(0, |v| v.style);
+                c
+            });
+            let Some(cell) = child
+                .as_ref()
+                .or_else(|| sheet.cells.get(&(row.rank, col.rank)))
+            else {
                 list.items.push(DrawItem {
                     command: DrawCommand::Path(PaintedPath {
                         path: display::rect_path(bounds),
@@ -266,7 +273,8 @@ fn sheet_page(
             if let Some(name) = &s.font {
                 style.family = name.clone();
             }
-            if let Some(color) = s.color {
+            let shown = formatted(cell, xf, epoch);
+            if let Some(color) = shown.ink.or(s.color) {
                 style.paint = paint(color);
             }
             cells.push(PrintCell {
@@ -277,7 +285,7 @@ fn sheet_page(
                     row: rid,
                     col: cid,
                 },
-                value: cell_value(cell, xf),
+                value: shown.text,
                 style,
                 fill: s.fill.map(paint),
             });
@@ -290,7 +298,11 @@ fn sheet_page(
 pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
     let mut pkg = Package::open(reader, Default::default())?;
     let mut book = Spreadsheet::read(&mut pkg)?;
-    let grid = calculate(&mut book)?;
+    let grid = book.formula_book()?;
+    update_formula_values(&mut book.sheets, &grid);
+    project(&book, &grid, book.date1904)
+}
+pub(super) fn project(book: &Spreadsheet, grid: &FormulaBook, epoch: bool) -> io::Result<Document> {
     let mut doc = Document::default();
     if !book.objects.charts.is_empty() || !book.objects.unsupported.is_empty() {
         doc.warn("工作表中部分图表或嵌入对象暂未显示");
@@ -300,7 +312,7 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
         if idx == book.active {
             doc.initial_page = doc.pages.len();
         }
-        let (mut bottom, mut right) = (0, 0);
+        let (mut bottom, mut right) = grid.spill_extent(sheet.id).unwrap_or((0, 0));
         for &(r, c) in sheet.cells.keys() {
             bottom = bottom.max(r);
             right = right.max(c);
@@ -373,7 +385,7 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
             );
             doc.push(
                 label,
-                sheet_page(&mut sh, &book, &grid, sheet, page, paper)?,
+                sheet_page(&mut sh, book, epoch, grid, sheet, page, paper)?,
             );
         }
     }
