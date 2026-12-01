@@ -119,6 +119,18 @@ pub struct Note {
 }
 #[derive(Clone, Debug)]
 pub struct Worksheet {
+    /// Native Office 2010 sparklines, keyed by their destination cell.
+    pub sparklines: BTreeMap<(u32, u32), Sparkline>,
+    pub protection: SheetProtection,
+    pub print_gridlines: bool,
+    /// Rows manually hidden before a filter also excluded them.
+    pub filter_manual_rows: BTreeSet<u32>,
+    pub tables: Vec<SheetTable>,
+    pub hyperlinks: BTreeMap<(u32, u32), SheetLink>,
+    /// Validation ranges with a blocking error alert, keyed by SpreadsheetML sqref.
+    pub validation_stops: BTreeSet<String>,
+    /// Input prompts keyed by their validation's SpreadsheetML sqref.
+    pub validation_prompts: BTreeMap<String, String>,
     pub id: SheetId,
     pub name: String,
     pub part: String,
@@ -148,6 +160,14 @@ impl Worksheet {
             id,
             name: name.into(),
             part: part.into(),
+            sparklines: BTreeMap::new(),
+            protection: SheetProtection::Off,
+            print_gridlines: false,
+            filter_manual_rows: BTreeSet::new(),
+            tables: vec![],
+            hyperlinks: BTreeMap::new(),
+            validation_stops: BTreeSet::new(),
+            validation_prompts: BTreeMap::new(),
             source_number: None,
             source_relation: None,
             cells: BTreeMap::new(),
@@ -176,7 +196,9 @@ impl Worksheet {
         Ok(())
     }
 }
+pub use sheet::{SheetLink, SheetProtection, SheetTable, Sparkline, SparklineKind};
 pub struct Spreadsheet {
+    pub theme_colors: Option<[[u8; 3]; 10]>,
     pub date1904: bool,
     /// Maximum passes and convergence threshold from calcPr (None is strict cycle detection).
     pub iteration: Option<(usize, f64)>,
@@ -194,6 +216,7 @@ pub struct Spreadsheet {
 impl Spreadsheet {
     pub fn new(first: Worksheet) -> Self {
         Self {
+            theme_colors: None,
             date1904: false,
             iteration: None,
             defined_names: vec![],

@@ -1290,6 +1290,140 @@ impl<Rd: Read + Seek> Presentation<Rd> {
         }
     }
 
+    /// Insert a native DrawingML embedded chart (`ppt/charts/chartN.xml` + `<p:graphicFrame><c:chart>`)
+    /// onto `page`. Produces LibreOffice/PowerPoint-compatible XML with explicit `<c:ptCount>` and axes.
+    pub fn add_chart(
+        &mut self,
+        page: PageId,
+        kind: SlideChartKind,
+        title: &str,
+        categories: &[&str],
+        series: &[(&str, &[f64])],
+    ) -> io::Result<ObjectId> {
+        if self.protected || self.base.is_signed() {
+            return Err(invalid("protected presentation is read-only"));
+        }
+        if categories.is_empty() || series.is_empty() {
+            return Err(invalid(
+                "chart requires at least one category and one series",
+            ));
+        }
+        let info = self.slide(page)?.clone();
+        let id = self.next_object_id(&info.part)?;
+        let chart_part = self.alloc_part("ppt/charts/chart");
+        let rid = self.alloc_rid(&info.part, "rIdChart");
+        let t = self.tree(&info.part)?;
+        let tree_id = sp_tree(&t)?;
+        let rel_base = if t.xml.contains("purl.oclc.org/ooxml") {
+            "http://purl.oclc.org/ooxml/officeDocument/relationships"
+        } else {
+            R
+        };
+        let mut ser_xml = String::new();
+        let cat_pts: String = categories
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(c)))
+            .collect();
+        let cat_count = categories.len();
+        for (idx, (name, vals)) in series.iter().enumerate() {
+            let val_pts: String = vals
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("<c:pt idx=\"{i}\"><c:v>{v}</c:v></c:pt>"))
+                .collect();
+            let val_count = vals.len();
+            let accent = format!("accent{}", (idx % 6) + 1);
+            let sp_pr = if kind == SlideChartKind::Line {
+                format!(
+                    "<c:spPr><a:ln w=\"28575\"><a:solidFill><a:schemeClr val=\"{accent}\"/></a:solidFill></a:ln></c:spPr>"
+                )
+            } else {
+                format!(
+                    "<c:spPr><a:solidFill><a:schemeClr val=\"{accent}\"/></a:solidFill></c:spPr>"
+                )
+            };
+            ser_xml.push_str(&format!(
+                "<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/><c:tx><c:v>{}</c:v></c:tx>{sp_pr}\
+<c:cat><c:strLit><c:ptCount val=\"{cat_count}\"/>{cat_pts}</c:strLit></c:cat>\
+<c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val=\"{val_count}\"/>{val_pts}</c:numLit></c:val></c:ser>",
+                esc(name)
+            ));
+        }
+        let axes = "<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"1002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/></c:catAx>\
+<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:majorGridlines/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"1001\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>";
+        let plot_inner = match kind {
+            SlideChartKind::Column => format!(
+                "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{ser_xml}<c:axId val=\"1001\"/><c:axId val=\"1002\"/></c:barChart>{axes}"
+            ),
+            SlideChartKind::Bar => format!(
+                "<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{ser_xml}<c:axId val=\"1001\"/><c:axId val=\"1002\"/></c:barChart>{axes}"
+            ),
+            SlideChartKind::Line => format!(
+                "<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>{ser_xml}<c:axId val=\"1001\"/><c:axId val=\"1002\"/></c:lineChart>{axes}"
+            ),
+            SlideChartKind::Area => format!(
+                "<c:areaChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>{ser_xml}<c:axId val=\"1001\"/><c:axId val=\"1002\"/></c:areaChart>{axes}"
+            ),
+            SlideChartKind::Pie => {
+                format!("<c:pieChart><c:varyColors val=\"1\"/>{ser_xml}</c:pieChart>")
+            }
+        };
+        let chart_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<c:chartSpace xmlns:c=\"{C}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\">\
+<c:date1904 val=\"0\"/><c:roundedCorners val=\"0\"/>\
+<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>\
+<c:autoTitleDeleted val=\"0\"/><c:plotArea><c:layout/>{plot_inner}</c:plotArea>\
+<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend><c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>",
+            esc(title)
+        );
+        let geom = Geometry::fractions(self.page_size(), 0.18, 0.32, 0.64, 0.58)?;
+        let frame = t.dialect(format!(
+            "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{}\" name=\"Chart {}\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>\
+<p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm>\
+<a:graphic><a:graphicData uri=\"{C}\"><c:chart xmlns:c=\"{C}\" xmlns:r=\"{R}\" r:id=\"{rid}\"/></a:graphicData></a:graphic></p:graphicFrame>",
+            id.0, id.0, geom.x, geom.y, geom.cx, geom.cy
+        ));
+        let at = t.nodes[tree_id].inside.end;
+        let updated_slide = apply(t.xml, vec![(at..at, frame)])?;
+        self.new_parts.insert(
+            chart_part.clone(),
+            "application/vnd.openxmlformats-officedocument.drawingml.chart+xml".into(),
+        );
+        self.dirty.insert(chart_part.clone(), chart_xml);
+        self.new_rels.push((
+            info.part.clone(),
+            rid,
+            format!("{rel_base}/chart"),
+            chart_part,
+        ));
+        self.store(&info.part, updated_slide)?;
+        Ok(id)
+    }
+
+    /// Move `object` to the front (`front == true`, painted last) or back (`front == false`)
+    /// of its owning slide's `<p:spTree>`.
+    pub fn set_object_z_order(
+        &mut self,
+        part: &str,
+        object: ObjectId,
+        front: bool,
+    ) -> io::Result<()> {
+        let t = self.tree(part)?;
+        let mut ids: Vec<ObjectId> = read_layer(&t)?.objects.into_iter().map(|o| o.id).collect();
+        let Some(pos) = ids.iter().position(|&id| id == object) else {
+            return Err(invalid("unknown shape object for z-order change"));
+        };
+        let moved = ids.remove(pos);
+        if front {
+            ids.push(moved);
+        } else {
+            ids.insert(0, moved);
+        }
+        self.reorder_objects(part, &ids)
+    }
+
     fn alloc_part(&self, stem: &str) -> String {
         for n in 1u64..1_000_000 {
             let p = format!("{stem}{n}.xml");
@@ -1503,6 +1637,57 @@ mod tests {
         let found_cleared = cleared.graphics.iter().find(|g| g.id == id).unwrap();
         assert_eq!(found_cleared.fill, PaintFill::None);
         assert!(found_cleared.stroke.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_chart_insert_and_z_order_roundtrip() -> io::Result<()> {
+        let mut buf = Vec::new();
+        DeckBuilder::default().write(&mut buf)?;
+        let mut pres = Presentation::open(Cursor::new(buf), Limits::default())?;
+        let slide = pres.slides()[0].clone();
+
+        // Insert Column & Pie charts and verify in-memory visual projection immediately sees them
+        let chart_id = pres.add_chart(
+            slide.id,
+            SlideChartKind::Column,
+            "季度销售对比",
+            &["Q1", "Q2", "Q3", "Q4"],
+            &[
+                ("实际", &[120.0, 165.0, 210.0, 280.0]),
+                ("预算", &[110.0, 150.0, 200.0, 260.0]),
+            ],
+        )?;
+        let visual_mem = pres.resolved_visual_slide(slide.id)?;
+        assert!(visual_mem.graphics.iter().any(|g| {
+            g.id == chart_id
+                && matches!(
+                    &g.kind,
+                    SlideGraphicKind::Chart(c) if c.kind == SlideChartKind::Column && c.series.len() == 2
+                )
+        }));
+
+        // Verify z-order bring-to-front / send-to-back on shapes
+        pres.set_object_z_order(&slide.part, ObjectId(2), true)?;
+        let after_front = pres.resolved_layer(slide.id)?;
+        assert_eq!(after_front.objects.last().map(|o| o.id), Some(ObjectId(2)));
+        pres.set_object_z_order(&slide.part, ObjectId(2), false)?;
+        let after_back = pres.resolved_layer(slide.id)?;
+        assert_eq!(after_back.objects.first().map(|o| o.id), Some(ObjectId(2)));
+
+        // Persist and reopen: embedded chart XML + rels + content types survive round-trip cleanly
+        let digest = pres.digest();
+        let mut out = Vec::new();
+        pres.write_copy(digest, &mut out)?;
+        let mut reopened = Presentation::open(Cursor::new(out), Limits::default())?;
+        let visual = reopened.resolved_visual_slide(slide.id)?;
+        assert!(visual.graphics.iter().any(|g| {
+            g.id == chart_id
+                && matches!(
+                    &g.kind,
+                    SlideGraphicKind::Chart(c) if c.title == "季度销售对比" && c.series[0].values == [120.0, 165.0, 210.0, 280.0]
+                )
+        }));
         Ok(())
     }
 }

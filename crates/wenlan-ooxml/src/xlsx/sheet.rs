@@ -2,7 +2,12 @@
 mod scales;
 use super::strings::Strings;
 use super::*;
+mod extras;
+mod tables;
 mod writing;
+pub use extras::{SheetProtection, Sparkline, SparklineKind};
+pub use tables::{SheetLink, SheetTable};
+pub(super) use tables::{read_relations, write_relations};
 use wenlan_calc::print::{Order, Paper, Scale};
 use wenlan_model::sheet::{MAX_COLUMNS, MAX_ROWS};
 pub(super) use writing::write;
@@ -29,13 +34,18 @@ pub(super) fn read(
     palette: &styles::Palette,
 ) -> io::Result<SharedCopies> {
     let mut copies = vec![];
-    let mut cur = Cursor::new(read);
+    let mut cur = Cursor::with_namespaces(read, &[extras::X14, extras::XM, extras::FILTER_NS]);
     cur.root("worksheet")?;
     let mut fit = false;
     loop {
         match cur.next()? {
             Token::Start(n) => match n.tag.as_str() {
                 "sheetData" => data(&mut cur, s, strings, xf_count, &mut copies)?,
+                "sheetProtection" => {
+                    s.protection = extras::protection(&n);
+                    cur.skip()?;
+                }
+                "extLst" => extras::read(&cur.node(n)?, s)?,
                 "sheetPr" => {
                     let n = cur.node(n)?;
                     fit = n
@@ -78,6 +88,20 @@ pub(super) fn read(
                         });
                     }
                 }
+                "hyperlinks" => {
+                    for h in cur.node(n)?.all("hyperlink") {
+                        if let Ok(pos) = coord(h.req("ref")?) {
+                            s.hyperlinks.insert(
+                                pos,
+                                SheetLink {
+                                    rid: h.a("r:id").map(String::from),
+                                    target: String::new(),
+                                    location: h.a("location").map(String::from),
+                                },
+                            );
+                        }
+                    }
+                }
                 "mergeCells" => {
                     let n = cur.node(n)?;
                     for m in n.all("mergeCell") {
@@ -87,8 +111,25 @@ pub(super) fn read(
                 "dataValidations" => {
                     let n = cur.node(n)?;
                     for v in n.all("dataValidation") {
+                        let ranges = ranges(v.req("sqref")?)?;
+                        let key = ranges
+                            .iter()
+                            .copied()
+                            .map(reference)
+                            .collect::<io::Result<Vec<_>>>()?
+                            .join(" ");
+                        if yes(v.a("showErrorMessage"))
+                            && v.a("errorStyle").unwrap_or("stop") == "stop"
+                        {
+                            s.validation_stops.insert(key.clone());
+                        }
+                        if yes(v.a("showInputMessage"))
+                            && let Some(prompt) = v.a("prompt")
+                        {
+                            s.validation_prompts.insert(key, prompt.to_owned());
+                        }
                         s.validations.push(Validation {
-                            ranges: ranges(v.req("sqref")?)?,
+                            ranges,
                             kind: v.a("type").unwrap_or("none").into(),
                             operator: v.a("operator").map(String::from),
                             allow_blank: yes(v.a("allowBlank")),
@@ -159,6 +200,7 @@ pub(super) fn read(
                 }
                 "printOptions" => {
                     s.print.show_axis_headers = yes(n.a("headings"));
+                    s.print_gridlines = yes(n.a("gridLines"));
                     s.print.horizontal_center = yes(n.a("horizontalCentered"));
                     s.print.vertical_center = yes(n.a("verticalCentered"));
                     cur.skip()?

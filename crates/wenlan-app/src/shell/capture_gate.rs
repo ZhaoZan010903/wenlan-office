@@ -1,8 +1,11 @@
 //! Gate 1 drives the production editors. Measurements and pixel reads exist only in capture mode.
 use super::*;
+#[path = "capture_wave56.rs"]
+mod wave56;
 use iced::widget::{Action, canvas};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use wave56::Scene;
 use wenlan_app::office::{
     Message as O, RibbonEvent as R, RibbonMenu, SheetCmd as S, SheetEvent as E, WordEvent,
     workbook::Edges,
@@ -10,6 +13,7 @@ use wenlan_app::office::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Screen {
+    Workspace(Scene),
     Palette,
     Spotlight,
     Wide,
@@ -24,14 +28,24 @@ impl Screen {
         Self::Narrow,
         Self::Bench,
     ];
+    pub(super) fn wave56() -> Vec<super::Screen> {
+        Scene::ALL
+            .into_iter()
+            .map(|s| super::Screen::Gate(Self::Workspace(s)))
+            .collect()
+    }
     pub(super) fn all() -> Vec<super::Screen> {
         Self::CASES.map(super::Screen::Gate).into()
     }
     pub(super) fn parse(s: &str) -> Option<Self> {
-        Self::CASES.into_iter().find(|v| v.name() == s)
+        Self::CASES
+            .into_iter()
+            .chain(Scene::ALL.into_iter().map(Self::Workspace))
+            .find(|v| v.name() == s)
     }
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Workspace(s) => s.name(),
             Self::Palette => "excel-palette",
             Self::Spotlight => "excel-spotlight",
             Self::Wide => "word-wide",
@@ -41,6 +55,7 @@ impl Screen {
     }
     pub(super) fn base(self) -> super::Screen {
         match self {
+            Self::Workspace(s) => s.base(),
             Self::Wide | Self::Narrow => super::Screen::Word,
             _ => super::Screen::Excel,
         }
@@ -158,8 +173,44 @@ impl canvas::Program<Msg> for Pulse {
         Vec::new()
     }
 }
+struct BackendProbe(Arc<std::sync::atomic::AtomicU8>);
+impl canvas::Program<Msg> for BackendProbe {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        _: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        self.0.store(
+            if matches!(renderer, iced::Renderer::Primary(_)) {
+                1
+            } else {
+                2
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Vec::new()
+    }
+}
 impl Shell {
     pub(in crate::shell) fn with_gate_probe<'a>(&self, body: Elt<'a>) -> Elt<'a> {
+        if let Some(c) = &self.capture
+            && matches!(
+                c.screens.get(c.index),
+                Some(super::Screen::Gate(Screen::Workspace(_)))
+            )
+        {
+            return iced::widget::stack![
+                body,
+                iced::widget::canvas(BackendProbe(c.render_backend.clone()))
+                    .width(2)
+                    .height(2)
+            ]
+            .into();
+        }
         let Some(bench) = self.capture.as_ref().and_then(|c| c.benchmark.as_ref()) else {
             return body;
         };
@@ -174,6 +225,9 @@ impl Shell {
     pub(super) fn prepare_gate(&mut self, screen: Screen) -> Result<Task<Msg>> {
         let id = self.active;
         let window = self.window.context("验收窗口尚未就绪")?;
+        if let Screen::Workspace(s) = screen {
+            return self.prepare_workspace(s, window);
+        }
         let mut tasks = vec![window::resize(
             window,
             Size::new(

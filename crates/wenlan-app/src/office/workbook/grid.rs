@@ -1,4 +1,5 @@
 mod labels;
+mod overlays;
 
 use super::super::entry::Entry;
 use super::*;
@@ -53,7 +54,7 @@ impl Book {
         let axis = |col: bool| {
             let (mut x, limit, frozen, first, max) = if col {
                 (
-                    46.,
+                    if self.workspace.headings { 46. } else { 0. },
                     size.width,
                     s.pane.as_ref().map_or(0, |p| p.columns),
                     self.left,
@@ -61,7 +62,7 @@ impl Book {
                 )
             } else {
                 (
-                    24.,
+                    if self.workspace.headings { 24. } else { 0. },
                     size.height,
                     s.pane.as_ref().map_or(0, |p| p.rows),
                     self.top,
@@ -90,14 +91,7 @@ impl Book {
                     if let Some(f) = &s.filter
                         && rank > f.area.top
                         && rank <= f.area.bottom
-                        && !f.values.iter().all(|(c, values)| {
-                            values.contains(
-                                &s.cells
-                                    .get(&(rank, c + f.area.left))
-                                    .map(|v| v.value.to_string())
-                                    .unwrap_or_default(),
-                            )
-                        })
+                        && productivity::rejected(s, f, rank)
                     {
                         continue;
                     }
@@ -212,7 +206,27 @@ impl Book {
             })
             .width(Fill)
             .height(Fill);
+            let axes = self.axes(size);
             let mut layers = stack![surface, labels.element()];
+            if self.workspace.page_preview
+                || self.workspace.breaks
+                || self
+                    .data
+                    .book
+                    .objects
+                    .charts
+                    .iter()
+                    .any(|c| c.sheet == self.sheet().id)
+            {
+                layers = layers.push(
+                    widget::canvas(overlays::Objects { book: self, ui })
+                        .width(Fill)
+                        .height(Fill),
+                );
+            }
+            if let Some((card, position)) = self.tools_overlay(ui, &axes, size) {
+                layers = layers.push(widget::pin(card).position(position));
+            }
             if let Some(e) = entry.filter(|_| self.inline)
                 && let Some(b) = self.focus_bounds(&self.axes(size))
             {
@@ -293,6 +307,23 @@ impl Book {
                 .padding([4, 8]),
             );
         }
+        if let Some(v) = self.validation(self.focus) {
+            let refs = v
+                .ranges
+                .iter()
+                .map(|&a| {
+                    if a.top == a.bottom && a.left == a.right {
+                        address((a.top, a.left))
+                    } else {
+                        productivity::area_text(a)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(prompt) = self.sheet().validation_prompts.get(&refs) {
+                all = all.push(container(ui.label(prompt, 12., T::SecondaryText)).padding([2, 8]));
+            }
+        }
         let choices = self.validation_choices();
         if !choices.is_empty() {
             all = all.push(
@@ -335,8 +366,10 @@ impl Book {
         if self.inspecting {
             workspace = workspace.push(self.inspection(ui));
         }
-        all.push(bar)
-            .push(workspace)
+        if self.workspace.formula_bar {
+            all = all.push(bar);
+        }
+        all.push(workspace)
             .push(
                 row![
                     widget::scrollable(tabs)
@@ -419,7 +452,9 @@ impl Program<Message> for Grid<'_> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let p = p?;
-                if let Some((c, a)) = ax.edge(p) {
+                if self.book.workspace.headings
+                    && let Some((c, a)) = ax.edge(p)
+                {
                     s.drag = Some(Drag::Resize(c, a));
                     return Some(Action::capture());
                 }
@@ -430,6 +465,15 @@ impl Program<Message> for Grid<'_> {
                     return Some(Action::capture());
                 }
                 let pos = ax.hit(p)?;
+                if self.book.sheet().filter.as_ref().is_some_and(|f| {
+                    f.area.top == pos.0 && (f.area.left..=f.area.right).contains(&pos.1)
+                }) && ax.cell(pos).is_some_and(|r| p.x >= r.x + r.width - 19.)
+                {
+                    return Some(
+                        Action::publish(Message::Sheet(SheetEvent::OpenFilter(pos.1)))
+                            .and_capture(),
+                    );
+                }
                 let double = s
                     .click
                     .is_some_and(|(last, t)| pos == last && t.elapsed().as_millis() < 420);
@@ -463,6 +507,17 @@ impl Program<Message> for Grid<'_> {
                     ),
                     Drag::Select => return None,
                 }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+                if s.drag.is_none() =>
+            {
+                let hovered = p
+                    .and_then(|p| ax.hit(p))
+                    .filter(|pos| self.book.sheet().notes.contains_key(pos));
+                if hovered == self.book.workspace.hover_note {
+                    return None;
+                }
+                SheetEvent::HoverNote(hovered)
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if p.is_some() => {
                 let (x, y) = match delta {
@@ -677,6 +732,20 @@ impl Program<Message> for Grid<'_> {
                         .or_else(|| xf.and_then(|x| x.style.fill))
                         .map(content_color)
                 };
+                let bg = bg.or_else(|| {
+                    s.tables
+                        .iter()
+                        .find(|t| t.area.contains(r.rank, c.rank))
+                        .map(|t| {
+                            ui.color(T::FileExcel).scale_alpha(if r.rank == t.area.top {
+                                0.18
+                            } else if (r.rank - t.area.top) % 2 == 1 {
+                                0.07
+                            } else {
+                                0.02
+                            })
+                        })
+                });
                 if let Some(color) = bg {
                     frame.fill_rectangle(rect.position(), rect.size(), color);
                 }
@@ -687,18 +756,25 @@ impl Program<Message> for Grid<'_> {
                         ui.color(T::FileExcel).scale_alpha(0.12),
                     );
                 }
-                frame.stroke_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    Stroke::default()
-                        .with_color(ui.color(T::Border))
-                        .with_width(0.6),
-                );
+                if book.workspace.gridlines {
+                    frame.stroke_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        Stroke::default()
+                            .with_color(ui.color(T::Border))
+                            .with_width(0.6),
+                    );
+                }
                 if let Some(v) = cell {
                     let default = Default::default();
                     let style = xf.map(|v| &v.style).unwrap_or(&default);
                     cell_borders(&mut frame, rect, style, f32::from(book.zoom) / 100.);
-                    let shown = super::super::sheets::formatted(v, xf, book.data.book.date1904);
+                    let mut shown = super::super::sheets::formatted(v, xf, book.data.book.date1904);
+                    if book.workspace.formulas
+                        && let Some(f) = &v.formula
+                    {
+                        shown.text = format!("={}", f.trim_start_matches('='));
+                    }
                     let mut size =
                         style.size.unwrap_or(10.5) as f32 / 0.75 * f32::from(book.zoom) / 100.;
                     rect.x += f32::from(style.indent.unwrap_or(0)) * size;
@@ -778,64 +854,94 @@ impl Program<Message> for Grid<'_> {
                         None,
                     );
                 }
+                if let Some(spark) = s.sparklines.get(&pos) {
+                    overlays::spark(&mut frame, book, spark, rect, ui);
+                }
+                if s.notes.contains_key(&pos) {
+                    let a = Point::new(rect.x + rect.width - 8., rect.y);
+                    let corner = Path::new(|p| {
+                        p.move_to(a);
+                        p.line_to(Point::new(a.x + 8., a.y));
+                        p.line_to(Point::new(a.x + 8., a.y + 8.));
+                        p.close();
+                    });
+                    frame.fill(&corner, ui.color(T::Danger));
+                }
+                if s.filter.as_ref().is_some_and(|f| {
+                    f.area.top == pos.0 && (f.area.left..=f.area.right).contains(&pos.1)
+                }) {
+                    let x = rect.x + rect.width - 8.;
+                    let y = rect.y + rect.height / 2.;
+                    frame.fill(
+                        &Path::new(|p| {
+                            p.move_to(Point::new(x - 4., y - 2.));
+                            p.line_to(Point::new(x + 4., y - 2.));
+                            p.line_to(Point::new(x, y + 3.));
+                            p.close();
+                        }),
+                        ui.color(T::FileExcel),
+                    );
+                }
                 if pos == book.focus {
                     selected = Some(rect);
                 }
             }
         }
-        frame.fill_rectangle(Point::ORIGIN, Size::new(b.width, 24.), ui.color(T::Sidebar));
-        frame.fill_rectangle(
-            Point::ORIGIN,
-            Size::new(46., b.height),
-            ui.color(T::Sidebar),
-        );
-        for (rank, rect, is_col) in axes
-            .cols
-            .iter()
-            .map(|c| {
-                (
-                    c.rank,
-                    Rectangle {
-                        x: c.start,
-                        y: 0.,
-                        width: c.size,
-                        height: 24.,
-                    },
-                    true,
-                )
-            })
-            .chain(axes.rows.iter().map(|r| {
-                (
-                    r.rank,
-                    Rectangle {
-                        x: 0.,
-                        y: r.start,
-                        width: 46.,
-                        height: r.size,
-                    },
-                    false,
-                )
-            }))
-        {
-            if (is_col && rank == book.focus.1) || (!is_col && rank == book.focus.0) {
-                frame.fill_rectangle(rect.position(), rect.size(), ui.color(T::Selected));
-            }
-            put(
-                &mut frame,
-                if is_col {
-                    super::super::sheets::column_name(rank)
-                } else {
-                    (rank + 1).to_string()
-                },
-                rect,
-                12.,
-                ui.color(T::SecondaryText),
-                iced::Font::DEFAULT,
-                iced::alignment::Horizontal::Center,
-                Vertical::Center,
-                0,
-                None,
+        if book.workspace.headings {
+            frame.fill_rectangle(Point::ORIGIN, Size::new(b.width, 24.), ui.color(T::Sidebar));
+            frame.fill_rectangle(
+                Point::ORIGIN,
+                Size::new(46., b.height),
+                ui.color(T::Sidebar),
             );
+            for (rank, rect, is_col) in axes
+                .cols
+                .iter()
+                .map(|c| {
+                    (
+                        c.rank,
+                        Rectangle {
+                            x: c.start,
+                            y: 0.,
+                            width: c.size,
+                            height: 24.,
+                        },
+                        true,
+                    )
+                })
+                .chain(axes.rows.iter().map(|r| {
+                    (
+                        r.rank,
+                        Rectangle {
+                            x: 0.,
+                            y: r.start,
+                            width: 46.,
+                            height: r.size,
+                        },
+                        false,
+                    )
+                }))
+            {
+                if (is_col && rank == book.focus.1) || (!is_col && rank == book.focus.0) {
+                    frame.fill_rectangle(rect.position(), rect.size(), ui.color(T::Selected));
+                }
+                put(
+                    &mut frame,
+                    if is_col {
+                        super::super::sheets::column_name(rank)
+                    } else {
+                        (rank + 1).to_string()
+                    },
+                    rect,
+                    12.,
+                    ui.color(T::SecondaryText),
+                    iced::Font::DEFAULT,
+                    iced::alignment::Horizontal::Center,
+                    Vertical::Center,
+                    0,
+                    None,
+                );
+            }
         }
         if let Some(rect) = selected {
             frame.stroke_rectangle(

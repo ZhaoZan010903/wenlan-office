@@ -3,6 +3,8 @@ use super::*;
 mod colors;
 pub(super) use colors::Palette;
 use wenlan_calc::style::{Border, Horizontal, NumberFormat, Side, StyleColor, Underline, Vertical};
+mod theme;
+pub(super) use theme::{patch_theme, write_theme};
 impl Spreadsheet {
     /// Resolve the actual workbook relationship, including nonstandard part paths.
     pub fn theme_slots<R: Read + Seek>(pkg: &mut Package<R>) -> io::Result<[[u8; 3]; 10]> {

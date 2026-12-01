@@ -1,5 +1,6 @@
 use super::*;
 mod picker_surface;
+mod wave56;
 use iced::widget::{column, pick_list};
 use wenlan_app::office::{
     FindEvent, RibbonEvent as R, RibbonMenu as Menu, SheetCmd as S, SheetEvent, SlideCmd as Ppt,
@@ -211,7 +212,7 @@ impl Shell {
         .text_size(11)
         .padding([2, 4])
         .width(101);
-        Row::new()
+        let core = Row::new()
             .align_y(Alignment::Center)
             .push(wps_group(
                 ui,
@@ -291,34 +292,35 @@ impl Shell {
                     ]
                 ],
                 true,
-            ))
-            .push(wps_group(
-                ui,
-                "编辑与视图",
-                column![
-                    row![
-                        b(U::AutoSum, "自动求和", S::Sum),
-                        b(U::SortAscending, "升序", S::SortUp),
-                        b(U::SortDescending, "降序", S::SortDown),
-                        b(U::Filter, "筛选", S::Filter),
-                        b(U::FreezeRow, "冻结首行", S::FreezeRow)
-                    ],
-                    row![
-                        b(U::Spotlight, "聚光灯 · 高亮行列", S::Spotlight),
-                        self.gate_button(
-                            U::Find,
-                            "查找",
-                            Msg::Office(id, O::Find(FindEvent::Open(false)))
-                        ),
-                        self.gate_button(
-                            U::Replace,
-                            "替换",
-                            Msg::Office(id, O::Find(FindEvent::Open(true)))
-                        )
-                    ]
+            ));
+        let editing = wps_group(
+            ui,
+            "编辑与视图",
+            column![
+                row![
+                    b(U::AutoSum, "自动求和", S::Sum),
+                    b(U::SortAscending, "升序", S::SortUp),
+                    b(U::SortDescending, "降序", S::SortDown),
+                    b(U::Filter, "筛选", S::Filter),
+                    b(U::FreezeRow, "冻结首行", S::FreezeRow)
                 ],
-                false,
-            ))
+                row![
+                    b(U::Spotlight, "聚光灯 · 高亮行列", S::Spotlight),
+                    self.gate_button(
+                        U::Find,
+                        "查找",
+                        Msg::Office(id, O::Find(FindEvent::Open(false)))
+                    ),
+                    self.gate_button(
+                        U::Replace,
+                        "替换",
+                        Msg::Office(id, O::Find(FindEvent::Open(true)))
+                    )
+                ]
+            ],
+            false,
+        );
+        self.excel_home_tail(p, core, editing)
     }
     pub(in crate::shell) fn narrow_review(&self) -> bool {
         self.width < 960.

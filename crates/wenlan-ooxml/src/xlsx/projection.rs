@@ -381,6 +381,7 @@ impl Cell {
 impl Clone for Spreadsheet {
     fn clone(&self) -> Self {
         Self {
+            theme_colors: self.theme_colors,
             date1904: self.date1904,
             iteration: self.iteration,
             defined_names: self.defined_names.clone(),

@@ -4,6 +4,7 @@ mod icons;
 pub mod popover;
 mod reorder;
 pub mod ribbon_kit;
+pub mod wps_menus;
 pub use reorder::reorderable;
 pub mod motion;
 use iced::{

@@ -9,7 +9,7 @@ mod sheets;
 pub mod slide_edit;
 mod slide_tables;
 mod slides;
-pub use slide_edit::{Animation, ShowEvent, SlideCmd, SlideEvent};
+pub use slide_edit::{Animation, ShowEvent, SlideAlign, SlideCmd, SlideEvent};
 #[cfg(test)]
 mod tests;
 mod word;
@@ -119,6 +119,18 @@ pub enum RibbonMenu {
     Fill,
     Borders,
     ReviewMore,
+    Styles,
+    Cells,
+    Sheets,
+    ExtraHome,
+    Category(usize),
+    ThemeScheme,
+    Margins,
+    Paper,
+    Freeze,
+    AlignObjects,
+    Spacing,
+    Columns,
     SlideShapes,
     SlideBackground,
 }
@@ -625,6 +637,22 @@ impl Preview {
                 .as_ref()
                 .is_some_and(|e| !e.editor.selection().is_empty())
     }
+    pub fn workbook_theme(&self) -> [[u8; 3]; 10] {
+        self.book
+            .as_ref()
+            .map(|b| b.theme_slots())
+            .unwrap_or_default()
+    }
+    pub fn word_font(&self) -> Option<(String, u16)> {
+        self.word.as_ref()?.font_at(
+            self.entry
+                .as_ref()
+                .map_or(0, |e| e.editor.selection().start),
+        )
+    }
+    pub fn word_style_id(&self) -> Option<&str> {
+        self.word.as_ref().and_then(|w| w.style_id())
+    }
     pub fn sheet_style(&self) -> Option<&wenlan_ooxml::xlsx::Xf> {
         self.book.as_ref().map(|b| b.focus_style())
     }
@@ -822,6 +850,10 @@ impl Preview {
         else {
             return None;
         };
+        if self.book.as_ref().is_some_and(|b| b.tool_open()) {
+            return (key == &Key::Named(Named::Escape))
+                .then_some(Message::Sheet(SheetEvent::CloseTool));
+        }
         if self.word.is_some() || self.book.is_some() {
             if modifiers.command() && !modifiers.shift() && !modifiers.alt() {
                 match key.as_ref() {
@@ -974,6 +1006,11 @@ impl Preview {
             }
         }
         if self.book.is_some() {
+            if modifiers.command() && matches!(key.as_ref(), Key::Character("`")) {
+                return Some(Message::Sheet(SheetEvent::Cmd(SheetCmd::Work(
+                    workbook::WorkAction::View(workbook::ViewFlag::Formulas),
+                ))));
+            }
             if key == &Key::Named(Named::F9) {
                 return Some(Message::Sheet(SheetEvent::Cmd(SheetCmd::Recalculate)));
             }
@@ -1146,7 +1183,7 @@ impl Preview {
         }
         if matches!(
             message,
-            Message::Sheet(SheetEvent::Cmd(_))
+            Message::Sheet(SheetEvent::Cmd(_) | SheetEvent::Template(_))
                 | Message::Word(WordEvent::Cmd(_))
                 | Message::Slide(SlideEvent::Cmd(_))
                 | Message::Find(_)
@@ -1502,10 +1539,28 @@ impl Preview {
                         .book
                         .as_mut()
                         .ok_or_else(|| invalid("请先选择工作表"))?;
+                    b.check_unlocked()?;
                     b.inline = inline;
                     if self.entry.is_none() {
                         self.entry = Some(entry::Entry::new(b.value(), 14.));
                     }
+                }
+                SheetEvent::Template(template) => {
+                    self.commit_entry()?;
+                    let b = self.book.as_mut().ok_or_else(|| invalid("请选择工作表"))?;
+                    b.check_unlocked()?;
+                    if b.restricted() {
+                        return Err(invalid("宏工作簿仅支持常量编辑"));
+                    }
+                    let (prefix, args) = template
+                        .split_once('(')
+                        .ok_or_else(|| invalid("函数模板缺少参数区"))?;
+                    let start = prefix.encode_utf16().count() + 1;
+                    let end = start + args.trim_end_matches(')').encode_utf16().count();
+                    b.inline = false;
+                    let mut entry = entry::Entry::new(template.to_owned(), 14.);
+                    entry.editor.select_acp(start..end);
+                    self.entry = Some(entry);
                 }
                 SheetEvent::Function(name) => {
                     if !wenlan_calc::formula::SUPPORTED_FUNCTIONS.contains(&name) {
@@ -1529,7 +1584,10 @@ impl Preview {
                         b.cancel_painter();
                     }
                 }
-                SheetEvent::Address(_) | SheetEvent::Name(_) | SheetEvent::Scroll(..) => {
+                SheetEvent::HoverNote(_)
+                | SheetEvent::Address(_)
+                | SheetEvent::Name(_)
+                | SheetEvent::Scroll(..) => {
                     if let Some(b) = &mut self.book {
                         b.event(e)?;
                     }
@@ -1539,6 +1597,7 @@ impl Preview {
                     if let Some(b) = &mut self.book
                         && b.event(other)?
                     {
+                        self.ribbon.palette = ThemeColorPalette::from_slots(b.theme_slots());
                         self.revision += 1;
                     }
                 }
@@ -1563,11 +1622,19 @@ impl Preview {
                 }
             }
             Message::EntryReleased => {
+                let paint = self.word.as_ref().is_some_and(|w| w.painter_ready())
+                    && self
+                        .entry
+                        .as_ref()
+                        .is_some_and(|e| !e.editor.selection().is_empty());
                 if let Some(w) = &mut self.word {
                     w.drag_anchor = None;
                 }
                 if let Some(e) = &mut self.entry {
                     e.selecting = false;
+                }
+                if paint {
+                    return self.update(Message::Word(WordEvent::Cmd(WordCmd::Painter)));
                 }
             }
             Message::EntryPoint(p, extend) => {
@@ -1693,6 +1760,7 @@ impl Preview {
                 } else if let Some(b) = &mut self.book
                     && b.undo(redo)
                 {
+                    self.ribbon.palette = ThemeColorPalette::from_slots(b.theme_slots());
                     self.entry = None;
                     self.revision += 1;
                 } else if let Some(s) = &mut self.slides

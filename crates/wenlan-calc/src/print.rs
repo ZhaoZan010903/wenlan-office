@@ -139,6 +139,39 @@ impl Pagination {
         }
         Ok((from - 1..to).filter_map(|i| self.page(i)))
     }
+    /// Resolve only page bands intersecting a visible rank rectangle, preserving print order.
+    pub fn visible(&self, top: u32, bottom: u32, left: u32, right: u32) -> Vec<Page> {
+        let mut pages = Vec::new();
+        for g in &self.groups {
+            let begin = g.rows.partition_point(|b| b.last < top);
+            let first = g.cols.partition_point(|b| b.last < left);
+            for (r, _) in g
+                .rows
+                .iter()
+                .enumerate()
+                .skip(begin)
+                .take_while(|(_, b)| b.first <= bottom)
+            {
+                for (c, _) in g
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take_while(|(_, b)| b.first <= right)
+                {
+                    let offset = match self.order {
+                        Order::DownThenAcross => c * g.rows.len() + r,
+                        Order::AcrossThenDown => r * g.cols.len() + c,
+                    };
+                    if let Some(p) = self.page(g.start + offset as u64) {
+                        pages.push(p);
+                    }
+                }
+            }
+        }
+        pages.sort_by_key(|p| p.number);
+        pages
+    }
     /// Index starts at zero. A page carries compact ranges and never expands an entire print area.
     pub fn page(&self, index: u64) -> Option<Page> {
         if index >= self.page_count {

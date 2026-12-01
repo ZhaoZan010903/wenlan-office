@@ -156,12 +156,15 @@ fn sheet_page(
     sheet: &Worksheet,
     p: print::Page,
     paper: Rect,
+    preview: bool,
 ) -> io::Result<DisplayList> {
     let m = sheet.print.margins_inches;
     let x = m.left * 72.;
     let y = m.top * 72.;
-    let head_x = 34. * p.scale;
-    let head_y = 15. * p.scale;
+    let headings = preview || sheet.print.show_axis_headers;
+    let lines = preview || sheet.print_gridlines;
+    let head_x = if headings { 34. * p.scale } else { 0. };
+    let head_y = if headings { 15. * p.scale } else { 0. };
     let rows = entries(
         grid.rows(sheet.id).ok_or_else(|| invalid("缺少行索引"))?,
         p.rows,
@@ -184,7 +187,7 @@ fn sheet_page(
         paint: Paint::Theme(T::SecondaryText),
         ..Default::default()
     };
-    for col in &cols {
+    for col in cols.iter().filter(|_| headings) {
         display::shaped_text(
             &mut list,
             sh,
@@ -202,19 +205,21 @@ fn sheet_page(
     let default_style = CellStyle::default();
     let mut cells = Vec::new();
     for row in &rows {
-        display::shaped_text(
-            &mut list,
-            sh,
-            &(row.rank + 1).to_string(),
-            &header,
-            Rect {
-                x,
-                y: row.origin,
-                width: head_x,
-                height: row.extent,
-            },
-            None,
-        )?;
+        if headings {
+            display::shaped_text(
+                &mut list,
+                sh,
+                &(row.rank + 1).to_string(),
+                &header,
+                Rect {
+                    x,
+                    y: row.origin,
+                    width: head_x,
+                    height: row.extent,
+                },
+                None,
+            )?;
+        }
         for col in &cols {
             let mut bounds = Rect {
                 x: col.origin,
@@ -246,17 +251,19 @@ fn sheet_page(
                 .as_ref()
                 .or_else(|| sheet.cells.get(&(row.rank, col.rank)))
             else {
-                list.items.push(DrawItem {
-                    command: DrawCommand::Path(PaintedPath {
-                        path: display::rect_path(bounds),
-                        fill: None,
-                        stroke: Some(Stroke {
-                            width: 0.5,
-                            paint: Paint::Theme(T::Border),
+                if lines {
+                    list.items.push(DrawItem {
+                        command: DrawCommand::Path(PaintedPath {
+                            path: display::rect_path(bounds),
+                            fill: None,
+                            stroke: Some(Stroke {
+                                width: 0.5,
+                                paint: Paint::Theme(T::Border),
+                            }),
                         }),
-                    }),
-                    anchor: None,
-                });
+                        anchor: None,
+                    });
+                }
                 continue;
             };
             let (rid, cid) = grid
@@ -291,8 +298,15 @@ fn sheet_page(
             });
         }
     }
-    list.items
-        .extend(display::print_page(sh, paper, cells)?.items);
+    let mut body = display::print_page(sh, paper, cells)?;
+    if !lines {
+        for item in &mut body.items {
+            if let DrawCommand::Path(path) = &mut item.command {
+                path.stroke = None;
+            }
+        }
+    }
+    list.items.extend(body.items);
     Ok(list)
 }
 pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
@@ -303,6 +317,14 @@ pub(super) fn read(reader: impl Read + Seek) -> io::Result<Document> {
     project(&book, &grid, book.date1904)
 }
 pub(super) fn project(book: &Spreadsheet, grid: &FormulaBook, epoch: bool) -> io::Result<Document> {
+    project_mode(book, grid, epoch, true)
+}
+pub(super) fn project_mode(
+    book: &Spreadsheet,
+    grid: &FormulaBook,
+    epoch: bool,
+    preview: bool,
+) -> io::Result<Document> {
     let mut doc = Document::default();
     if !book.objects.charts.is_empty() || !book.objects.unsupported.is_empty() {
         doc.warn("工作表中部分图表或嵌入对象暂未显示");
@@ -323,11 +345,13 @@ pub(super) fn project(book: &Spreadsheet, grid: &FormulaBook, epoch: bool) -> io
         }
         let mut setup = sheet.print.clone();
         // Preview exposes every authored cell, including data outside a saved print area.
-        setup.areas.clear();
-        setup.binding = None;
-        setup.show_axis_headers = true;
+        if preview {
+            setup.areas.clear();
+            setup.binding = None;
+            setup.show_axis_headers = true;
+        }
         // Avoid expanding empty rank gaps or fitting a million-row worksheet on a single page.
-        if u64::from(bottom + 1) * u64::from(right + 1) > 50_000 {
+        if preview && u64::from(bottom + 1) * u64::from(right + 1) > 50_000 {
             let mut tiles = BTreeSet::from([(0, 0)]);
             for &(r, c) in sheet.cells.keys() {
                 tiles.insert((r / 30, c / 8));
@@ -352,7 +376,7 @@ pub(super) fn project(book: &Spreadsheet, grid: &FormulaBook, epoch: bool) -> io
             .ok_or_else(|| invalid("缺少工作表列"))?;
         // Provide a usable empty grid without adding empty pages when a
         // workbook uses narrower stock, wider columns or custom margins.
-        if setup.areas.is_empty() && (bottom < 17 || right < 6) {
+        if preview && setup.areas.is_empty() && (bottom < 17 || right < 6) {
             let desired = Area::new(0, 0, 17, 6).map_err(invalid)?;
             if let Some(first) = setup
                 .paginate(rows, cols, desired)
@@ -385,7 +409,7 @@ pub(super) fn project(book: &Spreadsheet, grid: &FormulaBook, epoch: bool) -> io
             );
             doc.push(
                 label,
-                sheet_page(&mut sh, book, epoch, grid, sheet, page, paper)?,
+                sheet_page(&mut sh, book, epoch, grid, sheet, page, paper, preview)?,
             );
         }
     }

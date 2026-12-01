@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::Button;
 use iced::{
     Point, Rectangle,
-    widget::{self, Column, column, row, stack},
+    widget::{self, Column, row, stack},
 };
 use std::{collections::VecDeque, ops::Range};
 use wenlan_ooxml::{
@@ -35,6 +35,16 @@ pub enum WordCmd {
     Align(&'static str),
     List(bool),
     Style(u8),
+    LineSpacing(u16),
+    Indent(bool),
+    Ruler,
+    FitPage(bool),
+    Grow(bool),
+    ClearStyle,
+    Painter,
+    MarginsMm(u16, u16),
+    PaperMm(u16, u16),
+    Columns(u8),
     Table,
     Picture,
     PictureData(Arc<Vec<u8>>),
@@ -112,6 +122,9 @@ pub struct Word {
     changed: Option<(u64, usize)>,
     pub target: Target,
     pub outline: bool,
+    ruler: bool,
+    whole_page: bool,
+    painter: Option<Element>,
     pub review: bool,
     markup: bool,
     next_revision: Option<i64>,
@@ -399,6 +412,9 @@ impl Word {
             future: vec![],
             target,
             outline: true,
+            ruler: true,
+            whole_page: false,
+            painter: None,
             review: false,
             markup: false,
             next_revision: None,
@@ -787,6 +803,49 @@ impl Word {
             .and_then(word::word_color);
         color.map_or(default, |v| SwatchColor::Rgb([v.r, v.g, v.b]))
     }
+    pub(super) fn painter_ready(&self) -> bool {
+        self.painter.is_some()
+    }
+    pub(super) fn font_at(&self, at: usize) -> Option<(String, u16)> {
+        let runs = self
+            .doc
+            .resolved_runs(target(&self.doc, self.target).ok()?)
+            .ok()?;
+        let mut offset = 0;
+        let style = &runs
+            .iter()
+            .find(|r| {
+                offset += r.text.len();
+                offset > at
+            })
+            .or_else(|| runs.last())?
+            .style;
+        Some((
+            style
+                .east_asia
+                .as_ref()
+                .or(style.ascii.as_ref())
+                .cloned()
+                .unwrap_or_else(|| "宋体".into()),
+            style.size.map_or(11, |n| (n.0 / 2).clamp(1, 409) as u16),
+        ))
+    }
+    pub(super) fn style_id(&self) -> Option<&str> {
+        let p = target(&self.doc, self.target).ok()?;
+        match p
+            .child("w", "pPr")
+            .and_then(|n| n.child("w", "pStyle"))
+            .and_then(|n| n.attr("w:val"))
+            .unwrap_or("Normal")
+        {
+            "Normal" => Some("normal"),
+            "Heading1" => Some("heading1"),
+            "Heading2" => Some("heading2"),
+            "Heading3" => Some("heading3"),
+            "Quote" => Some("quote"),
+            _ => None,
+        }
+    }
     pub(super) fn active(&self, cmd: &WordCmd, byte: usize) -> bool {
         if matches!(cmd, WordCmd::Markup) {
             return self.markup;
@@ -821,6 +880,9 @@ impl Word {
             .or_else(|| runs.last())
             .map(|r| &r.style);
         match cmd {
+            WordCmd::Ruler => self.ruler,
+            WordCmd::FitPage(v) => self.whole_page == *v,
+            WordCmd::Painter => self.painter.is_some(),
             WordCmd::Outline => self.outline,
             WordCmd::Bold => style.is_some_and(|s| s.bold),
             WordCmd::Italic => style.is_some_and(|s| s.italic),
@@ -1104,6 +1166,72 @@ impl Word {
         }
         let t = self.target;
         let at = t.block + 1;
+        match cmd {
+            WordCmd::Ruler => {
+                self.ruler = !self.ruler;
+                return Ok(false);
+            }
+            WordCmd::FitPage(v) => {
+                self.whole_page = v;
+                self.zoom = 1.;
+                return Ok(false);
+            }
+            WordCmd::Grow(up) => {
+                let p = target(&self.doc, t)?;
+                let runs = self.doc.resolved_runs(p)?;
+                let mut offset = 0;
+                let size = runs
+                    .iter()
+                    .find(|r| {
+                        offset += r.text.len();
+                        offset > selection.start
+                    })
+                    .or_else(|| runs.last())
+                    .and_then(|r| r.style.size)
+                    .map_or(11, |n| n.0 / 2);
+                return self.cmd(
+                    WordCmd::Size((size + if up { 1 } else { -1 }).clamp(1, 409) as u16),
+                    selection,
+                );
+            }
+            WordCmd::ClearStyle | WordCmd::Painter => {
+                if cmd == WordCmd::Painter && self.painter.is_none() {
+                    let p = target(&self.doc, t)?;
+                    let mut offset = 0;
+                    let source = p.descendants("w", "r").into_iter().find(|r| {
+                        offset += r.text().len();
+                        offset > selection.start
+                    });
+                    self.painter = Some(
+                        source
+                            .and_then(|r| r.child("w", "rPr"))
+                            .cloned()
+                            .unwrap_or_else(|| Element::word("rPr")),
+                    );
+                    return Ok(false);
+                }
+                if selection.is_empty() {
+                    return Err(invalid("请选中要应用格式的文字"));
+                }
+                let properties = if cmd == WordCmd::Painter {
+                    self.painter.take()
+                } else {
+                    None
+                };
+                self.edit_block(t.block, |doc| {
+                    docx::Document::style_range(target_mut(doc, t)?, selection, &mut |r| {
+                        r.children
+                            .retain(|c| !c.as_element().is_some_and(|e| e.is("w", "rPr")));
+                        if let Some(pr) = &properties {
+                            r.children.insert(0, Content::Element(pr.clone()));
+                        }
+                        Ok(())
+                    })
+                })?;
+                return Ok(true);
+            }
+            _ => {}
+        }
         if let Some(key) = cmd.character_property() {
             if let Some((a, b)) = self.flow {
                 let (start, end) = (a.min(b), a.max(b));
@@ -1250,34 +1378,112 @@ impl Word {
             WordCmd::Margins(narrow) => {
                 doc.set_page_layout(Some([if narrow { 720 } else { 1440 }; 4]), None)
             }
-            WordCmd::Landscape(v) => doc.set_page_layout(None, Some(v)),
+            WordCmd::Landscape(_)
+            | WordCmd::PaperMm(..)
+            | WordCmd::MarginsMm(..)
+            | WordCmd::Columns(_) => doc.edit_section_at(t.block, |s| {
+                let tw = |mm: u16| docx::Twips((i64::from(mm) * 14400 + 127) / 254);
+                match cmd {
+                    WordCmd::MarginsMm(v, h) => {
+                        s.margins = [Some(tw(v)), Some(tw(h)), Some(tw(v)), Some(tw(h))]
+                    }
+                    WordCmd::Columns(n) => {
+                        s.column_count = Some(i64::from(n.clamp(1, 2)));
+                        s.equal_width = Some(true);
+                        s.columns.clear();
+                    }
+                    WordCmd::PaperMm(w, h) => {
+                        let landscape = s.orientation.as_deref() == Some("landscape");
+                        s.width = Some(tw(if landscape { h } else { w }));
+                        s.height = Some(tw(if landscape { w } else { h }));
+                    }
+                    WordCmd::Landscape(v) => {
+                        let w = s.width.unwrap_or(tw(210)).0;
+                        let h = s.height.unwrap_or(tw(297)).0;
+                        s.width = Some(docx::Twips(if v { w.max(h) } else { w.min(h) }));
+                        s.height = Some(docx::Twips(if v { w.min(h) } else { w.max(h) }));
+                        s.orientation = Some(if v { "landscape" } else { "portrait" }.into());
+                    }
+                    _ => {}
+                }
+            }),
+            WordCmd::LineSpacing(v) => {
+                let spacing = prop(prop(target_mut(doc, t)?, "pPr")?, "spacing")?;
+                spacing.set_attr("w:line", v.to_string());
+                spacing.set_attr("w:lineRule", "auto");
+                Ok(())
+            }
+            WordCmd::Indent(up) => {
+                let ind = prop(prop(target_mut(doc, t)?, "pPr")?, "ind")?;
+                let old = ind
+                    .attr("w:left")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                ind.set_attr(
+                    "w:left",
+                    (old + if up { 420 } else { -420 })
+                        .clamp(0, 31680)
+                        .to_string(),
+                );
+                Ok(())
+            }
             WordCmd::Align(a) => {
                 prop(prop(target_mut(doc, t)?, "pPr")?, "jc")?.set_attr("w:val", a);
                 Ok(())
             }
             WordCmd::Style(level) => {
+                let preset = crate::ui::wps_menus::WORD_STYLE_PRESETS
+                    .get(usize::from(level))
+                    .ok_or_else(|| invalid("未知段落样式"))?;
+                let style_id = match level {
+                    0 => "Normal".into(),
+                    4 => "Quote".into(),
+                    n => format!("Heading{n}"),
+                };
+                let path = doc
+                    .parts
+                    .iter()
+                    .find(|(_, e)| e.is("w", "styles"))
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_else(|| "word/styles.xml".into());
+                if !doc.parts.contains_key(&path) {
+                    doc.add_xml("styles", &path, Element::word("styles"))?;
+                }
+                let root = doc
+                    .parts
+                    .get_mut(&path)
+                    .ok_or_else(|| invalid("样式部件不可用"))?;
+                if !root
+                    .children_named("w", "style")
+                    .any(|e| e.attr("w:styleId") == Some(&style_id))
+                {
+                    let el = |k: &str, v: String| Element::word(k).with_attr("w:val", v);
+                    let mut rp = Element::word("rPr");
+                    if preset.bold {
+                        rp.push(Element::word("b"));
+                    }
+                    if let Some([r, g, b]) = preset.color_rgb {
+                        rp.push(el("color", format!("{r:02X}{g:02X}{b:02X}")));
+                    }
+                    rp.push(el("sz", (preset.font_pt * 2).to_string()));
+                    let mut st = Element::word("style")
+                        .with_attr("w:type", "paragraph")
+                        .with_attr("w:styleId", &style_id)
+                        .with(el("name", preset.label.into()));
+                    if level != 0 {
+                        st.push(el("basedOn", "Normal".into()));
+                    }
+                    st.push(rp);
+                    root.push(st);
+                }
                 let p = target_mut(doc, t)?;
                 let pr = prop(p, "pPr")?;
-                prop(pr, "pStyle")?.set_attr(
+                prop(pr, "pStyle")?.set_attr("w:val", style_id);
+                prop(pr, "outlineLvl")?.set_attr(
                     "w:val",
-                    if level == 0 {
-                        "Normal".into()
-                    } else {
-                        format!("Heading{level}")
-                    },
+                    if matches!(level, 0 | 4) { 9 } else { level - 1 }.to_string(),
                 );
-                prop(pr, "outlineLvl")?
-                    .set_attr("w:val", if level == 0 { 9 } else { level - 1 }.to_string());
-                style_range(
-                    p,
-                    0..paragraph_text(p).len(),
-                    &WordCmd::Size(match level {
-                        1 => 22,
-                        2 => 16,
-                        _ => 11,
-                    }),
-                    true,
-                )
+                Ok(())
             }
             WordCmd::List(numbered) => {
                 let id = ensure_list(doc, numbered)?;
@@ -1339,7 +1545,14 @@ impl Word {
                 return widget::Space::new().into();
             };
             let dims = page.display.page;
-            let scale = ((s.width - 30.) / dims.width as f32).clamp(0.1, 96. / 72.) * self.zoom;
+            let w = (s.width - 30.) / dims.width as f32;
+            let scale = if self.whole_page {
+                w.min((s.height - if self.ruler { 28. } else { 6. }) / dims.height as f32)
+            } else {
+                w
+            }
+            .clamp(0.1, 96. / 72.)
+                * self.zoom;
             let width = (dims.width as f32 * scale).max(16.);
             let height = (dims.height as f32 * scale).max(16.);
             let mut layers = stack![
@@ -1425,14 +1638,19 @@ impl Word {
             })
             .width(width)
             .height(22);
-            let page = column![
-                ruler,
-                container(layers)
-                    .width(width)
-                    .height(height)
-                    .style(move |_| ui.panel(T::Paper, Some(T::Border), 0., false))
-            ]
-            .align_x(iced::Alignment::Center);
+            let page = if self.ruler {
+                Column::new().push(ruler)
+            } else {
+                Column::new()
+            };
+            let page = page
+                .push(
+                    container(layers)
+                        .width(width)
+                        .height(height)
+                        .style(move |_| ui.panel(T::Paper, Some(T::Border), 0., false)),
+                )
+                .align_x(iced::Alignment::Center);
             container(
                 crate::ui::floating_scroll(container(page).center_x(Fill))
                     .id("office-word-page")

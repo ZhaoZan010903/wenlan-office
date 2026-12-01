@@ -165,6 +165,7 @@ pub(super) struct Capture {
     prepared: bool,
     last_caption: Option<Vec<u8>>,
     benchmark: Option<gate::Bench>,
+    render_backend: Arc<std::sync::atomic::AtomicU8>,
     hold_ms: u64,
     // Performance-only launches open the ordinary shell with the supplied path/profile.
     measure: bool,
@@ -208,6 +209,7 @@ impl Launch {
         let mut step7 = false;
         let mut wave3 = false;
         let mut wave5 = false;
+        let mut wave56 = false;
         while let Some(arg) = args.next() {
             let word = arg.to_string_lossy();
             match word.as_ref() {
@@ -241,6 +243,13 @@ impl Launch {
                     {
                         dir = args.next().map(PathBuf::from);
                     }
+                }
+                "--capture-wave56" => {
+                    wave56 = true;
+                    capturing = true;
+                    dir = Some(PathBuf::from(
+                        args.next().context("--capture-wave56 需要目录")?,
+                    ));
                 }
                 "--capture-wave5" => {
                     wave5 = true;
@@ -335,7 +344,9 @@ impl Launch {
                 sandbox.path().join("profile"),
                 screen.map_or_else(
                     || {
-                        if wave5 {
+                        if wave56 {
+                            gate::Screen::wave56()
+                        } else if wave5 {
                             gate::Screen::all()
                         } else if wave3 {
                             Wave::screens(software)
@@ -362,6 +373,7 @@ impl Launch {
             prepared: false,
             last_caption: None,
             benchmark: None,
+            render_backend: Default::default(),
             hold_ms,
             measure,
             open: open.clone(),
@@ -496,6 +508,13 @@ fn office_fixture(kind: Screen) -> Result<Vec<u8>> {
                     Some(Geometry::fractions(WIDE, 0.07, 0.12, 0.86, 0.16)?);
                 cover.objects[1].geometry =
                     Some(Geometry::fractions(WIDE, 0.07, 0.34, 0.86, 0.12)?);
+            }
+            if matches!(kind, Screen::Gate(gate::Screen::Workspace(_))) {
+                use wenlan_ooxml::pptx::{Geometry, WIDE};
+                cover.objects[0].geometry =
+                    Some(Geometry::fractions(WIDE, 0.06, 0.015, 0.84, 0.11)?);
+                cover.objects[1].geometry =
+                    Some(Geometry::fractions(WIDE, 0.06, 0.89, 0.84, 0.08)?);
             }
             cover.notes = "先介绍本季交付目标，再进入预算与进度。".into();
             let [r, g, b] = COVER_BACKGROUND;
@@ -1043,7 +1062,8 @@ impl Shell {
             Screen::Wave(
                 Wave::Review | Wave::Analysis | Wave::Design | Wave::Toolkit | Wave::Shortcuts
             ) | Screen::Gate(
-                gate::Screen::Wide
+                gate::Screen::Workspace(_)
+                    | gate::Screen::Wide
                     | gate::Screen::Narrow
                     | gate::Screen::Palette
                     | gate::Screen::Spotlight
@@ -1099,7 +1119,7 @@ impl Shell {
         }
         let data = serde_json::json!({"screen":name,"pid":std::process::id(),"width":shot.size.width,"height":shot.size.height,"scale_factor":shot.scale_factor,
             "observed_frame_ms":observed,"fixture_setup_ms":c.fixtures_ms,"view_load_to_observed_frame_ms":stage_ms,"method":"iced window screenshot of rendered frame",
-            "theme_switch_to_captured_frame_ms":switch.map(|s|s.0),"theme_dispatch_ms":switch.map(|s|s.1),"renderer":std::env::var("ICED_BACKEND").ok(),"working_set_sample_hold_ms":c.hold_ms,"capture_without_fixtures":c.measure});
+            "theme_switch_to_captured_frame_ms":switch.map(|s|s.0),"theme_dispatch_ms":switch.map(|s|s.1),"renderer":match c.render_backend.load(std::sync::atomic::Ordering::Relaxed){1=>Some("wgpu".into()),2=>Some("tiny-skia".into()),_=>std::env::var("ICED_BACKEND").ok()},"working_set_sample_hold_ms":c.hold_ms,"capture_without_fixtures":c.measure});
         let mut mark = tempfile::NamedTempFile::new_in(&c.folder)?;
         serde_json::to_writer_pretty(&mut mark, &data)?;
         mark.persist(c.folder.join(format!("{name}.json")))?;

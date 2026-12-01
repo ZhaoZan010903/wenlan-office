@@ -18,6 +18,8 @@ mod formatting;
 pub use formatting::Edges;
 use wenlan_calc::style::{StyleColor, Vertical};
 mod color_scale;
+mod productivity;
+pub use productivity::{Tool, ViewFlag, WorkAction};
 mod grid;
 #[path = "sheet_edit.rs"]
 mod sheet_edit;
@@ -33,6 +35,8 @@ pub enum Analysis {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetCmd {
+    Work(WorkAction),
+    Preset(usize),
     Recalculate,
     Italic,
     Underline,
@@ -81,6 +85,21 @@ pub enum SheetCmd {
 }
 #[derive(Clone, Debug)]
 pub enum SheetEvent {
+    Template(&'static str),
+    Field(usize, String),
+    ChooseName(String),
+    DeleteName,
+    ApplyTool,
+    CloseTool,
+    OpenFilter(u32),
+    FilterItem(usize),
+    FilterAll,
+    FilterClear,
+    FilterApply,
+    FilterSort(bool),
+    HoverNote(Option<Pos>),
+    SelectChart(usize),
+    ChartAnchor(usize, wenlan_ooxml::objects::Anchor),
     Select(Pos, bool),
     Edit(bool),
     Navigate(i32, i32, bool),
@@ -101,10 +120,14 @@ pub enum SheetEvent {
 }
 #[derive(Clone)]
 enum History {
+    Charts(Vec<wenlan_ooxml::objects::Chart>),
+    Names(Vec<(Option<SheetId>, String, String)>),
+    Theme(Option<[[u8; 3]; 10]>, [[u8; 3]; 10]),
     Cells {
         sheet: usize,
         old: Vec<(Pos, Option<Cell>, Option<Constant>)>,
         txn: wenlan_calc::formula::CellDelta,
+        hyperlink: Option<(Pos, Option<wenlan_ooxml::xlsx::SheetLink>)>,
     },
     Layout {
         sheet: usize,
@@ -149,6 +172,7 @@ impl Clone for Data {
 #[derive(Clone)]
 pub struct Book {
     data: Arc<Data>,
+    workspace: productivity::Workspace,
     inspecting: bool,
     analysis: Option<Analysis>,
     functions: bool,
@@ -344,6 +368,7 @@ impl Book {
                 color_scales,
                 constants: BTreeMap::new(),
             }),
+            workspace: Default::default(),
             inspecting: false,
             analysis: None,
             functions: false,
@@ -367,7 +392,12 @@ impl Book {
         })
     }
     pub(super) fn print_document(&self) -> io::Result<super::Document> {
-        super::sheets::project(&self.data.book, &self.data.calc, self.data.book.date1904)
+        super::sheets::project_mode(
+            &self.data.book,
+            &self.data.calc,
+            self.data.book.date1904,
+            false,
+        )
     }
     pub(super) fn restricted(&self) -> bool {
         self.restricted
@@ -377,6 +407,9 @@ impl Book {
     }
     pub fn chart_summaries(&self) -> &[wenlan_ooxml::xlsx::ChartSummary] {
         self.data.summaries[self.active].get_or_init(|| self.data.book.chart_summaries(self.active))
+    }
+    pub(super) fn tool_open(&self) -> bool {
+        self.workspace.form.is_some() || self.workspace.filter.is_some()
     }
     pub fn sheet_count(&self) -> usize {
         self.data.book.sheets.len()
@@ -569,6 +602,21 @@ impl Book {
         };
         let Some(state) = state else { return false };
         let inverse = match Arc::unwrap_or_clone(state) {
+            History::Charts(mut previous) => {
+                let d = Arc::make_mut(&mut self.data);
+                std::mem::swap(&mut previous, &mut d.book.objects.charts);
+                for c in &mut d.summaries {
+                    c.take();
+                }
+                self.workspace.chart = None;
+                History::Charts(previous)
+            }
+            History::Names(old) => History::Names(self.install_names(old)),
+            History::Theme(authored, slots) => {
+                let previous = History::Theme(self.data.book.theme_colors, self.theme_slots);
+                self.install_theme(authored, slots);
+                previous
+            }
             History::Layout { sheet, state, area } => {
                 let s = &mut Arc::make_mut(&mut self.data).book.sheets[sheet];
                 let old = Self::capture_layout(s, area);
@@ -604,10 +652,18 @@ impl Book {
                 self.active = edit.sheet;
                 History::Axis(edit)
             }
-            History::Cells { sheet, old, txn } => {
-                let Ok(reversed) = self.apply_cells(sheet, old, Some(txn)) else {
+            History::Cells {
+                sheet,
+                old,
+                txn,
+                hyperlink,
+            } => {
+                let Ok(mut reversed) = self.apply_cells(sheet, old, Some(txn)) else {
                     return false;
                 };
+                if let Some((pos, link)) = hyperlink {
+                    self.exchange_hyperlink(sheet, pos, link, &mut reversed);
+                }
                 self.active = sheet;
                 reversed
             }
@@ -618,6 +674,22 @@ impl Book {
             self.future.push(Arc::new(inverse))
         }
         true
+    }
+    fn exchange_hyperlink(
+        &mut self,
+        sheet: usize,
+        pos: Pos,
+        link: Option<wenlan_ooxml::xlsx::SheetLink>,
+        history: &mut History,
+    ) {
+        let links = &mut Arc::make_mut(&mut self.data).book.sheets[sheet].hyperlinks;
+        let previous = match link {
+            Some(link) => links.insert(pos, link),
+            None => links.remove(&pos),
+        };
+        if let History::Cells { hyperlink, .. } = history {
+            *hyperlink = Some((pos, previous));
+        }
     }
     fn apply_cells(
         &mut self,
@@ -644,7 +716,11 @@ impl Book {
         };
         let mut inverse = Vec::with_capacity(changes.len());
         let mut changed_values = BTreeMap::new();
+        let mut chart_edits = (!d.book.objects.charts.is_empty()).then(BTreeSet::new);
         for (pos, cell, constant) in changes {
+            if let Some(set) = &mut chart_edits {
+                set.insert((id, pos));
+            }
             let old = match cell {
                 Some(c) => sheet.cells.insert(pos, c),
                 None => sheet.cells.remove(&pos),
@@ -676,6 +752,9 @@ impl Book {
                         .or_insert_with(|| color_scale::numeric(c));
                 }
                 c.value = calc.cell(sheet, pos.0, pos.1);
+                if let Some(set) = &mut chart_edits {
+                    set.insert((sheet, pos));
+                }
                 touched.insert(sheet);
             }
         }
@@ -687,16 +766,21 @@ impl Book {
         if !changed_values.is_empty() {
             color_scale::update(&mut d.color_scales, &d.book.sheets, changed_values);
         }
+        if let Some(edits) = chart_edits {
+            productivity::refresh_charts(d, &edits);
+        }
         Ok(History::Cells {
             sheet: i,
             old: inverse,
             txn,
+            hyperlink: None,
         })
     }
     fn record_cells(
         &mut self,
         changes: Vec<(Pos, Option<Cell>, Option<Constant>)>,
     ) -> io::Result<bool> {
+        self.check_unlocked()?;
         if changes.is_empty() {
             return Ok(false);
         }
@@ -785,6 +869,7 @@ impl Book {
     ) -> io::Result<(Option<Cell>, Option<Constant>)> {
         let old = sheet.cells.get(&pos);
         let mut cell = parsed(text);
+        productivity::validate_input(sheet, pos, &cell)?;
         cell.style = old.map_or(0, |v| v.style);
         let constant = if restricted {
             if cell.formula.is_some() || old.is_some_and(|c| c.formula.is_some()) {
@@ -810,6 +895,7 @@ impl Book {
         let xf = self.data.book.styles.get(self.focus_style_index());
         let style = xf.map(|x| &x.style);
         match cmd {
+            SheetCmd::Work(action) => self.work_active(action),
             SheetCmd::Painter => self.painter.is_some(),
             SheetCmd::Spotlight => self.spotlight,
             SheetCmd::Wrap => style.is_some_and(|s| s.wrap_text == Some(true)),
@@ -872,10 +958,18 @@ impl Book {
         )
     }
     fn sort(&mut self, ascending: bool) -> io::Result<bool> {
+        self.sort_keys(self.area(), self.focus.1, ascending, None, None)
+    }
+    fn sort_keys(
+        &mut self,
+        mut range: Area,
+        key: u32,
+        ascending: bool,
+        second: Option<(u32, bool)>,
+        headers: Option<bool>,
+    ) -> io::Result<bool> {
         let sheet = self.sheet();
-        let key = self.focus.1;
-        let mut range = self.area();
-        if self.anchor == self.focus {
+        if range.top == range.bottom && range.left == range.right {
             if !sheet.cells.contains_key(&self.focus) {
                 return Ok(false);
             }
@@ -919,9 +1013,9 @@ impl Book {
                         matches!(next.value, Scalar::Number(_) | Scalar::Boolean(_))
                     }))
         });
-        let first = range.top + u32::from(header);
+        let first = range.top + u32::from(headers.unwrap_or(header));
         let mut rows: Vec<_> = (first..=range.bottom).collect();
-        rows.sort_by(|a, b| {
+        let compare = |a: &u32, b: &u32, key: u32, ascending: bool| {
             let x = sheet.cells.get(&(*a, key)).map(|c| &c.value);
             let y = sheet.cells.get(&(*b, key)).map(|c| &c.value);
             let ord = match (x, y) {
@@ -934,6 +1028,11 @@ impl Book {
                 (Some(a), Some(b)) => a.to_string().cmp(&b.to_string()),
             };
             if ascending { ord } else { ord.reverse() }
+        };
+        rows.sort_by(|a, b| {
+            compare(a, b, key, ascending).then_with(|| {
+                second.map_or(std::cmp::Ordering::Equal, |(k, up)| compare(a, b, k, up))
+            })
         });
         if rows.iter().copied().eq(first..=range.bottom) {
             return Ok(false);
@@ -959,6 +1058,15 @@ impl Book {
     }
     fn command(&mut self, cmd: SheetCmd) -> io::Result<bool> {
         use SheetCmd::*;
+        if let Work(action) = cmd {
+            return self.work(action);
+        }
+        if !matches!(
+            cmd,
+            Spotlight | Inspect | Analysis(_) | Vba | ZoomIn | ZoomOut | Functions | Recalculate
+        ) {
+            self.check_unlocked()?;
+        }
         match cmd {
             Spotlight => {
                 self.spotlight = !self.spotlight;
@@ -975,8 +1083,8 @@ impl Book {
             Recalculate => {
                 let d = Arc::make_mut(&mut self.data);
                 let calc = Arc::make_mut(&mut d.calc);
-                calc.recalculate_volatile();
-                super::sheets::update_formula_values(&mut d.book.sheets, calc);
+                let stats = calc.recalculate_volatile();
+                productivity::refresh_formula_views(d, stats);
                 return Ok(true);
             }
             Inspect => {
@@ -1099,6 +1207,7 @@ impl Book {
         if cmd == Merge && count == 1 && !self.active_command(Merge) {
             return Ok(false);
         }
+        let theme_slots = self.theme_slots;
         self.change_layout(
             (!matches!(cmd, FreezeRow | FreezeColumn | Filter)).then_some(a),
             |d, i| {
@@ -1173,6 +1282,13 @@ impl Book {
                                 let mut xf =
                                     d.book.styles.get(previous).cloned().unwrap_or_default();
                                 match cmd {
+                                    Preset(n) => productivity::apply_preset(
+                                        &mut xf,
+                                        n,
+                                        theme_slots,
+                                        a,
+                                        (row, col),
+                                    )?,
                                     Bold => xf.style.bold = Some(!was_active),
                                     Italic => xf.style.italic = Some(!was_active),
                                     Strike => xf.style.strike = Some(!was_active),
@@ -1299,13 +1415,29 @@ impl Book {
         Ok(true)
     }
     pub fn event(&mut self, e: SheetEvent) -> io::Result<bool> {
+        use SheetEvent::{
+            ApplyTool, ChartAnchor, ChooseName, CloseTool, DeleteName, Field, FillTo, FilterAll,
+            FilterApply, FilterClear, FilterItem, FilterSort, OpenFilter, Rename, Resize,
+            SelectChart,
+        };
+        if matches!(e, Rename | FillTo(_) | Resize(..)) {
+            self.check_unlocked()?;
+        }
         match e {
+            SheetEvent::HoverNote(pos) => {
+                self.workspace.hover_note = pos;
+                return Ok(false);
+            }
+            ChooseName(_) | DeleteName | Field(..) | ApplyTool | CloseTool | OpenFilter(_)
+            | FilterItem(_) | FilterAll | FilterClear | FilterApply | FilterSort(_)
+            | SelectChart(_) | ChartAnchor(..) => return self.tool_event(e),
             SheetEvent::ValidationValue(s) if s.starts_with(['=', '\'']) => {
                 return self.write(&format!("'{s}"));
             }
             SheetEvent::ValidationValue(s) => return self.write(&s),
             SheetEvent::Cmd(c) => return self.command(c),
             SheetEvent::Select(p, extend) => {
+                self.workspace.chart = None;
                 self.select(p, extend, false);
                 if let Some((index, continuous)) = self.painter {
                     let changed = self.paint_selection(index)?;
@@ -1345,6 +1477,8 @@ impl Book {
                 self.select((a.row(), a.column()), false, true);
             }
             SheetEvent::Tab(i) if i < self.data.book.sheets.len() => {
+                self.workspace.close();
+                self.workspace.chart = None;
                 self.active = i;
                 self.top = 0;
                 self.left = 0;

@@ -337,6 +337,42 @@ pub struct Field {
     pub complex: bool,
 }
 impl Document {
+    /// A section ends at the first paragraph section break at or after the editing block.
+    pub fn edit_section_at(
+        &mut self,
+        block: usize,
+        edit: impl FnOnce(&mut Section),
+    ) -> io::Result<()> {
+        self.check_editable()?;
+        self.ensure_word_prefix()?;
+        let mut rank = 0;
+        let body = self.body_mut();
+        for child in body.elements_mut() {
+            let section = if child.is("w", "sectPr") {
+                Some(child)
+            } else {
+                let past = rank >= block;
+                rank += 1;
+                if past && child.is("w", "p") {
+                    child
+                        .child_mut("w", "pPr")
+                        .and_then(|p| p.child_mut("w", "sectPr"))
+                } else {
+                    None
+                }
+            };
+            if let Some(node) = section {
+                let mut sec = Section::read(node)?;
+                edit(&mut sec);
+                *node = sec.element();
+                return Ok(());
+            }
+        }
+        let mut sec = Section::default();
+        edit(&mut sec);
+        body.push(sec.element());
+        Ok(())
+    }
     pub fn sections(&self) -> io::Result<Vec<Section>> {
         self.body()
             .descendants("w", "sectPr")
@@ -1226,6 +1262,38 @@ mod rich_tests {
     use super::*;
     use crate::opc::{Package, Parts};
     use std::io::Cursor;
+
+    #[test]
+    fn editing_the_current_section_preserves_the_other_section_and_line_numbering() -> io::Result<()>
+    {
+        let mut d = Document::new();
+        let p = d.body_mut().child_mut("w", "p").unwrap();
+        let first = Section::default()
+            .element()
+            .with(Element::word("lnNumType").with_attr("w:countBy", "5"));
+        p.push(Element::word("pPr").with(first));
+        d.body_mut()
+            .children
+            .insert(1, Content::Element(Element::word("p")));
+        let last = d.sections()?[1].source.clone();
+        d.edit_section_at(0, |s| s.column_count = Some(2))?;
+        let sections = d.sections()?;
+        assert_eq!(sections[0].column_count, Some(2));
+        assert_eq!(sections[1].source, last);
+        assert_eq!(
+            sections[0]
+                .source
+                .child("w", "lnNumType")
+                .unwrap()
+                .attr("w:countBy"),
+            Some("5")
+        );
+        let first = sections[0].source.clone();
+        d.edit_section_at(1, |s| s.width = Some(Twips(16000)))?;
+        assert_eq!(d.sections()?[0].source, first);
+        assert_eq!(d.sections()?[1].width, Some(Twips(16000)));
+        Ok(())
+    }
 
     #[test]
     fn resolves_mixed_runs_list_markers_merged_tables_and_docm() -> io::Result<()> {

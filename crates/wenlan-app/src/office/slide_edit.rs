@@ -9,11 +9,23 @@ use iced::{
 };
 use std::{collections::VecDeque, time::Instant};
 use wenlan_ooxml::pptx::{
-    Geometry, ObjectId, ObjectKind, Presentation, Shape, ShapePreset, SlidePaint,
+    Geometry, ObjectId, ObjectKind, Presentation, Shape, ShapePreset, SlideChartKind, SlidePaint,
 };
 #[path = "deck_edit.rs"]
 mod deck_edit;
 pub use deck_edit::{Animation, SLIDE_BACKGROUNDS, ShowEvent};
+
+/// Slide object alignment targets relative to the slide stage margins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlideAlign {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    MiddleV,
+    Bottom,
+}
+
 #[derive(Clone, Debug)]
 pub enum SlideCmd {
     New,
@@ -24,6 +36,9 @@ pub enum SlideCmd {
     TextBox,
     Shape,
     InsertPreset(&'static ShapePreset),
+    InsertChart(SlideChartKind),
+    Align(SlideAlign),
+    ZOrder(bool),
     ShapeFill(SlidePaint),
     ShapeStroke(SlidePaint),
     SlideBackground(SlidePaint),
@@ -432,6 +447,56 @@ impl Slides {
                             )?;
                             object = Some(id);
                         }
+                        SlideEvent::Cmd(SlideCmd::InsertChart(kind)) => {
+                            let title = match kind {
+                                SlideChartKind::Column => "季度对比柱形图",
+                                SlideChartKind::Bar => "指标对比条形图",
+                                SlideChartKind::Line => "季度趋势折线图",
+                                SlideChartKind::Pie => "业务占比饼图",
+                                SlideChartKind::Area => "累计增长面积图",
+                            };
+                            let series: &[(&str, &[f64])] = if kind == SlideChartKind::Pie {
+                                &[("占比", &[38.0, 27.0, 21.0, 14.0])]
+                            } else {
+                                &[
+                                    ("本季实际", &[120.0, 165.0, 210.0, 285.0]),
+                                    ("目标计划", &[110.0, 150.0, 200.0, 250.0]),
+                                ]
+                            };
+                            object = Some(p.add_chart(
+                                s.id,
+                                kind,
+                                title,
+                                &["Q1", "Q2", "Q3", "Q4"],
+                                series,
+                            )?);
+                        }
+                        SlideEvent::Cmd(SlideCmd::Align(align)) => {
+                            let id = selected.ok_or_else(|| invalid("请选择需要对齐的对象"))?;
+                            let layer = p.resolved_layer(s.id)?;
+                            let mut g = layer
+                                .objects
+                                .iter()
+                                .find(|o| o.id == id)
+                                .and_then(|o| o.geometry)
+                                .ok_or_else(|| invalid("选中对象不包含可对齐的几何坐标"))?;
+                            let (pw, ph) = p.page_size();
+                            let margin_x = pw / 20;
+                            let margin_y = ph / 20;
+                            match align {
+                                SlideAlign::Left => g.x = margin_x,
+                                SlideAlign::CenterH => g.x = ((pw - g.cx) / 2).max(0),
+                                SlideAlign::Right => g.x = (pw - margin_x - g.cx).max(0),
+                                SlideAlign::Top => g.y = margin_y,
+                                SlideAlign::MiddleV => g.y = ((ph - g.cy) / 2).max(0),
+                                SlideAlign::Bottom => g.y = (ph - margin_y - g.cy).max(0),
+                            }
+                            p.set_geometry(&s.part, id, g)?;
+                        }
+                        SlideEvent::Cmd(SlideCmd::ZOrder(front)) => {
+                            let id = selected.ok_or_else(|| invalid("请选择需要调整层级的对象"))?;
+                            p.set_object_z_order(&s.part, id, front)?;
+                        }
                         SlideEvent::Cmd(SlideCmd::RemoveShape) => {
                             let id = selected.ok_or_else(|| invalid("请选择对象"))?;
                             p.delete_shape(&s.part, id)?;
@@ -736,6 +801,22 @@ mod tests {
         // Undo reverts theme switch cleanly
         assert!(d.undo(false));
         assert_eq!(d.theme_palette_slots(), before_slots);
+
+        // Insert vector chart, align selected shape, and adjust z-order
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::InsertChart(SlideChartKind::Pie)))?);
+        let chart_id = d.selected.expect("inserted chart selected");
+        let mut pres2 = Presentation::open(Cursor::new(d.bytes()), Default::default())?;
+        let slide_id2 = pres2.slides()[0].id;
+        assert!(pres2.resolved_visual_slide(slide_id2)?.graphics.iter().any(|g| {
+            g.id == chart_id
+                && matches!(
+                    &g.kind,
+                    wenlan_ooxml::pptx::SlideGraphicKind::Chart(c) if c.kind == SlideChartKind::Pie
+                )
+        }));
+        d.event(SlideEvent::Select(Some(obj)))?;
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::Align(SlideAlign::CenterH)))?);
+        assert!(d.event(SlideEvent::Cmd(SlideCmd::ZOrder(true)))?);
         Ok(())
     }
 }

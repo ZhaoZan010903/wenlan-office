@@ -167,6 +167,7 @@ pub(in crate::xlsx) fn write(
         write!(w, "</row>")?
     }
     write!(w, "</sheetData>")?;
+    s.protection.write(w)?;
     if let Some(f) = &s.filter {
         write!(w, "<autoFilter ref=\"{}\">", reference(f.area)?)?;
         let keys = f.values.keys().chain(&f.blanks).collect::<BTreeSet<_>>();
@@ -214,13 +215,25 @@ pub(in crate::xlsx) fn write(
     if !s.validations.is_empty() {
         write!(w, "<dataValidations count=\"{}\">", s.validations.len())?;
         for v in &s.validations {
+            let key = sqref(&v.ranges)?;
             write!(
                 w,
                 "<dataValidation type=\"{}\" allowBlank=\"{}\" sqref=\"{}\"{}>",
                 esc(&v.kind),
                 u8::from(v.allow_blank),
-                sqref(&v.ranges)?,
-                attrs(&[("operator", v.operator.clone())])
+                key,
+                attrs(&[
+                    ("operator", v.operator.clone()),
+                    (
+                        "showErrorMessage",
+                        s.validation_stops.contains(&key).then(|| "1".into())
+                    ),
+                    (
+                        "showInputMessage",
+                        s.validation_prompts.contains_key(&key).then(|| "1".into())
+                    ),
+                    ("prompt", s.validation_prompts.get(&key).cloned())
+                ])
             )?;
             for (k, z) in [("formula1", &v.formula1), ("formula2", &v.formula2)] {
                 if let Some(z) = z {
@@ -231,14 +244,27 @@ pub(in crate::xlsx) fn write(
         }
         write!(w, "</dataValidations>")?
     }
+    if !s.hyperlinks.is_empty() {
+        write!(w, "<hyperlinks>")?;
+        for (&(r, c), h) in &s.hyperlinks {
+            write!(
+                w,
+                r#"<hyperlink ref="{}"{}/>"#,
+                address(r, c)?,
+                attrs(&[("r:id", h.rid.clone()), ("location", h.location.clone())])
+            )?;
+        }
+        write!(w, "</hyperlinks>")?;
+    }
     let p = &s.print;
     let m = &p.margins_inches;
     write!(
         w,
-        "<printOptions horizontalCentered=\"{}\" verticalCentered=\"{}\" headings=\"{}\"/><pageMargins left=\"{}\" right=\"{}\" top=\"{}\" bottom=\"{}\" header=\"{}\" footer=\"{}\"/>",
+        "<printOptions horizontalCentered=\"{}\" verticalCentered=\"{}\" headings=\"{}\" gridLines=\"{}\"/><pageMargins left=\"{}\" right=\"{}\" top=\"{}\" bottom=\"{}\" header=\"{}\" footer=\"{}\"/>",
         u8::from(p.horizontal_center),
         u8::from(p.vertical_center),
         u8::from(p.show_axis_headers),
+        u8::from(s.print_gridlines),
         m.left,
         m.right,
         m.top,
@@ -296,5 +322,13 @@ pub(in crate::xlsx) fn write(
     if !s.notes.is_empty() {
         write!(w, "<legacyDrawing r:id=\"rIdNotes\"/>")?
     }
-    write!(w, "{extensions}</worksheet>")
+    if !s.tables.is_empty() {
+        write!(w, r#"<tableParts count="{}">"#, s.tables.len())?;
+        for t in &s.tables {
+            write!(w, r#"<tablePart r:id="{}"/>"#, esc(&t.rid))?;
+        }
+        write!(w, "</tableParts>")?;
+    }
+    extras::write(w, s, extensions)?;
+    write!(w, "</worksheet>")
 }

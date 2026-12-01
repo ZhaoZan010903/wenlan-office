@@ -167,7 +167,7 @@ impl Shell {
                 }
             }
             Wave::Analysis => {
-                tasks.push(self.action(Act::EditorTab(2))?);
+                tasks.push(self.action(Act::EditorTab(4))?);
                 tasks.push(self.office_action(id, O::Sheet(SheetEvent::Select((1, 3), false)))?);
                 tasks.push(self.office_action(id, O::Sheet(SheetEvent::Cmd(SheetCmd::Inspect)))?);
             }

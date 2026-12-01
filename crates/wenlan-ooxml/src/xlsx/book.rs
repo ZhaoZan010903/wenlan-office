@@ -9,6 +9,17 @@ fn relationship<R: Read + Seek>(pkg: &Package<R>, source: &str, kind: &str) -> O
         .find(|r| !r.external && r.kind.rsplit('/').next() == Some(kind))
         .map(|r| r.target.clone())
 }
+impl Worksheet {
+    pub fn copy_as(&self, id: SheetId, name: String, part: String) -> Self {
+        let mut copy = self.clone();
+        copy.source_number = None;
+        copy.source_relation = None;
+        copy.id = id;
+        copy.name = name;
+        copy.part = part;
+        copy
+    }
+}
 fn targets(expr: &str) -> Vec<&str> {
     let mut result = vec![];
     let mut start = 0;
@@ -179,6 +190,7 @@ pub(super) fn read<R: Read + Seek>(
         if let Some(p) = relationship(pkg, &part, "comments") {
             comments::read(pkg.xml_part(&p)?, &mut s)?
         }
+        sheet::read_relations(pkg, &mut s)?;
         ss.push(s)
     }
     if ss.is_empty() {
@@ -212,6 +224,9 @@ pub(super) fn read<R: Read + Seek>(
         return Err(bad("active tab out of bounds"));
     }
     let mut result = Spreadsheet {
+        theme_colors: relationship(pkg, &book, "theme")
+            .map(|_| Spreadsheet::theme_slots(pkg))
+            .transpose()?,
         date1904,
         iteration,
         defined_names,
@@ -322,6 +337,9 @@ pub(super) fn write(b: &Spreadsheet, out: impl Write) -> io::Result<()> {
     )?;
     p.rel(BOOK, "rIdStyles", &format!("{REL}/styles"), STYLES)?;
     p.put(STYLES, styles::write(&b.styles, &b.differential_styles)?)?;
+    if let Some(colors) = b.theme_colors {
+        styles::write_theme(&mut p, colors)?;
+    }
     let mut set = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut paths = BTreeSet::new();
@@ -392,6 +410,7 @@ pub(super) fn write(b: &Spreadsheet, out: impl Write) -> io::Result<()> {
             s.id
         );
         comments::write(&mut p, s, i)?;
+        sheet::write_relations(&mut p, s)?;
         p.stream(&s.part, |w| {
             sheet::write(
                 w,

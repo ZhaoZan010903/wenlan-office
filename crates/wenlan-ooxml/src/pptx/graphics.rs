@@ -259,16 +259,21 @@ impl<Rd: Read + Seek> Presentation<Rd> {
             .or_else(|| read_slide_background(&master_tree, &info.master, &theme))
             .unwrap_or(PaintFill::Solid([255, 255, 255, 255]));
 
-        // Pre-load embedded charts referenced by slide/layout/master.
+        // Pre-load embedded charts referenced by slide/layout/master (including staged new_rels).
         let mut charts_by_part_rid: BTreeMap<String, SlideChart> = BTreeMap::new();
         for owner in [&info.master, &info.layout, &info.part] {
-            let chart_rels: Vec<(String, String)> = self
+            let mut chart_rels: Vec<(String, String)> = self
                 .base
                 .relationships(owner)
                 .iter()
                 .filter(|r| !r.external && is_rel(&r.kind, "chart"))
                 .map(|r| (r.id.clone(), r.target.clone()))
                 .collect();
+            for (src, rid, kind, target) in &self.new_rels {
+                if src == owner && is_rel(kind, "chart") {
+                    chart_rels.push((rid.clone(), target.clone()));
+                }
+            }
             for (rid, target) in chart_rels {
                 if let Ok(chart_tree) = self.tree(&target)
                     && let Some(chart) = parse_chart_tree(&chart_tree, &theme)

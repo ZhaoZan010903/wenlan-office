@@ -4,6 +4,7 @@ use super::*;
 mod gate;
 mod office;
 mod wave3;
+mod wave56;
 use iced::futures::StreamExt;
 use std::{cell::RefCell, collections::VecDeque, fs};
 use tempfile::TempDir;

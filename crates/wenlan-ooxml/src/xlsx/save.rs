@@ -86,9 +86,16 @@ impl Spreadsheet {
             .iter()
             .find(|r| !r.external && r.kind.ends_with("/styles"))
             .map(|r| r.target.clone());
+        let theme_part = package
+            .relationships(&main)
+            .iter()
+            .find(|r| !r.external && r.kind.ends_with("/theme"))
+            .map(|r| r.target.clone());
         for path in &b {
             let original = if path == "xl/styles.xml" {
                 styles_part.as_deref().unwrap_or(path)
+            } else if path == "xl/theme/theme1.xml" {
+                theme_part.as_deref().unwrap_or(path)
             } else if path == "xl/workbook.xml" {
                 &main
             } else {
@@ -121,7 +128,16 @@ impl Spreadsheet {
                     .relationships(original)
                     .iter()
                     .any(|r| !r.external && r.kind.ends_with("/pivotTable"));
-                if protected(&raw)? || pivot_target {
+                let unlock = src
+                    .sheets
+                    .iter()
+                    .find(|s| s.part == *original)
+                    .is_some_and(|s| s.protection == SheetProtection::Simple)
+                    && self
+                        .sheets
+                        .iter()
+                        .any(|s| s.part == *original && s.protection == SheetProtection::Off);
+                if protected(&raw, unlock)? || pivot_target {
                     let before_sheet = src
                         .sheets
                         .iter()
@@ -156,7 +172,13 @@ impl Spreadsheet {
                     continue;
                 }
             }
-            let merged = if path == "xl/styles.xml"
+            let merged = if path == "xl/theme/theme1.xml" {
+                styles::patch_theme(
+                    &raw,
+                    self.theme_colors
+                        .ok_or_else(|| bad("missing theme colors"))?,
+                )?
+            } else if path == "xl/styles.xml"
                 && self.styles.len() > src.styles.len()
                 && self.styles.starts_with(&src.styles)
                 && self.differential_styles == src.differential_styles
@@ -231,13 +253,13 @@ fn guarded_constants(
     }
     Ok(out)
 }
-fn protected(xml: &[u8]) -> io::Result<bool> {
+fn protected(xml: &[u8], unlock: bool) -> io::Result<bool> {
     let mut r = Reader::from_reader(xml);
     loop {
         match r.read_event().map_err(bad)? {
             Event::Start(e) | Event::Empty(e) => {
                 let tag = e.local_name();
-                if tag.as_ref() == "sheetProtection" {
+                if tag.as_ref() == "sheetProtection" && !unlock {
                     return Err(conflict("protected worksheet"));
                 }
                 if tag.as_ref() == "pivotTableParts" {
@@ -373,6 +395,7 @@ fn fragment(bytes: &[u8]) -> io::Result<Fragment> {
                         "col" => &["min"],
                         "comment" | "mergeCell" => &["ref"],
                         "filterColumn" => &["colId"],
+                        "ext" => &["uri"],
                         "definedName" => &["name", "localSheetId"],
                         "numFmt" => &["numFmtId"],
                         _ => &[],
