@@ -1,144 +1,196 @@
-# 文澜 WenLan Office
+<p align="center">
+  <img src="docs/design/icons/wenlan-logo.svg" width="96" height="96" alt="文澜 WenLan Office" />
+</p>
 
-文澜是一套面向 Windows x64 的本地桌面办公套件。首页可新建、打开并编辑 Word、Excel、PowerPoint、PDF、Markdown 和 TXT 六类文件。桌面窗口由 Rust 原生绘制，支持微软拼音、GPU 加速及软件渲染。工作区与文件保存在本机。
+<h1 align="center">🌊 文澜 · WenLan Office</h1>
 
-## 现在可以做什么
+<p align="center">
+  <strong>纯 Rust 搓出来的 Windows 本地办公套件 🦀 没广告、没会员、不套壳、断网照样用 ✨</strong>
+</p>
 
-| 文件 | 桌面端可用操作 |
-| --- | --- |
-| Word（DOCX） | 分页编辑文字、字符样式和表格，跨段落选区复制/剪切/粘贴与 200 页增量分页复用，管理批注及跟踪修订，接受或拒绝修改，编辑页眉页脚，导出 PDF 并调用 Windows 打印。 |
-| Excel（XLSX / XLSM / CSV） | 百万行稀疏网格微秒级局部编辑（P95 0.149 ms）、二维行列区间依赖、动态数组溢出（`FILTER`/`UNIQUE`/`SORT`/`SORTBY`/`SEQUENCE`/`XLOOKUP`/`TEXTSPLIT`）、完整 OOXML 主题+tint 颜色/数字格式/1904 纪元与 209 个函数名（含别名），支持筛选、验证、条件格式、色阶、图表和透视表。XLSM 原包写回受保护区约束，VBA 仅供查看。 |
-| PowerPoint（PPTX） | 完整 DrawingML 图形渲染管线（颜色变换/`clrMapOvr`/线性渐变/`blipFill` 图片填充/递归 `grpSp` 组合/虚线箭头连接线/`custGeom` 贝塞尔路径/30+ 预设几何/内嵌柱条折面饼图），WPS 20 种形状库浮层、70 色语义主题填充/轮廓/背景、舞台参考线与原生表格编辑、五套主题配色、页序备注动画及 F5 放映。 |
-| PDF | 阅读、选取与检索文字，添加高亮、便签、下划线和删除线，旋转、重排、提取、合并页面，添加斜向水印或输出 AES-128 加密副本。签名文件按副本工作流处理。 |
-| Markdown | 切换所见即所得与源码视图，编辑代码围栏、数学公式和 Mermaid 支持子集，导出 Word / PDF。 |
-| TXT | 使用 Piece Table 编辑大文本、搜索替换、管理书签，保留支持的原始编码、BOM 和混合换行。 |
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-Edition%202024-000000?logo=rust&logoColor=white" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/Render-iced%200.14%20%2B%20wgpu%20%2B%20Vello-1E40AF" alt="iced 0.14 + wgpu + Vello" />
+  <img src="https://img.shields.io/badge/OS-Windows%20x64-0F766E?logo=windows&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/unsafe__code-forbid-1E6146" alt="unsafe_code = forbid" />
+  <img src="https://img.shields.io/badge/Tests-614%20Passed-16A34A" alt="614 Passed" />
+  <img src="https://img.shields.io/badge/Offline-100%25%20Local-B54A2E" alt="100% Local" />
+</p>
 
-现代 Office 文件可直接打开。部分 RTF、HTML 和 ODF 等旧格式可走内置转换路径，其余依赖本机 LibreOffice。复杂对象及保护限制见[格式验收](docs/architecture/BASELINE-MATRIX.md)。块文档、多维表和白板已有独立内核，桌面「澜阁」仍在路线图上。
+<p align="center">
+  <a href="#why">🤔 为什么写它</a> ·
+  <a href="#screenshots">📸 真窗截图</a> ·
+  <a href="#features">🧰 能干啥</a> ·
+  <a href="#benchmarks">⚡ 跑分实测</a> ·
+  <a href="#quickstart">🚀 怎么跑起来</a> ·
+  <a href="PLAN.md">🗺️ 进度与计划 (PLAN.md)</a>
+</p>
 
-## Windows 便携版
+<p align="center">
+  <img src="docs/design/icons/wenlan-word.svg" width="32" alt="Word" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-excel.svg" width="32" alt="Excel" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-xlsm.svg" width="32" alt="XLSM" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-ppt.svg" width="32" alt="PowerPoint" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-pdf.svg" width="32" alt="PDF" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-markdown.svg" width="32" alt="Markdown" />
+  &nbsp;
+  <img src="docs/design/icons/wenlan-txt.svg" width="32" alt="TXT" />
+</p>
 
-在仓库根目录运行以下命令，将生成的 ZIP 解压到有写权限的目录，双击 `wenlan-app.exe`。需要软件渲染时使用同目录的 `wenlan-software.cmd`。包内的 `portable-data` 目录保存本地配置与工作区。
+<br />
+
+<p align="center">
+  <img src="docs/design/screenshots/excel-charts-sparklines.png" width="94%" alt="文澜表格实窗截图：7 标签工作区、单元格迷你图与画布悬浮矢量图表" />
+</p>
+
+---
+
+<a id="why"></a>
+
+## 🤔 为什么自己搓一个？
+
+实在受够了现在的办公软件：
+
+- 😤 打开个 20 KB 的表格要先看 3 秒开屏广告，顺手弹个「开通超级会员解锁导出」
+- 🐘 套个浏览器内核（Electron / WebView2）随便开两份文档内存就奔 1 GB 去了，微软拼音候选框还动不动乱飞
+- ☁️ 动不动逼你登录、强制同步云盘，本地改个表格还要担心格式被洗烂
+
+所以干脆从零用 **纯 Rust** 写一套自己天天用的本地办公软件：
+
+- 🚫 **彻底清净**：没广告、没会员、没登录墙、没后台上传，拔掉网线也能 100% 正常干活
+- 🦀 **真原生渲染**：`iced 0.14` + `wgpu` + `Vello` + `Parley` + Win32 原生 TSF 输入法；有显卡走 GPU 贴着 60Hz 丝滑滚动，老机子/虚拟机加个 `--software` 就能退回 **~50 MB** 内存的软件渲染
+- 🧩 **不毁原文件**：改一个单元格或一段文字走原包差分补丁，尽量保住原文件里的主题色、透视表、宏和复杂排版；底层用 SQLite WAL 防崩，断电也不怕白干
+- 🎨 **顺手又耐看**：工作区密度对齐大家最习惯的 WPS 布局（7 标签、70 色色板、聚光灯、护眼模式），自带 **明亮 / 墨夜 / 宣纸** 三套主题和 161 枚手绘线性图标
+
+---
+
+<a id="screenshots"></a>
+
+## 📸 真窗截图
+
+> 全是 Windows 真机窗口直截，没 P 图 👇
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/design/screenshots/excel-70color-popover.png" alt="Excel 70 色主题调色板浮层" />
+      <p align="center"><sub>🎨 <strong>Excel「开始」</strong>：跨网格 70 色主题色板 + Hex 输入 + 方向键选色</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/design/screenshots/excel-xuan-eyecare.png" alt="Excel 宣纸护眼模式与分页预览" />
+      <p align="center"><sub>🍵 <strong>Excel「视图」</strong>：一键宣纸护眼、分页虚线水印、自动筛选与单元格批注</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/design/screenshots/word-wps-home.png" alt="Word 开始标签与样式卡" />
+      <p align="center"><sub>📝 <strong>Word「开始」</strong>：内联样式卡片、大纲导航、标尺和 200 页增量分页</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/design/screenshots/ppt-vector-chart.png" alt="PowerPoint 原生矢量图表" />
+      <p align="center"><sub>🎞️ <strong>PPT「插入」</strong>：原生 DrawingML 矢量图表、20 种形状库与演讲者备注</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="features"></a>
+
+## 🧰 六个常用工具，一个软件全搞定
+
+| 工具 | 格式 | 已经能用的功能 |
+| :--- | :---: | :--- |
+| 📊 **表格** | `.xlsx` `.xlsm` `.csv` | 百万行稀疏网格 · **209 个公式函数** + 动态数组溢出（`XLOOKUP` / `FILTER` / `UNIQUE` / `SORT` / `TEXTSPLIT`）· 7 标签高密度 Ribbon · 70 色主题色写回 · 画布可拖拽/缩放矢量图表 & 迷你图 · 列头多选筛选 / 分列 / 去重 / 批注 / 保护 / 聚光灯 🔦 |
+| 📝 **文字** | `.docx` | 200 页长文档增量分页复用 · 内联样式卡 + 格式刷 + 70 色字色/底纹 · 行距/边距/纸型/分栏写回 · 跨段选区 · 批注正文双向定位 + 跟踪修订 · 窄窗自动收折溢出菜单 · 导出可搜索 PDF & 直接打印 🖨️ |
+| 🎞️ **演示** | `.pptx` | 完整 DrawingML 图形渲染（渐变、图片填充、嵌套组合、箭头连接线、自定义路径、30+ 预设几何）· 20 种形状库 & 柱/折/饼图原生插入 · 5 套主题一键换色 · 参考线、置顶/置底与 F5 激光笔放映 🔴 |
+| 📑 **PDF** | `.pdf` | `Hayro` 瓦片流畅阅读 · 旋转/裁剪页也能精准选字搜索 · 高亮 / 中文便签 / 下划线 · 旋转、拖拽重排、拆分合并 · 加斜向水印 & AES-128 加密副本 🔒 |
+| ✍️ **Markdown** | `.md` | 所见即所得 + 源码秒切 · 代码块高亮 · 数学公式 & Mermaid 图表 · 一键导 Word / PDF 📤 |
+| 📄 **大文本** | `.txt` | Piece Table 引擎，100 MB 大日志秒开编辑不卡死 · 书签、正则替换 · 保留原编码、BOM 和换行符 🧷 |
+
+> 💡 **小提示**：`.doc` / `.xls` / `.ppt` / `.rtf` / `.odt` / `.ods` / `.odp` 这些老格式支持内置读取或自动找本机 LibreOffice 转换。  
+> 🚧 **正在路上**：仓库里其实已经写好了 **块文档、多维表格三视图、流程图白板** 三个独立内核，后面 **Step 9「澜阁」** 会把它们搬上桌面端！
+
+---
+
+<a id="benchmarks"></a>
+
+## ⚡ 跑分实测（真机数据，不吹牛）
+
+都在普通轻薄本（i7-1165G7 / Iris Xe / 1080p 60Hz）上实测跑出来的：
+
+| 测试项 | 实测数字 | 详细报告 |
+| :--- | :--- | :--- |
+| ⚡ **10 万稀疏格局部写入** | P50 **`0.021 ms`** · P95 **`0.149 ms`** | [Wave 4 报告](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) |
+| 🧮 **2,000 宽区间公式重算** | P50 **`0.0033 ms`** · P95 **`0.0048 ms`** | [Wave 4 报告](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) |
+| 📖 **200 页 Word 改最后一段重排** | **`0.394 ms`**（只重排 1 页、复用 199 页，快了 ~81 倍） | [Wave 4 报告](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) |
+| 🎞️ **GPU 60Hz 表格连续滚动** | P50 **`16.61 ms`** · P95 **`18.98 ms`**（CPU 仅 **`3.18 ms/帧`**） | [Wave 5 门禁](docs/architecture/STEP-10-WAVE5-GATE1.md) |
+| 🪶 **`--software` 软件渲染内存** | 整棵进程树私有工作集 **`~51.7 MB`** | [Wave 5 门禁](docs/architecture/STEP-10-WAVE5-GATE1.md) |
+| 🛡️ **代码质量与测试** | 全局 **`unsafe_code = "forbid"`** · **`614` 个测试全过 · 0 警告** | [Step 11 验收](docs/architecture/STEP-11-WAVE56-ACCEPTANCE.md) |
+
+---
+
+## 🏗️ 仓库里都有啥
+
+8 个拆得清清楚楚的 Rust Crate（详细目录树和模块说明见 [`PLAN.md`](PLAN.md)）：
+
+```text
+wenlan-model    📦 纯 std 零依赖基础模型、强类型 ID、DisplayList 与语义色令牌
+wenlan-storage  🗄️ SQLite WAL 事务、FTS5 全文检索、原子保存防丢稿、旧格式转换
+wenlan-calc     📊 百万行稀疏 AVL 网格、209 函数引擎、动态数组、透视表与多维表内核
+wenlan-ooxml    🧩 流式 OPC、DOCX / XLSX / XLSM / PPTX 读写与原包差分补丁
+wenlan-pdf      📑 Hayro 瓦片渲染、中文批注写回与 lopdf 页面重组
+wenlan-canvas   🖍️ R 树、正交避障连线、BPMN 泳道与 Mermaid 画板内核
+wenlan-doc      ✍️ 百兆 TXT Piece Table、Markdown / Word 增量分页与 PDF 导出
+wenlan-app      🖥️ iced 0.14 + wgpu + Vello 桌面壳、WPS 控件库与原生微软拼音 TSF
+```
+
+---
+
+<a id="quickstart"></a>
+
+## 🚀 怎么跑起来？
+
+需要 **Windows 10 / 11 x64** 和 **Rust（Edition 2024，见 [`rust-toolchain.toml`](rust-toolchain.toml)）**：
 
 ```powershell
+# 1. 拉代码
+git clone https://github.com/ZhaoZan010903/wenlan-office.git
+cd wenlan-office
+
+# 2. 跑一遍全量离线测试（614 passed）
+cargo test --workspace -j 2 --locked --offline
+
+# 3. 编译 Release 桌面端
 cargo build --release --locked --offline -p wenlan-app
+
+# 4. 打一个绿色便携版 ZIP（输出到 target/dist/）
 .\packaging\windows\build-portable.ps1 -Version 0.1.0 -SkipBuild
 ```
 
-压缩包及 SHA-256 清单位于 `target/dist/`。仓库另附按用户安装的 [Inno Setup 脚本](packaging/windows/wenlan-office.iss)。最新 Wave 5 阶段一 WPS 级工作区与双后端门禁验收见 [Wave 5 阶段一门禁报告](docs/architecture/STEP-10-WAVE5-GATE1.md)，Wave 4 性能与 LibreOffice 三端视觉对照见 [Step 8C · Wave 4 验收](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md)（历史 Wave 3 真窗截图见 [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md)）。
+解压便携包后：
+- 🖱️ 双击 `wenlan-app.exe` → 默认 GPU 硬件加速
+- 💻 双击 `wenlan-software.cmd` → 纯软件渲染（虚拟机 / 核显老机子救星）
+- 📁 所有配置和工作区都放在旁边的 `portable-data/` 里，拷进 U 盘带走就行
 
 ---
 
-## 视觉体系与设计规范（v3.2）
+## 🗺️ 进度、路线图和更多文档
 
-文澜桌面端提供明亮、墨夜、宣纸三套全局主题，143 枚 UI SVG 图标共用同一语义色映射。默认明亮主题采用 **StyleKit Corporate Clean** 语义色令牌（直接映射至 [`crates/wenlan-model/src/drawing.rs`](crates/wenlan-model/src/drawing.rs)）与 **「展卷清澜 · 宣纸墨韵」** 品牌及 10 枚国色折卷矢量图标体系：
+想知道每个阶段做到了哪、后面还打算加什么功能、或者翻看每次和 LibreOffice 的视觉对照记录：
 
-- **最新完整桌面设计规范（v3.2）**：[`docs/design/UI-DESIGN.md`](docs/design/UI-DESIGN.md)（含 Win11 原生圆角/阴影/八向缩放光标、高对比度层级令牌、WPS 级带图标多层级 Ribbon 排版与右键菜单规范）
-- **品牌主 Logo 与全家族 SVG 矢量源文件**：[`docs/design/icons/`](docs/design/icons/)
-- **早期 Figma 视觉探索稿**：[WenLan Office — Corporate Clean Desktop UI](https://www.figma.com/design/tfnrghKTETC4A52HTZBaH8)
+- 📋 **项目状态 & 开发计划**：[`PLAN.md`](PLAN.md)
+- 🎨 **桌面设计规范 & 161 枚 SVG 图标**：[`docs/design/UI-DESIGN.md`](docs/design/UI-DESIGN.md) · [`docs/design/icons/`](docs/design/icons/)
+- 📐 **架构与格式支持基线**：[`docs/architecture/STEP-0.md`](docs/architecture/STEP-0.md) · [`docs/architecture/BASELINE-MATRIX.md`](docs/architecture/BASELINE-MATRIX.md)
+- 🧪 **实测验收归档**：[Wave 4 视觉对照](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) · [Wave 5 门禁实测](docs/architecture/STEP-10-WAVE5-GATE1.md) · [Wave 5.2 + Wave 6 验收](docs/architecture/STEP-11-WAVE56-ACCEPTANCE.md)
 
-<details>
-<summary>展开查看早期 Corporate Clean 界面概念图与设计令牌总览</summary>
+<br />
 
-### 1. Markdown 与代码块工作台
-![Markdown 与代码块工作台](docs/design/images/01-markdown-workbench.png)
-
-### 2. 本地文件中心与工作区首页
-![本地文件中心与工作区首页](docs/design/images/02-file-center.png)
-
-### 3. 稀疏电子表格与 Office Ribbon
-![稀疏电子表格与 Office Ribbon](docs/design/images/03-spreadsheet-ribbon.png)
-
-### 4. Corporate Clean 设计系统总览
-![Corporate Clean 设计规范总览](docs/design/images/00-design-system.png)
-
-</details>
-
----
-
-## 技术架构与 Workspace 结构
-
-```text
-wenlan-office/
-├── Cargo.toml                  # Workspace 清单、统一 Edition 2024 与 unsafe_code = "forbid"
-├── Cargo.lock                  # 离线可复现依赖锁文件
-├── vendor/iced_wgpu/           # iced_wgpu 0.14 单行补丁（max_bind_groups: 4 以适配 Vello）
-├── crates/
-│   ├── wenlan-model/           # 纯 std 零依赖领域模型：128 位强类型 ID、五类模型、DisplayList 与语义色令牌
-│   ├── wenlan-storage/         # SQLite WAL 事务、幂等重试、FTS5 + 短词索引、原子写回备份、旧格式沙箱转换
-│   ├── wenlan-calc/            # 稀疏 AVL 轴树、AST 公式与区间增量重算、多级透视、打印分页与多维表三视图
-│   ├── wenlan-ooxml/           # 流式 OPC、DOCX/XLSX/XLSM/PPTX 读写、只读 VBA、邮件合并、比较稿与原包补丁
-│   ├── wenlan-pdf/             # Hayro 0.9 有界瓦片渲染、旋转/CropBox 坐标逆算、批注写回与 lopdf 页面重组
-│   ├── wenlan-canvas/          # R 树检索、正交避障路由、BPMN/泳道事务编辑、Mermaid 解析与 SVG/PNG/JSON 交换
-│   ├── wenlan-doc/             # 100 MiB TXT Piece Table、Typora 级 Markdown/代码块、Word 分页、OMath 与双路 PDF
-│   └── wenlan-app/             # iced 0.14 + wgpu 27 + vello_hybrid/vello_cpu 桌面壳、Windows TSF 微软拼音与打印
-└── docs/
-    ├── architecture/           # 架构冻结方案、数据协议、基线矩阵与各阶段独立验收报告
-    └── design/                 # v3.2 桌面设计规范、11 枚品牌 / 文件原稿、143 枚 UI 图标与概念图
-```
-
-### 核心原生技术栈
-
-- **原生窗口与二维渲染**：`iced 0.14` + `wgpu 27` + `vello_hybrid` / `vello_cpu 0.0.5`（GPU 硬件零常态读回合成，设备丢失双次自动回退软件渲染）
-- **文字排版与中文输入**：`Parley / Fontique 0.7` + Windows 原生 TSF `ITextStoreACP` 单一宿主（100%–200% 多档缩放精准定位微软拼音候选框）
-- **PDF 阅读与导出**：`Hayro 0.9` + `lopdf 0.47`（外源 PDF 阅读/批注/重组）+ `Krilla` / 磁盘暂存流式写出（可搜索大 PDF 输出）
-- **本地存储与安全边界**：`rusqlite`（bundled SQLite WAL）、工作区全局 `unsafe_code = "forbid"`（仅 `wenlan-storage` 与 `wenlan-app` 极窄 Win32 FFI 显式豁免并附安全证明）、`wenlan-model` 严守零外部依赖
-
----
-
-## 开发路线与验收进度
-
-项目按独立可验收里程碑推进，每阶段均执行离线编译、全量单元测试、实物互验与磁盘纪律检查：
-
-| 里程碑 | 核心交付 | 当前状态 | 验收归档 |
-| --- | --- | --- | --- |
-| **Step 0 & 1** | 架构冻结、数据协议、基线矩阵与纯 `std` `wenlan-model` | 已完成并推送 | [STEP-0.md](docs/architecture/STEP-0.md) · [LOCAL-DATA.md](docs/architecture/LOCAL-DATA.md) · [BASELINE-MATRIX.md](docs/architecture/BASELINE-MATRIX.md) |
-| **Step 2** | `wenlan-storage`（SQLite WAL、迁移、FTS5/短词索引、原子写回、旧格式沙箱转换） | 已完成并推送 | 七格式 LibreOffice 实跑往返通过 |
-| **Step 3** | `wenlan-calc`（百万行稀疏 AVL 轴、15 基线公式、区间依赖、多级透视、多维表三视图） | 已完成并推送 | [STEP-3-ACCEPTANCE.md](docs/architecture/STEP-3-ACCEPTANCE.md) |
-| **Step 3.5** | `wenlan-app` 原生渲染与输入法探针（`iced_wgpu` + `vello_hybrid` 同帧合成、Windows TSF 微软拼音） | 已完成并推送 | [STEP-3.5-ACCEPTANCE.md](docs/architecture/STEP-3.5-ACCEPTANCE.md) |
-| **Step 4A** | `wenlan-ooxml` 表格篇（流式 OPC、XLSX/XLSM/CSV、透视切片器图表、只读 VBA、112 例 `COUNTIF` 对齐） | 已完成并推送 | [STEP-4A-ACCEPTANCE.md](docs/architecture/STEP-4A-ACCEPTANCE.md) |
-| **Step 4B** | `wenlan-ooxml` Word/PPT 篇（DOCX/PPTX 双向读写、批注修订、OMath、母版动画、邮件合并、保留版式替换） | 已完成并推送 | [STEP-4B-ACCEPTANCE.md](docs/architecture/STEP-4B-ACCEPTANCE.md) |
-| **Step 5A** | `wenlan-pdf`（Hayro 渲染、旋转/CropBox/UserUnit 坐标、高亮/中文便签、页面重组、Poppler + pypdf 回读） | 已完成并推送 | [STEP-5A-ACCEPTANCE.md](docs/architecture/STEP-5A-ACCEPTANCE.md) |
-| **Step 5B** | `wenlan-canvas`（R 树检索、正交避障路由、BPMN/泳道、Mermaid、SVG/PNG/JSON；千节点拖动 P95 ≈ 1.05–1.55 ms） | 已完成并推送 | [STEP-5B-ACCEPTANCE.md](docs/architecture/STEP-5B-ACCEPTANCE.md) |
-| **Step 5C** | `wenlan-doc`（100 MiB TXT Piece Table、Typora 级 Markdown/代码块、共享数学盒、Word 分页与双路 PDF） | 已完成并推送 | [STEP-5C-ACCEPTANCE.md](docs/architecture/STEP-5C-ACCEPTANCE.md) |
-| **Step 6** | `wenlan-app` 桌面首发（主壳、文件中心、宣纸墨韵 Logo + SVG 图标、Markdown / TXT / PDF 编辑器与 TSF 真窗验收） | 已完成并推送 | [STEP-6-ACCEPTANCE.md](docs/architecture/STEP-6-ACCEPTANCE.md) |
-| **Step 7 & 7.6** | 原生 Ribbon、文件交互、Win11 窗口与旧格式入口 | 已合入 | [桌面规范](docs/design/UI-DESIGN.md) |
-| **Step 8A** | 六类新建入口、可编辑 Word / Excel / PPT、演示放映、PDF 缩略图和密码解锁 | Wave 2 已交付 | [Step 8A 验收](docs/architecture/STEP-8A-ACCEPTANCE.md) |
-| **Step 8B** | 三主题、右键菜单、审阅与分析工具、真实窗口取证、性能与 Windows 分发 | Wave 3 已验收 | [Step 8B 验收](docs/architecture/STEP-8B-ACCEPTANCE.md) |
-| **Step 8C** | 真实文档深水区：Excel 主题+tint/动态数组/二维索引、Word 跨段流式编辑/200 页增量分页、PPT DrawingML 全栈图形管线与 LibreOffice 三端视觉对照 | Wave 4 已验收 | [Wave 4 验收](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md) |
-| **Wave 5 · 阶段一** | 对标 WPS 桌面工作区：跨画布 `Popover` + 70 色语义主题调色板、Excel「开始」聚光灯/格式刷/边框、Word「审阅」重构与窄窗溢出、PPT 20 种形状库与 70 色样式、GPU/软件双后端门禁实测 | 阶段一已验收（纯 Rust iced 路线确认） | [Wave 5 阶段一门禁](docs/architecture/STEP-10-WAVE5-GATE1.md) · [Wave 5 计划](docs/architecture/WAVE5-WPS-WORKSPACE-PLAN.md) |
-| **Step 9** | 独立频道「澜阁」（块式电子文档、多维表格三视图与 ProcessOn 级文澜画板 UI，复用既有内核） | 延后规划 | — |
-
----
-
-## 本地构建与测试
-
-### 环境要求
-- **操作系统**：Windows 10 / 11 x64
-- **Rust 工具链**：见 [`rust-toolchain.toml`](rust-toolchain.toml)（Rust Edition 2024）
-- **可选外部转换器**：若需转换 `.doc` / `.xls` / `.ppt` / `.rtf` / `.odt` / `.ods` / `.odp` 旧格式，可安装本机 LibreOffice（支持自动探测）
-
-### 常用离线校验命令
-
-```powershell
-# 代码格式检查
-cargo fmt --all --check
-
-# 全工作区零警告编译检查
-cargo check --workspace --all-targets --locked --offline
-
-# 运行全工作区离线单元测试与集成测试
-cargo test --workspace --locked --offline
-
-# 构建 Release 桌面程序
-cargo build --release --locked --offline -p wenlan-app
-```
-
----
-
-## 架构与设计文档索引
-
-- **总架构与技术选型**：[`docs/architecture/STEP-0.md`](docs/architecture/STEP-0.md)
-- **本地存储、事务与迁移协议**：[`docs/architecture/LOCAL-DATA.md`](docs/architecture/LOCAL-DATA.md)
-- **功能基线与夹具矩阵**：[`docs/architecture/BASELINE-MATRIX.md`](docs/architecture/BASELINE-MATRIX.md)
-- **v3.2 桌面设计规范与矢量图标**：[`docs/design/UI-DESIGN.md`](docs/design/UI-DESIGN.md) · [`docs/design/icons/`](docs/design/icons/)
-- **阶段验收记录**：[Step 3](docs/architecture/STEP-3-ACCEPTANCE.md) · [Step 3.5](docs/architecture/STEP-3.5-ACCEPTANCE.md) · [Step 4A](docs/architecture/STEP-4A-ACCEPTANCE.md) · [Step 4B](docs/architecture/STEP-4B-ACCEPTANCE.md) · [Step 5A](docs/architecture/STEP-5A-ACCEPTANCE.md) · [Step 5B](docs/architecture/STEP-5B-ACCEPTANCE.md) · [Step 5C](docs/architecture/STEP-5C-ACCEPTANCE.md) · [Step 6](docs/architecture/STEP-6-ACCEPTANCE.md) · [Step 8A](docs/architecture/STEP-8A-ACCEPTANCE.md) · [Step 8B](docs/architecture/STEP-8B-ACCEPTANCE.md) · [Wave 4](docs/architecture/STEP-9-WAVE4-ACCEPTANCE.md)
+<p align="center">
+  <sub>🌊 <strong>文澜 WenLan Office</strong> · Made with 🦀 Rust & ☕ — 安安静静写好每一份文档。</sub>
+</p>
